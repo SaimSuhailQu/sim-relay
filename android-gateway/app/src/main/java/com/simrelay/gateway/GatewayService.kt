@@ -262,12 +262,13 @@ class GatewayService : Service() {
             override fun onMessage(conn: WebSocket, message: String) = handleText({ conn.send(it) }, conn, message)
             override fun onMessage(conn: WebSocket, message: ByteBuffer) {
                 // Uplink audio only from the call-owning device.
-                if (authed[conn] == true && (callOwnerId == null || connDevice[conn] == callOwnerId))
-                    audio?.play(message.array())
+                if (authed[conn] == true && (callOwnerId == null || connDevice[conn] == callOwnerId)) {
+                    audioFramesRecv++; audio?.play(message.array())
+                }
             }
             override fun onError(conn: WebSocket?, ex: Exception) { }
             override fun onStart() { }
-        }.apply { isReuseAddr = true; start() }
+        }.apply { isReuseAddr = true; setTcpNoDelay(true); start() }
     }
     fun connectRelay() {
         val base = Prefs.relayUrl(this); if (base.isBlank()) return
@@ -276,20 +277,23 @@ class GatewayService : Service() {
         relayClient = object : WebSocketClient(URI(url)) {
             override fun onOpen(hs: ServerHandshake) { relayAuthed = true; broadcastStatus() }
             override fun onMessage(message: String) = handleText({ send(it) }, null, message, viaRelay = true)
-            override fun onMessage(message: ByteBuffer) { audio?.play(message.array()) }
+            override fun onMessage(message: ByteBuffer) { audioFramesRecv++; audio?.play(message.array()) }
             override fun onClose(code: Int, reason: String, remote: Boolean) {
                 relayAuthed = false
                 devices.values.filter { it.transport == "internet" }.forEach { it.online = false }
                 Handler(Looper.getMainLooper()).postDelayed({ if (instance != null) connectRelay() }, 5000)
             }
             override fun onError(ex: Exception) { }
-        }.apply { connect() }
+        }.apply { setTcpNoDelay(true); connect() }
     }
     fun broadcast(text: String) {
         authed.keys.filter { authed[it] == true }.forEach { try { it.send(text) } catch (e: Exception) { } }
         if (relayAuthed) try { relayClient?.send(text) } catch (e: Exception) { }
     }
+    @Volatile private var audioFramesSent = 0L
+    @Volatile private var audioFramesRecv = 0L
     private fun broadcastAudio(frame: ByteArray) {
+        audioFramesSent++
         // Downlink audio only to the call-owning device (local). Via internet
         // relay every client receives the frame; non-owner clients ignore it.
         authed.keys.filter { authed[it] == true && (callOwnerId == null || connDevice[it] == callOwnerId) }
@@ -298,6 +302,7 @@ class GatewayService : Service() {
     }
     fun broadcastStatus() = broadcast(msg("status", "sim" to simInfo(), "relay" to relayAuthed,
         "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this),
+        "audioSent" to audioFramesSent, "audioRecv" to audioFramesRecv,
         "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName,
         "defaultDialer" to isDefaultDialer(),
         "answerPermission" to hasPerm(Manifest.permission.ANSWER_PHONE_CALLS),
@@ -454,6 +459,7 @@ class GatewayService : Service() {
             ringingNumber = number; wasRinging = false; wasActive = false
             startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             emitCallState("dialing", "dial-command")
+            startAudio() // capture ready before far end answers
         } catch (e: Exception) { broadcast(msg("error", "message" to "Dial failed: ${e.message}")) }
     }
     /** Self-test: fake incoming ring to every client, isolating
@@ -484,6 +490,7 @@ class GatewayService : Service() {
             return
         }
         diag("Answer requested by ${deviceName.ifBlank { deviceId }} (state=${callStateName()}, defaultDialer=${isDefaultDialer()})")
+        startAudio() // capture ready the moment the call connects
         // Preferred: real Call object via InCallService (default phone app).
         if (CallService.instance?.answer() == true) { diag("Answer sent via InCallService"); return }
         // Fallback: acceptRingingCall needs ANSWER_PHONE_CALLS granted.
@@ -569,7 +576,9 @@ class GatewayService : Service() {
         tones[digit]?.let { ToneGenerator(AudioManager.STREAM_VOICE_CALL, 100).startTone(it, 200) }
     }
     private fun startAudio() {
-        if (audio == null) audio = AudioBridge(this) { frame -> broadcastAudio(frame) }
+        if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
+            { text -> diag(text) })
+        if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0 }
         audio?.start(Prefs.audioMode(this)); broadcastStatus()
     }
     // CRITICAL: Android holds PhoneStateListener by WEAK reference.

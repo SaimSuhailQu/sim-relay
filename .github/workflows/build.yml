@@ -67,6 +67,10 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:1 string fetch" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:2 string processing" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers array" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :BGTaskSchedulerPermittedIdentifiers:0 string com.simrelay.refresh" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" ios/Runner/Info.plist
           sed -i '' "s/platform :ios.*/platform :ios, '13.0'/" ios/Podfile || true
           flutter pub get
           flutter analyze --no-fatal-infos --no-fatal-warnings || true

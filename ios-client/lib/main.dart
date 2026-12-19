@@ -124,7 +124,12 @@ class Relay {
   String missedNumber = '', missedName = ''; // missed-call call-back banner
   int? rttMs; // link latency from ping/pong
   DateTime? lastAudioFrame;
-  int audioFrames = 0;
+  int audioFrames = 0; // downlink frames received this call
+  int audioTxFrames = 0; // uplink (mic) frames sent this call
+  int gwAudioSent = -1, gwAudioRecv = -1; // gateway counters from status
+  String gwAudioSource = '';
+  DateTime? _lastMsgAt;
+  Timer? _ringTimer;
   DateTime? _pingSent;
   Timer? _pingTimer, _authTimer, _retryTimer, _callWatchdog;
   int _connGen = 0;
@@ -170,16 +175,33 @@ class Relay {
     }
   }
 
-  Future<void> notify(String title, String body, {String? payload}) async {
+  Future<void> notify(String title, String body, {String? payload, bool ring = false}) async {
     try {
       await _notif.show(
-          DateTime.now().millisecondsSinceEpoch ~/ 1000, title, body,
-          const NotificationDetails(iOS: DarwinNotificationDetails()),
+          ring ? 424242 : DateTime.now().millisecondsSinceEpoch ~/ 1000, title, body,
+          NotificationDetails(iOS: DarwinNotificationDetails(
+              presentAlert: true, presentSound: true, presentBadge: true,
+              // Time-sensitive breaks through Focus for incoming calls.
+              interruptionLevel: ring
+                  ? InterruptionLevel.timeSensitive
+                  : InterruptionLevel.active)),
           payload: payload);
     } catch (e) {
       diag('Notification failed: $e');
     }
   }
+  /// Ring like a phone while backgrounded: repeat the alert sound every
+  /// 4s until the call state leaves ringing.
+  void _startRingAlerts() {
+    _ringTimer?.cancel();
+    final who = callName.isNotEmpty ? callName : callNumber;
+    notify('Incoming call', who, ring: true);
+    _ringTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (callState != 'ringing') { _ringTimer?.cancel(); return; }
+      notify('Incoming call', who, ring: true);
+    });
+  }
+  void _stopRingAlerts() => _ringTimer?.cancel();
 
   Future<void> connect() async {
    try {
@@ -249,7 +271,7 @@ class Relay {
     });
     channel.stream.listen((data) {
       if (gen != _connGen) return;
-      connected = true;
+      connected = true; _lastMsgAt = DateTime.now();
       if (data is List<int>) { _playAudio(Uint8List.fromList(data)); return; }
       _onText(data as String, code, path);
     }, onDone: () {
@@ -288,11 +310,34 @@ class Relay {
 
   void _startPing() {
     _pingTimer?.cancel();
-    _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (!authed || _pingSent != null) return;
+    _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
+      if (!authed) return;
+      // Dead-socket watchdog: nothing at all for 16s (3 pings) means iOS
+      // or the network killed the connection silently — reconnect, the
+      // gateway snapshot replays a still-ringing call on hello.
+      final last = _lastMsgAt;
+      if (last != null && DateTime.now().difference(last).inSeconds > 16 &&
+          callState != 'active') {
+        diag('No gateway message for 16s — reconnecting');
+        _lastMsgAt = DateTime.now();
+        connect();
+        return;
+      }
+      // Keepalive health: if iOS stopped the silent engine, restart it
+      // before the app gets suspended.
+      try {
+        final p = await SharedPreferences.getInstance();
+        if ((p.getBool('keepalive') ?? true) && callState != 'active') {
+          final st = await audioChannel.invokeMethod('keepalive_status');
+          if ('$st'.contains('running=false')) {
+            diag('Keepalive engine stopped ($st) — restarting');
+            await startKeepalive();
+          }
+        }
+      } catch (_) {}
+      if (_pingSent != null) return;
       _pingSent = DateTime.now();
       send({'type': 'ping'});
-      // No pong in 4s: clear so the next ping can measure again.
       Timer(const Duration(seconds: 4), () => _pingSent = null);
     });
   }
@@ -356,6 +401,9 @@ class Relay {
         charging = o['charging'] == true;
         if (o['signalLevel'] is num) signalLevel = (o['signalLevel'] as num).toInt();
         if (o['blocked'] is List) blocked = o['blocked'] as List;
+        if (o['audioSent'] is num) gwAudioSent = (o['audioSent'] as num).toInt();
+        if (o['audioRecv'] is num) gwAudioRecv = (o['audioRecv'] as num).toInt();
+        if (o['audioSource'] != null) gwAudioSource = '${o['audioSource']}';
         // Reconcile: gateway says no live call but UI still shows one
         // (missed terminal broadcast) -> clear the stuck call screen.
         final gwState = '${o['callState'] ?? ''}';
@@ -368,14 +416,15 @@ class Relay {
           callNumber = '${o['callNumber'] ?? ''}';
           callName = callNumber == 'TEST' ? 'Test ring' : callName;
           _armCallWatchdog();
-          if (callState == 'ringing') {
-            notify('Incoming call', callName.isNotEmpty ? callName : callNumber);
-          }
+          if (callState == 'ringing') _startRingAlerts();
+          // Adopted active call must start audio too (was silent).
+          if (callState == 'active' && isCallOwner) startAudio();
         }
         if (['idle', 'ended', 'missed'].contains(gwState) &&
             ['ringing', 'active', 'dialing'].contains(callState)) {
           diag('Status reconcile: gateway callState=$gwState, clearing stuck $callState screen');
           callState = 'ended'; callStartedAt = null; stopAudio();
+          _stopRingAlerts();
           _callWatchdog?.cancel();
         }
         break;
@@ -397,7 +446,15 @@ class Relay {
         if (callState == 'ended' || callState == 'missed' ||
             callState == 'idle') callStartedAt = null; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
         callOwnerId = '${o['ownerId'] ?? ''}'; callOwnerName = '${o['ownerName'] ?? ''}';
-        if (callState == 'ringing') notify('Incoming call', callName.isNotEmpty ? callName : callNumber);
+        if (callState == 'ringing') {
+          audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
+          _startRingAlerts();
+          // Warm the audio engine during ringing so answer has no
+          // start-up gap (mic uplink stays gated until active).
+          startAudio();
+        }
+        if (callState == 'dialing') startAudio();
+        if (callState != 'ringing') _stopRingAlerts();
         if (callState == 'active' && isCallOwner) startAudio();
         if (callState == 'active' && !isCallOwner) {
           callState = 'answered_elsewhere'; stopAudio();
@@ -453,8 +510,11 @@ class Relay {
       // Optimistic dialing screen; gateway broadcast confirms/clears.
       callState = 'dialing'; callNumber = '${o['number'] ?? ''}';
       callName = ''; callOwnerId = deviceId; callOwnerName = deviceName;
+      audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
       _armCallWatchdog(); onChange();
+      startAudio(); // capture/playback ready before the far end answers
     }
+    if (o['type'] == 'answer') { _stopRingAlerts(); startAudio(); }
     if (o['type'] == 'hangup' || o['type'] == 'reject') _armEndWatchdog();
     o['deviceId'] = deviceId; o['deviceName'] = deviceName;
     if (['answer', 'reject', 'hangup', 'dial', 'dtmf'].contains(o['type'])) {
@@ -463,8 +523,10 @@ class Relay {
     try { ch?.sink.add(jsonEncode(o)); } catch (_) {}
   }
   Future<void> startKeepalive() async {
-    try { await audioChannel.invokeMethod('keepalive_start'); diag('Background keepalive on'); }
-    catch (e) { diag('Keepalive failed: $e'); }
+    try {
+      final r = await audioChannel.invokeMethod('keepalive_start');
+      diag('Background keepalive: $r');
+    } catch (e) { diag('Keepalive failed: $e'); }
   }
   Future<void> stopKeepalive() async {
     try { await audioChannel.invokeMethod('keepalive_stop'); } catch (_) {}
@@ -474,9 +536,16 @@ class Relay {
     send({'type': 'get_call_log'}); send({'type': 'get_sms'});
   }
   Future<void> startAudio() async {
-    try { await audioChannel.invokeMethod('start'); } catch (_) {}
+    try {
+      final r = await audioChannel.invokeMethod('start');
+      diag('Call audio engine: $r');
+    } catch (e) { diag('Call audio start failed: $e'); }
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
-      if (data is Uint8List && isCallOwner) { try { ch?.sink.add(data); } catch (_) {} }
+      // Mic uplink only while the call is actually active and ours.
+      if (data is Uint8List && isCallOwner && callState == 'active') {
+        audioTxFrames++;
+        try { ch?.sink.add(data); } catch (_) {}
+      }
     });
   }
   Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
@@ -542,7 +611,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void dispose() { _tick?.cancel(); WidgetsBinding.instance.removeObserver(this); super.dispose(); }
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && !relay.connected) relay.connect();
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      // Make sure background survival is armed before iOS suspends us.
+      relay.startKeepalive();
+    }
+    if (state == AppLifecycleState.resumed) {
+      if (!relay.connected || !relay.authed) {
+        relay.connect(); // snapshot replays a still-ringing call
+      } else {
+        relay.send({'type': 'get_status'});
+      }
+    }
   }
 
   @override
@@ -769,6 +849,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 '${relay.callState == 'active' ? (relay.lastAudioFrame != null && DateTime.now().difference(relay.lastAudioFrame!).inSeconds < 3 ? ' · audio flowing' : ' · waiting for audio…') : ''}',
                 style: TextStyle(
                     color: (relay.rttMs ?? 0) > 400 ? red : teal, fontSize: 13)),
+            if (relay.callState == 'active')
+              Padding(padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                    'audio ↓${relay.audioFrames} ↑${relay.audioTxFrames}'
+                    '${relay.gwAudioSent >= 0 ? ' · gateway ↓${relay.gwAudioSent} ↑${relay.gwAudioRecv}' : ''}'
+                    '${relay.gwAudioSource.isNotEmpty ? ' · ${relay.gwAudioSource}' : ''}',
+                    style: const TextStyle(color: dim2, fontSize: 11))),
             if (relay.waitingNumber.isNotEmpty) ...[
               const SizedBox(height: 12),
               Text('Call waiting: ${relay.waitingName.isNotEmpty ? relay.waitingName : relay.waitingNumber}',

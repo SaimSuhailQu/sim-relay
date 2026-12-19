@@ -1,6 +1,7 @@
 import Flutter
 import UIKit
 import AVFoundation
+import BackgroundTasks
 
 @main
 @objc class AppDelegate: FlutterAppDelegate {
@@ -19,6 +20,10 @@ import AVFoundation
   private var channelsRegistered = false
   private var keepaliveEngine: AVAudioEngine?
   private var keepalivePlayer: AVAudioPlayerNode?
+  private var keepaliveWanted = false
+  private var callAudioActive = false
+  private var scheduledFrames = 0 // playback backlog, for jitter control
+  private var observersRegistered = false
 
   override func application(_ application: UIApplication,
       didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
@@ -28,6 +33,8 @@ import AVFoundation
     let launched = super.application(application, didFinishLaunchingWithOptions: launchOptions)
     GeneratedPluginRegistrant.register(with: self)
     registerAudioChannels()
+    registerAudioObservers()
+    registerBackgroundRefresh()
     return launched
   }
 
@@ -49,10 +56,11 @@ import AVFoundation
     let method = FlutterMethodChannel(name: "simrelay/audio", binaryMessenger: binaryMessenger)
     method.setMethodCallHandler { [weak self] call, result in
       switch call.method {
-      case "start": self?.startAudio(); result(nil)
+      case "start": result(self?.startAudio() ?? "no self")
       case "stop": self?.stopAudio(); result(nil)
-      case "keepalive_start": self?.startKeepalive(); result(nil)
+      case "keepalive_start": result(self?.startKeepalive() ?? "no self")
       case "keepalive_stop": self?.stopKeepalive(); result(nil)
+      case "keepalive_status": result(self?.keepaliveStatus() ?? "unknown")
       case "play":
         if let data = call.arguments as? FlutterStandardTypedData { self?.play(data.data) }
         result(nil)
@@ -71,57 +79,162 @@ import AVFoundation
     events.setStreamHandler(AudioStreamHandler { [weak self] sink in self?.audioSink = sink })
   }
 
-  private func startAudio() {
-    guard let format = format, let graphFormat = graphFormat else { return }
+  // ---- background survival ----
+  // Sideloaded apps get no VoIP push, so a silent-audio keepalive is the
+  // only way the WebSocket survives backgrounding. It must restart after
+  // interruptions (real phone call, Siri, alarm), route changes and media
+  // resets, and it must get out of the way of call audio (two engines on
+  // one session with different categories = silent call audio).
+  private func registerAudioObservers() {
+    guard !observersRegistered else { return }
+    observersRegistered = true
+    let nc = NotificationCenter.default
+    nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+      guard let self = self,
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+      if type == .ended {
+        // Resume whichever audio should be running now.
+        if self.callAudioActive { _ = self.startAudio() }
+        else if self.keepaliveWanted { _ = self.startKeepalive() }
+      }
+    }
+    nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self = self else { return }
+      if self.keepaliveWanted && !self.callAudioActive &&
+          !(self.keepaliveEngine?.isRunning ?? false) { _ = self.startKeepalive() }
+    }
+    nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self = self else { return }
+      self.keepaliveEngine = nil; self.keepalivePlayer = nil
+      if self.callAudioActive { _ = self.startAudio() }
+      else if self.keepaliveWanted { _ = self.startKeepalive() }
+    }
+    nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self = self else { return }
+      if self.keepaliveWanted && !self.callAudioActive { _ = self.startKeepalive() }
+      self.scheduleBackgroundRefresh()
+    }
+  }
+  // BGAppRefresh: if iOS suspended us anyway, this wakes the app
+  // periodically so keepalive + connection can re-establish. It cannot
+  // resurrect a force-quit app (nothing can, sideloaded).
+  private func registerBackgroundRefresh() {
+    BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.simrelay.refresh", using: nil) { [weak self] task in
+      self?.scheduleBackgroundRefresh()
+      if self?.keepaliveWanted == true && self?.callAudioActive == false {
+        _ = self?.startKeepalive()
+      }
+      task.setTaskCompleted(success: true)
+    }
+  }
+  private func scheduleBackgroundRefresh() {
+    let req = BGAppRefreshTaskRequest(identifier: "com.simrelay.refresh")
+    req.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+    try? BGTaskScheduler.shared.submit(req)
+  }
+  private func keepaliveStatus() -> String {
+    let running = keepaliveEngine?.isRunning ?? false
+    return "wanted=\(keepaliveWanted) running=\(running) callAudio=\(callAudioActive) category=\(AVAudioSession.sharedInstance().category.rawValue)"
+  }
+
+  @discardableResult
+  private func startAudio() -> String {
+    guard let format = format, let graphFormat = graphFormat else { return "no audio format" }
+    // Keepalive engine must not fight the call engine for the session.
+    stopKeepaliveEngine()
+    callAudioActive = true
     let session = AVAudioSession.sharedInstance()
-    try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
-    try? session.setActive(true)
-    engine = AVAudioEngine(); player = AVAudioPlayerNode()
+    do {
+      try session.setCategory(.playAndRecord, mode: .voiceChat,
+                              options: [.defaultToSpeaker, .allowBluetooth])
+      try session.setPreferredIOBufferDuration(0.02)
+      try session.setActive(true)
+    } catch { return "session failed: \(error.localizedDescription)" }
+    if engine.isRunning { player.play(); return "already running" }
+    engine = AVAudioEngine(); player = AVAudioPlayerNode(); scheduledFrames = 0
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: graphFormat)
     let input = engine.inputNode
     let inFormat = input.outputFormat(forBus: 0)
     guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
-          let converter = AVAudioConverter(from: inFormat, to: format) else { return }
+          let converter = AVAudioConverter(from: inFormat, to: format) else {
+      return "mic format unavailable (rate=\(inFormat.sampleRate) ch=\(inFormat.channelCount))"
+    }
     input.removeTap(onBus: 0)
-    input.installTap(onBus: 0, bufferSize: 320, format: inFormat) { [weak self] buffer, _ in
-      guard let self = self, let format = self.format,
-            let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320) else { return }
-      var error: NSError?
-      converter.convert(to: out, error: &error) { _, status in status.pointee = .haveData; return buffer }
-      if error == nil, let ch = out.int16ChannelData, out.frameLength > 0 {
-        let data = Data(bytes: ch[0], count: Int(out.frameLength) * 2)
-        DispatchQueue.main.async { self.audioSink?(FlutterStandardTypedData(bytes: data)) }
+    input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
+      guard let self = self, let format = self.format else { return }
+      // Convert ALL of the input: output capacity scaled by rate ratio,
+      // loop until the converter has no more data (the old fixed 320-frame
+      // buffer silently truncated most of each mic buffer).
+      let ratio = 16000.0 / inFormat.sampleRate
+      var first = true
+      while true {
+        let cap = AVAudioFrameCount(max(320.0, Double(buffer.frameLength) * ratio + 64))
+        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: cap) else { return }
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error) { _, st in
+          if first { st.pointee = .haveData; return buffer }
+          st.pointee = .noDataNow; return nil
+        }
+        first = false
+        if error == nil, let ch = out.int16ChannelData, out.frameLength > 0 {
+          let data = Data(bytes: ch[0], count: Int(out.frameLength) * 2)
+          DispatchQueue.main.async { self.audioSink?(FlutterStandardTypedData(bytes: data)) }
+        }
+        if status != .haveData || out.frameLength == 0 { break }
       }
     }
-    do { try engine.start() } catch { return }
+    do { try engine.start() } catch { return "engine failed: \(error.localizedDescription)" }
     player.play()
+    return "running in=\(Int(inFormat.sampleRate))Hz"
   }
+
   // Background keepalive: silent looping playback keeps the app (and its
   // WebSocket) alive in the background so incoming calls/SMS can alert.
   // Costs some battery; user-toggleable in Settings, default ON.
-  private func startKeepalive() {
-    guard keepaliveEngine == nil, let format = graphFormat else { return }
+  @discardableResult
+  private func startKeepalive() -> String {
+    keepaliveWanted = true
+    if callAudioActive { return "deferred: call audio active" }
+    if keepaliveEngine?.isRunning == true { return "already running" }
+    stopKeepaliveEngine()
+    guard let format = graphFormat else { return "no audio format" }
     let session = AVAudioSession.sharedInstance()
-    try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-    try? session.setActive(true)
+    do {
+      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      try session.setActive(true)
+    } catch { return "session failed: \(error.localizedDescription)" }
     let eng = AVAudioEngine(); let node = AVAudioPlayerNode()
     eng.attach(node); eng.connect(node, to: eng.mainMixerNode, format: format)
-    guard let silent = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000) else { return }
+    guard let silent = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000) else { return "no buffer" }
     silent.frameLength = 16000 // 1s of silence, looped
-    do { try eng.start() } catch { return }
+    do { try eng.start() } catch { return "engine failed: \(error.localizedDescription)" }
     node.scheduleBuffer(silent, at: nil, options: .loops, completionHandler: nil)
     node.play()
     keepaliveEngine = eng; keepalivePlayer = node
+    scheduleBackgroundRefresh()
+    return "running"
   }
-  private func stopKeepalive() {
+  private func stopKeepaliveEngine() {
     keepalivePlayer?.stop(); keepaliveEngine?.stop()
     keepalivePlayer = nil; keepaliveEngine = nil
   }
-  private func stopAudio() {
-    engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
-    try? AVAudioSession.sharedInstance().setActive(false)
+  private func stopKeepalive() {
+    keepaliveWanted = false
+    stopKeepaliveEngine()
   }
+  private func stopAudio() {
+    callAudioActive = false
+    engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
+    scheduledFrames = 0
+    // Hand the session back to keepalive instead of deactivating it:
+    // setActive(false) here used to kill background survival after
+    // every call, so the next incoming call never arrived.
+    if keepaliveWanted { _ = startKeepalive() }
+    else { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+  }
+
   // Native QR scanner (AVFoundation) — no plugin, no extra entitlements,
   // builds cleanly for sideload. Returns the scanned string, nil on
   // cancel, or a CAMERA_DENIED FlutterError.
@@ -205,11 +318,18 @@ import AVFoundation
       let src = raw.bindMemory(to: Int16.self)
       for i in 0..<Int(frames) { out[0][i] = Float(src[i]) / 32768.0 }
     }
-    if !engine.isRunning { startAudio() }
+    if !engine.isRunning { _ = startAudio() }
     guard engine.isRunning else { return }
-    player.scheduleBuffer(buffer, completionHandler: nil)
+    // Jitter control: if playback backlog exceeds ~240ms, drop this frame
+    // to catch up instead of letting delay grow without bound.
+    if scheduledFrames > 3840 { return }
+    scheduledFrames += Int(frames)
+    player.scheduleBuffer(buffer) { [weak self] in
+      DispatchQueue.main.async { self?.scheduledFrames = max(0, (self?.scheduledFrames ?? 0) - Int(frames)) }
+    }
     if !player.isPlaying { player.play() }
   }
+
 }
 class AudioStreamHandler: NSObject, FlutterStreamHandler {
   let onListen: (FlutterEventSink?) -> Void
