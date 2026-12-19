@@ -48,7 +48,7 @@ jobs:
           sed -i '' 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual;/' ios/Runner.xcodeproj/project.pbxproj || true
           flutter build ios --release --no-codesign || xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           mkdir -p Payload
-          cp -r build/ios/iphoneos/Runner.app Payload/
+          APP=$(find build/ios -name Runner.app -maxdepth 5 | head -1); echo "App: $APP"; cp -r "$APP" Payload/
           zip -qry ../sim-relay-client.ipa Payload
           ls -l ../sim-relay-client.ipa
       - uses: actions/upload-artifact@v4
