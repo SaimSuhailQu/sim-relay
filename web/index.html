@@ -1,0 +1,1094 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SIM Relay — Web</title>
+<meta name="description" content="Calls and SMS through your Android gateway phone, from any browser. End-to-end encrypted (protocol v2).">
+<style>
+  /* Noir Graphite tokens — same values as the iPhone client / SSmart POS. */
+  :root{
+    --bg:#070708; --card:#17171A; --card-end:#101012;
+    --platinum:#EDEDEA; --ink:#F5F5F4; --dim:#8E8E93; --dim2:#6E6E72;
+    --border:rgba(255,255,255,.08); --border-hi:rgba(255,255,255,.16);
+    --green:#3CDC78; --red:#FF5A5A; --teal:#2DD4BF;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  html,body{margin:0; padding:0; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  #waves{position:fixed; inset:0; z-index:0; pointer-events:none}
+  #app{position:relative; z-index:1; max-width:540px; margin:0 auto;
+    padding:14px 16px 110px; min-height:100vh}
+  header{display:flex; align-items:center; gap:10px; padding:4px 0 10px}
+  header h1{font-size:20px; margin:0; letter-spacing:-.4px}
+  header .sub{color:var(--dim); font-size:12px}
+  .spacer{flex:1}
+  .card{background:linear-gradient(180deg,rgba(23,23,26,.42),rgba(16,16,18,.42));
+    border:1px solid var(--border); border-radius:16px; padding:16px; margin:10px 0;
+    backdrop-filter:blur(6px)}
+  .section{color:var(--dim); font-size:10px; font-weight:700; letter-spacing:2.8px;
+    text-transform:uppercase; margin:20px 0 4px; display:flex; align-items:center; gap:12px}
+  .section:after{content:""; flex:1; height:1px; background:rgba(237,237,234,.1)}
+  label{display:block; color:var(--dim); font-size:12px; margin:12px 0 5px}
+  input,select,textarea{width:100%; background:rgba(23,23,26,.65); color:var(--ink);
+    border:1px solid var(--border); border-radius:12px; padding:12px; font-size:16px; outline:none}
+  input:focus,select:focus,textarea:focus{border-color:var(--border-hi)}
+  button{font:inherit; cursor:pointer; border-radius:14px; padding:12px 16px;
+    border:1px solid var(--border-hi); background:transparent; color:var(--platinum)}
+  button.primary{background:var(--platinum); color:var(--bg); border-color:var(--platinum); font-weight:800}
+  button:disabled{opacity:.45; cursor:default}
+  .row{display:flex; gap:10px; align-items:center}
+  .row>*{flex:1}
+  .note{color:var(--dim); font-size:12px; line-height:1.5}
+  .err{color:var(--red); font-size:13px; min-height:18px}
+  /* floating status pill */
+  #pill{position:fixed; left:16px; right:16px; bottom:76px; z-index:5;
+    max-width:508px; margin:0 auto; height:48px; border-radius:999px;
+    background:rgba(23,23,26,.5); border:1px solid var(--border-hi);
+    backdrop-filter:blur(12px); display:flex; align-items:center; gap:9px;
+    padding:0 16px; font-size:13px; font-weight:600; cursor:pointer}
+  #pill .dot{width:9px; height:9px; border-radius:50%; background:var(--red); flex:none}
+  #pill.ok .dot{background:var(--green)}
+  #pill span{white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  /* floating tab dock */
+  #dock{position:fixed; left:16px; right:16px; bottom:14px; z-index:5;
+    max-width:508px; margin:0 auto; border-radius:999px;
+    background:rgba(23,23,26,.5); border:1px solid var(--border-hi);
+    backdrop-filter:blur(12px); display:flex; padding:6px}
+  #dock button{flex:1; border:0; border-radius:999px; padding:8px 0 6px;
+    color:var(--dim2); font-size:10px; font-weight:600; background:transparent}
+  #dock button.sel{background:rgba(237,237,234,.2); color:var(--platinum)}
+  #dock .ic{display:block; font-size:19px; line-height:1.15}
+  .tab{display:none} .tab.sel{display:block}
+  /* keypad */
+  #dialNum{font-size:32px; font-weight:600; text-align:center; min-height:44px;
+    word-break:break-all; padding:10px 0 2px}
+  #dialName{text-align:center; color:var(--teal); min-height:20px; font-size:14px}
+  .keys{display:grid; grid-template-columns:repeat(3,76px); gap:14px 26px;
+    justify-content:center; margin:16px 0}
+  .key{width:76px; height:76px; border-radius:50%; padding:0;
+    background:linear-gradient(180deg,rgba(23,23,26,.42),rgba(16,16,18,.42));
+    border:1px solid var(--border); color:var(--ink); font-size:32px; font-weight:500}
+  .key small{display:block; font-size:10px; letter-spacing:2.2px; color:var(--dim); font-weight:600}
+  .key:active{background:rgba(237,237,234,.18)}
+  .callBtn{width:72px; height:72px; border-radius:50%; border:0; font-size:30px; color:#fff}
+  .callBtn.green{background:var(--green)} .callBtn.red{background:var(--red)}
+  .center{text-align:center}
+  /* lists */
+  .item{display:flex; gap:12px; align-items:center; padding:11px 4px;
+    border-bottom:1px solid var(--border); cursor:pointer; width:100%;
+    background:none; border-left:0; border-right:0; border-top:0; text-align:left; border-radius:0}
+  .item:last-child{border-bottom:0}
+  .avatar{width:42px; height:42px; border-radius:50%; flex:none;
+    background:rgba(237,237,234,.08); color:var(--platinum); font-weight:700;
+    display:flex; align-items:center; justify-content:center; overflow:hidden}
+  .avatar img{width:100%; height:100%; object-fit:cover}
+  .item .t{color:var(--ink); font-weight:600; font-size:15px}
+  .item .s{color:var(--dim); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .item .when{color:var(--dim2); font-size:12px; flex:none}
+  .empty{color:var(--dim); text-align:center; padding:34px 18px; line-height:1.6}
+  .missed{color:var(--red)} .incoming{color:var(--green)}
+  /* SMS thread */
+  .bubble{max-width:78%; padding:10px 13px; border-radius:16px; margin:6px 0;
+    line-height:1.45; word-break:break-word; white-space:pre-wrap}
+  .bubble.me{background:rgba(60,220,120,.16); border:1px solid rgba(60,220,120,.35); margin-left:auto}
+  .bubble.them{background:rgba(23,23,26,.65); border:1px solid var(--border)}
+  .bubble .when{display:block; color:var(--dim2); font-size:11px; margin-top:4px}
+  /* call overlay */
+  #callScreen{position:fixed; inset:0; z-index:10; background:var(--bg); display:none}
+  #callScreen.sel{display:block}
+  #callInner{position:relative; z-index:1; height:100%; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; padding:24px; text-align:center}
+  #callState{color:var(--dim); font-size:16px}
+  #callWho{font-size:36px; font-weight:700; margin:14px 0 4px; word-break:break-all}
+  #callNum{color:var(--dim); font-size:18px}
+  #callMeta{color:var(--teal); font-size:13px; margin-top:12px; min-height:18px}
+  #callCounters{color:var(--dim2); font-size:11px; min-height:16px}
+  .callRow{display:flex; gap:56px; justify-content:center; margin:30px 0 20px}
+  .chipRow{display:flex; gap:10px; flex-wrap:wrap; justify-content:center}
+  .chipRow button{padding:10px 14px; font-size:14px}
+  #dtmfKeys{display:none; grid-template-columns:repeat(3,62px); gap:12px 22px; margin-top:18px}
+  #dtmfKeys.sel{display:grid}
+  #dtmfKeys .key{width:62px; height:62px; font-size:26px}
+  #log{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11px; color:var(--dim);
+    white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto}
+  .hidden{display:none !important}
+  @media (prefers-reduced-motion: reduce){ *{transition:none !important} }
+</style>
+</head>
+<body>
+<canvas id="waves" aria-hidden="true"></canvas>
+
+<div id="app">
+  <header>
+    <div>
+      <h1>SIM Relay</h1>
+      <div class="sub">Web client · calls + SMS via your gateway phone</div>
+    </div>
+    <div class="spacer"></div>
+    <button id="refreshBtn" aria-label="Reconnect" title="Reconnect">↻</button>
+  </header>
+
+  <!-- KEYPAD -->
+  <section class="tab" id="tab-keypad" aria-label="Keypad">
+    <div id="dialNum" aria-live="polite"></div>
+    <div id="dialName"></div>
+    <div class="keys" id="dialKeys"></div>
+    <div class="row" style="max-width:320px;margin:0 auto">
+      <button class="callBtn green" id="dialCall" aria-label="Call" style="margin:0 auto">📞</button>
+      <button id="dialBack" aria-label="Delete last digit" style="flex:none">⌫</button>
+    </div>
+    <p class="note center">Long-press 0 for +. The call runs on the gateway SIM; this browser is the handset.</p>
+  </section>
+
+  <!-- RECENTS -->
+  <section class="tab" id="tab-recents" aria-label="Recents">
+    <input id="recentsSearch" type="search" placeholder="Search recents" aria-label="Search recents">
+    <div class="card" id="recentsList"></div>
+  </section>
+
+  <!-- CONTACTS -->
+  <section class="tab" id="tab-contacts" aria-label="Contacts">
+    <input id="contactsSearch" type="search" placeholder="Search contacts (name or number)" aria-label="Search contacts">
+    <div class="card" id="contactsList"></div>
+  </section>
+
+  <!-- MESSAGES -->
+  <section class="tab" id="tab-messages" aria-label="Messages">
+    <div id="threadListWrap">
+      <input id="smsSearch" type="search" placeholder="Search messages" aria-label="Search messages">
+      <div class="card" id="threadList"></div>
+      <button id="newSmsBtn" style="width:100%">✎ New message</button>
+    </div>
+    <div id="threadWrap" class="hidden">
+      <div class="row">
+        <button id="threadBack" style="flex:none" aria-label="Back to conversations">‹ Back</button>
+        <div>
+          <div id="threadTitle" style="font-weight:700"></div>
+          <div id="threadSub" class="note"></div>
+        </div>
+        <button id="threadCall" style="flex:none" aria-label="Call this number">📞</button>
+      </div>
+      <div id="threadBody" style="margin:12px 0"></div>
+      <div class="row">
+        <textarea id="smsCompose" rows="2" placeholder="Message…" aria-label="Message text"></textarea>
+        <button class="primary" id="smsSend" style="flex:none">Send</button>
+      </div>
+      <p class="note" id="smsStatus"></p>
+    </div>
+  </section>
+
+  <!-- PAIRING / SETTINGS -->
+  <section class="tab" id="tab-settings" aria-label="Pairing and settings">
+    <div class="section">Pairing</div>
+    <div class="card">
+      <label for="fName">This device name</label>
+      <input id="fName" autocomplete="off" placeholder="Web browser">
+      <label for="fCode">Pairing code (from gateway screen)</label>
+      <input id="fCode" autocomplete="off" autocapitalize="characters" placeholder="ABCD2345">
+      <label for="fSecret">Pairing secret (from gateway QR — strong encryption)</label>
+      <input id="fSecret" autocomplete="off" placeholder="Leave empty for code-only pairing">
+      <label for="fHost">Gateway local IP (same Wi-Fi)</label>
+      <input id="fHost" autocomplete="off" inputmode="decimal" placeholder="192.168.1.5">
+      <label for="fRelay">Internet relay URL</label>
+      <input id="fRelay" autocomplete="off" placeholder="wss://sim-relay.saimsuhailqu.workers.dev">
+      <label for="fMode">Connection</label>
+      <select id="fMode">
+        <option value="auto">Auto (Wi-Fi first, then internet)</option>
+        <option value="local">Same Wi-Fi only</option>
+        <option value="internet">Internet relay only</option>
+      </select>
+      <p class="note" id="pairNote"></p>
+      <div class="err" id="pairErr" role="alert"></div>
+      <button class="primary" id="connectBtn" style="width:100%">Save + connect</button>
+      <div style="height:10px"></div>
+      <button id="scanBtn" style="width:100%">📷 Scan gateway QR (camera)</button>
+      <label for="fPaste">…or paste the QR payload</label>
+      <input id="fPaste" autocomplete="off" placeholder="simrelay://pair?code=…&amp;s=…">
+      <div style="height:10px"></div>
+      <button id="pasteBtn" style="width:100%">Use pasted payload</button>
+      <p class="note">Pairing is stored only in this browser (localStorage). Anyone with
+        this browser profile can use the line — use “Forget pairing” on shared computers.
+        Code-only pairing works but is weaker: the relay room name is the code, so scan
+        or paste the QR payload for strong encryption.</p>
+      <button id="forgetBtn" style="width:100%;color:var(--red)">Forget pairing on this browser</button>
+    </div>
+
+    <div class="section">Alerts</div>
+    <div class="card">
+      <div class="row">
+        <button id="notifBtn">Enable browser notifications</button>
+        <button id="ringTestBtn">Test ringtone</button>
+      </div>
+      <p class="note">Incoming calls ring in this tab (sound + vibration where supported).
+        Keep the tab open — a closed tab cannot ring; there is no web push in this client.</p>
+    </div>
+
+    <div class="section">About</div>
+    <div class="card">
+      <p class="note" style="margin:0">SIM Relay web client v1.6.0 · protocol v2 end-to-end
+        encryption (AES-256-GCM, HKDF keys from pairing code + QR secret). The internet
+        relay only forwards ciphertext. Audio is 16 kHz PCM, same wire format as the
+        iPhone client. Microphone needs https (or localhost) and your permission;
+        same-Wi-Fi <code>ws://</code> only works when this page itself is served over
+        http on your LAN — from an https page the browser blocks it, so use the relay.</p>
+    </div>
+
+    <div class="section">Diagnostics</div>
+    <div class="card"><div id="log" aria-label="Diagnostics log"></div></div>
+  </section>
+</div>
+
+<div id="pill" role="button" tabindex="0" aria-label="Connection status — open pairing">
+  <div class="dot"></div><span id="pillText">Not connected</span>
+</div>
+<nav id="dock" aria-label="Main">
+  <button data-tab="keypad"><span class="ic">⌨</span>Keypad</button>
+  <button data-tab="recents"><span class="ic">◷</span>Recents</button>
+  <button data-tab="contacts"><span class="ic">👤</span>Contacts</button>
+  <button data-tab="messages"><span class="ic">💬</span>Messages</button>
+  <button data-tab="settings"><span class="ic">⚙</span>Pairing</button>
+</nav>
+
+<!-- CALL SCREEN -->
+<div id="callScreen" role="dialog" aria-label="Call">
+  <div id="callInner">
+    <div id="callState">Incoming call</div>
+    <div class="avatar" id="callAvatar" style="width:72px;height:72px;font-size:26px;margin-top:16px">?</div>
+    <div id="callWho"></div>
+    <div id="callNum"></div>
+    <div id="callMeta"></div>
+    <div id="callCounters"></div>
+    <div class="keys" id="dtmfKeys"></div>
+    <div class="callRow">
+      <button class="callBtn green hidden" id="answerBtn" aria-label="Answer">📞</button>
+      <button class="callBtn red" id="endBtn" aria-label="Reject or end call">📞</button>
+    </div>
+    <div class="chipRow">
+      <button id="muteBtn" class="hidden">Mute</button>
+      <button id="dtmfBtn" class="hidden">Keypad</button>
+      <button id="holdBtn" class="hidden">Hold</button>
+    </div>
+    <p class="note" id="callHint"></p>
+  </div>
+</div>
+
+<script type="module">
+import { SimSession, deriveKeys, sha256Hex, parsePairingPayload,
+         randomBytes, b64encode, b64decode, Backoff } from './protocol.mjs';
+
+const $ = (id) => document.getElementById(id);
+const DEFAULT_RELAY = 'wss://sim-relay.saimsuhailqu.workers.dev';
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('simrelay.' + k); return v == null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('simrelay.' + k, v); } catch (e) {} },
+  del(k) { try { localStorage.removeItem('simrelay.' + k); } catch (e) {} },
+};
+let deviceId = store.get('deviceId', '');
+if (!deviceId) {
+  deviceId = 'web-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e6).toString(36);
+  store.set('deviceId', deviceId);
+}
+
+const S = {
+  ws: null, session: null, authed: false, connected: false, terminal: false,
+  path: '', status: 'Not connected', code: '', secret: '', strong: false,
+  callState: 'idle', callNumber: '', callName: '', ownerId: '', muted: false,
+  answering: false, callStartedAt: null, battery: -1, charging: false, rtt: null,
+  contacts: [], callLog: [], sms: [], sim: '',
+  audioDown: 0, audioUp: 0, lastAudioAt: 0, gen: 0, retry: 0,
+  pingSentAt: 0, lastMsgAt: 0, threadAddress: '', smsSeq: 0,
+};
+const logLines = [];
+function diag(m) {
+  logLines.unshift(new Date().toTimeString().slice(0, 8) + ' ' + m);
+  if (logLines.length > 80) logLines.pop();
+  $('log').textContent = logLines.join('\n');
+}
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g,
+  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const digits = (n) => String(n || '').replace(/[^0-9]/g, '');
+function contactName(number) {
+  const d = digits(number);
+  if (d.length < 7) return '';
+  const hit = S.contacts.find((c) => {
+    const cd = digits(c.number);
+    return cd.length >= 10 && d.length >= 10 && cd.slice(-10) === d.slice(-10);
+  });
+  return hit ? hit.name : '';
+}
+function initials(name, number) {
+  const w = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!w.length) return digits(number) ? '#' : '?';
+  return (w[0][0] + (w.length > 1 ? w[w.length - 1][0] : '')).toUpperCase();
+}
+function fmtWhen(ms) {
+  if (!ms) return '';
+  const d = new Date(ms), now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
+
+/* ---------- ASCII waves background (same field as the apps) ---------- */
+(function waves() {
+  const cv = $('waves'), ctx = cv.getContext('2d');
+  function draw() {
+    cv.width = innerWidth; cv.height = innerHeight;
+    const chars = ' .:-=+*#%@', fs = 11, cellW = 6.6, cellH = 12.65;
+    const cols = Math.ceil(cv.width / cellW), rows = Math.ceil(cv.height / cellH);
+    ctx.font = fs + 'px Menlo, Consolas, monospace';
+    ctx.fillStyle = 'rgba(160,160,175,0.18)';
+    for (let r = 0; r < rows; r++) {
+      let line = '';
+      for (let c = 0; c < cols; c++) {
+        const x = c / cols, y = r / rows;
+        const wave = 0.5 + 0.5 * Math.sin((x * 3 + y * 6) * Math.PI + Math.sin(x * 10) * 1.2);
+        line += chars[Math.min(chars.length - 1, Math.floor(wave * 0.55 * chars.length))];
+      }
+      ctx.fillText(line, 0, (r + 1) * cellH);
+    }
+  }
+  draw(); addEventListener('resize', draw);
+})();
+
+/* ---------- tabs ---------- */
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('sel', t.id === 'tab-' + name));
+  document.querySelectorAll('#dock button').forEach((b) => b.classList.toggle('sel', b.dataset.tab === name));
+}
+document.querySelectorAll('#dock button').forEach((b) =>
+  b.addEventListener('click', () => showTab(b.dataset.tab)));
+$('pill').addEventListener('click', () => showTab('settings'));
+
+/* ---------- status pill ---------- */
+function renderPill() {
+  const pill = $('pill');
+  pill.classList.toggle('ok', S.authed);
+  let text;
+  if (S.authed) {
+    text = S.path + (S.battery >= 0 ? ' · gateway ' + S.battery + '%' + (S.charging ? ' charging' : '') : '')
+      + (S.rtt != null ? ' · ' + S.rtt + ' ms' : '')
+      + (S.strong ? ' · encrypted' : ' · CODE-ONLY pairing');
+  } else text = S.status;
+  $('pillText').textContent = text;
+}
+
+/* ---------- connection (protocol v2, mirrors iPhone client) ---------- */
+let pingTimer = null, retryTimer = null, authTimer = null;
+function settings() {
+  return {
+    name: ($('fName').value || 'Web browser').trim() || 'Web browser',
+    code: $('fCode').value.trim().toUpperCase(),
+    secret: $('fSecret').value.trim(),
+    host: $('fHost').value.trim(),
+    relay: $('fRelay').value.trim() || DEFAULT_RELAY,
+    mode: $('fMode').value,
+  };
+}
+function saveSettings() {
+  const s = settings();
+  store.set('name', s.name); store.set('code', s.code); store.set('secret', s.secret);
+  store.set('host', s.host); store.set('relay', s.relay); store.set('mode', s.mode);
+  return s;
+}
+function loadSettings() {
+  $('fName').value = store.get('name', 'Web browser');
+  $('fCode').value = store.get('code', '');
+  $('fSecret').value = store.get('secret', '');
+  $('fHost').value = store.get('host', '');
+  $('fRelay').value = store.get('relay', DEFAULT_RELAY);
+  $('fMode').value = store.get('mode', 'auto');
+}
+function connect() {
+  const s = saveSettings();
+  S.terminal = false;
+  if (!s.code) { S.status = 'Enter pairing code in Pairing'; renderPill(); showTab('settings'); return; }
+  S.code = s.code; S.secret = s.secret;
+  const paths = [];
+  const localAllowed = location.protocol !== 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname);
+  if ((s.mode === 'local' || s.mode === 'auto') && s.host) {
+    if (localAllowed) paths.push('local');
+    else diag('Same-Wi-Fi ws:// blocked from https page (mixed content) — using internet relay');
+  }
+  if ((s.mode === 'internet' || s.mode === 'auto') && s.relay) paths.push('internet');
+  if (!paths.length) {
+    S.status = s.mode === 'local'
+      ? (localAllowed ? 'Enter gateway local IP in Pairing' : 'Local ws:// needs this page served over http on your LAN')
+      : 'Enter relay URL in Pairing';
+    renderPill(); return;
+  }
+  clearTimeout(retryTimer);
+  attempt(paths, 0, s);
+}
+function attempt(paths, idx, s) {
+  const gen = ++S.gen;
+  const path = paths[idx];
+  const label = path === 'local' ? 'Same Wi-Fi' : 'Internet relay';
+  const url = path === 'internet'
+    ? s.relay.replace(/\/$/, '') + '/?room=' + encodeURIComponent(s.code) + '&role=client'
+    : 'ws://' + s.host + ':8765';
+  try { if (S.ws) S.ws.close(); } catch (e) {}
+  S.connected = false; S.authed = false; S.path = ''; S.session = null;
+  S.status = 'Connecting · ' + label + '…'; renderPill();
+  diag('Connecting via ' + label + ': ' + url);
+  let ws;
+  try { ws = new WebSocket(url); } catch (e) { attemptFailed(paths, idx, s, gen); return; }
+  ws.binaryType = 'arraybuffer';
+  S.ws = ws;
+  const clientSalt = randomBytes(16);
+  clearTimeout(authTimer);
+  authTimer = setTimeout(() => {
+    if (gen !== S.gen || S.authed || S.terminal) return;
+    diag(label + ' encrypted handshake did not complete in 5s');
+    if (path === 'internet' && idx + 1 >= paths.length) {
+      S.status = 'Gateway did not answer — update the gateway app (both sides must update)';
+      renderPill();
+    }
+    attemptFailed(paths, idx, s, gen);
+  }, 5000);
+  ws.onopen = () => {
+    if (gen !== S.gen) return;
+    S.connected = true; S.lastMsgAt = Date.now();
+    if (path === 'internet') {
+      // Handshake step 1 via relay (metadata only): our salt + device.
+      ws.send(JSON.stringify({ type: 'hello2', v: 2, d: deviceId,
+        deviceName: s.name, clientSalt: b64encode(clientSalt) }));
+    }
+    // Local: gateway speaks first with hello2 (its salt + nonce).
+  };
+  ws.onmessage = async (ev) => {
+    if (gen !== S.gen) return;
+    S.connected = true; S.lastMsgAt = Date.now();
+    if (ev.data instanceof ArrayBuffer) {
+      if (S.session) {
+        const frame = await S.session.decryptAudio(new Uint8Array(ev.data));
+        if (frame) playAudio(frame);
+      }
+      return;
+    }
+    onText(ev.data, path, s, clientSalt);
+  };
+  ws.onclose = () => { if (gen === S.gen) attemptFailed(paths, idx, s, gen); };
+  ws.onerror = () => { if (gen === S.gen) attemptFailed(paths, idx, s, gen); };
+}
+function attemptFailed(paths, idx, s, gen) {
+  if (gen !== S.gen || S.terminal) return;
+  clearTimeout(authTimer); clearInterval(pingTimer);
+  S.connected = false; S.authed = false; S.path = ''; S.session = null;
+  try { if (S.ws) S.ws.close(); } catch (e) {}
+  if (idx + 1 < paths.length) {
+    S.status = 'Same Wi-Fi unreachable — trying Internet relay…'; renderPill();
+    attempt(paths, idx + 1, s);
+  } else {
+    const delay = Backoff.delayMs(S.retry++, Math.random());
+    S.status = 'Disconnected — reconnecting in ' + Math.round(delay / 1000) + 's';
+    renderPill(); diag('Reconnect backoff: ' + delay + 'ms');
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { if (!S.terminal) connect(); }, delay);
+  }
+}
+async function beginAuth(o, path, s, clientSalt) {
+  if (S.authed) return; // duplicate ack must not reset a live session
+  try {
+    const keys = await deriveKeys(S.code, S.secret, b64decode(o.gwSalt), clientSalt);
+    S.session = new SimSession(deviceId, keys);
+    S.ws.send(JSON.stringify({ type: 'auth2_hello', v: 2, d: deviceId,
+      deviceName: s.name, clientSalt: b64encode(clientSalt) }));
+    const token = await sha256Hex(S.code + ':' + o.nonce);
+    sendRaw({ type: 'auth2', token, deviceId, deviceName: s.name, proto: 2 });
+    diag('Encrypted handshake sent via ' + path +
+      ' (' + (S.secret ? 'QR-secret' : 'code-only') + ' pairing)');
+  } catch (e) {
+    S.status = 'Encryption unavailable: ' + e.message; renderPill(); diag(S.status);
+  }
+}
+async function onText(text, path, s, clientSalt) {
+  let o;
+  try { o = JSON.parse(text); } catch (e) { diag('Bad message from gateway'); return; }
+  try {
+    if (o.type === 'hello2') await beginAuth(o, path, s, clientSalt);
+    else if (o.type === 'hello2_ack') { if (o.d === deviceId) await beginAuth(o, path, s, clientSalt); }
+    else if (o.type === 'enc') {
+      if (o.d !== deviceId) return; // another device's copy
+      const plain = S.session ? await S.session.decryptText(o.n, o.c) : null;
+      if (plain == null) { diag('Encrypted message failed verification — dropped'); return; }
+      onInner(JSON.parse(plain), path);
+    } else if (o.type === 'auth_challenge') {
+      clearTimeout(authTimer); S.terminal = true;
+      S.status = 'Gateway app is an old version — update it, then reconnect';
+      diag('Old plaintext gateway refused — upgrade needed'); renderPill();
+      try { S.ws.close(); } catch (e) {}
+    } else if (o.type === 'error') {
+      if (o.d != null && o.d !== deviceId) return;
+      const m = String(o.message || '');
+      if (!S.authed && S.session && m.includes('encrypted protocol')) return;
+      if (m) {
+        S.status = m; diag('Gateway: ' + m); renderPill();
+        if (m.includes('revoked') || m.includes('rotated')) {
+          S.terminal = true; clearTimeout(retryTimer);
+        }
+      }
+    } else diag('Ignored plaintext message from gateway: ' + o.type);
+  } catch (e) { diag('Message handling error (ignored): ' + e.message); }
+}
+const sendQueue = [];
+function sendRaw(o) {
+  if (!S.session || !S.ws || S.ws.readyState !== WebSocket.OPEN) return;
+  S.session.encryptText(JSON.stringify(o)).then((env) => {
+    if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(env);
+  }).catch((e) => diag('Send failed: ' + e.message));
+}
+function send(o) {
+  o.deviceId = deviceId; o.deviceName = settings().name;
+  if (!S.authed || !S.session) {
+    if (sendQueue.length < 20) sendQueue.push(o);
+    diag('Queued ' + o.type + ' until connected');
+    return;
+  }
+  sendRaw(o);
+}
+function refreshAll() {
+  ['get_status', 'get_contacts', 'get_call_log', 'get_sms'].forEach((t) => send({ type: t }));
+}
+function startPing() {
+  clearInterval(pingTimer);
+  pingTimer = setInterval(() => {
+    if (!S.authed) return;
+    if (Date.now() - S.lastMsgAt > 16000) {
+      diag('No gateway message for 16s — reconnecting');
+      S.lastMsgAt = Date.now(); connect(); return;
+    }
+    if (S.pingSentAt) return;
+    S.pingSentAt = Date.now();
+    send({ type: 'ping' });
+    setTimeout(() => { S.pingSentAt = 0; }, 4000);
+  }, 5000);
+}
+
+/* ---------- gateway messages ---------- */
+function onInner(o, path) {
+  switch (o.type) {
+    case 'auth_ok': {
+      S.authed = true; S.retry = 0; S.strong = o.strongPairing === true;
+      S.path = path === 'internet' ? 'Internet relay' : 'Same Wi-Fi';
+      S.status = 'Connected · ' + S.path + ' · encrypted';
+      diag('Connected via ' + S.path + ' (AES-GCM, ' +
+        (S.strong ? 'QR-secret' : 'CODE-ONLY — paste/scan QR for strong encryption') + ')');
+      while (sendQueue.length) sendRaw(sendQueue.shift());
+      refreshAll(); startPing(); renderPill();
+      break;
+    }
+    case 'auth_fail':
+      clearTimeout(authTimer); S.terminal = true; clearTimeout(retryTimer);
+      S.status = o.message || 'Pairing failed — check code / QR payload';
+      $('pairErr').textContent = S.status; renderPill(); break;
+    case 'pong':
+      if (S.pingSentAt) { S.rtt = Date.now() - S.pingSentAt; S.pingSentAt = 0; renderPill(); }
+      break;
+    case 'status': {
+      S.sim = o.sim || '';
+      if (typeof o.battery === 'number') S.battery = o.battery;
+      S.charging = o.charging === true;
+      const gw = o.callState || '';
+      if (['ringing', 'active', 'dialing', 'holding'].includes(gw) &&
+          !['ringing', 'active', 'dialing', 'holding'].includes(S.callState)) {
+        setCallState(gw, o.callNumber || '', '');
+      }
+      if (['idle', 'ended', 'missed'].includes(gw) &&
+          ['ringing', 'active', 'dialing', 'holding'].includes(S.callState)) {
+        setCallState('ended', S.callNumber, S.callName);
+      }
+      renderPill(); break;
+    }
+    case 'contacts': S.contacts = o.items || []; renderContacts(); renderDialName(); break;
+    case 'call_log': S.callLog = o.items || []; renderRecents(); break;
+    case 'sms_list': S.sms = o.items || []; renderThreads(); renderThread(); break;
+    case 'sms_in':
+      S.sms.unshift({ address: o.address, body: o.body, date: o.date, kind: 1, threadHead: true });
+      notify('SMS ' + (o.name || o.address), o.body || '');
+      renderThreads(); renderThread(); break;
+    case 'mms_in':
+      S.sms.unshift({ address: o.address, body: o.body, date: o.date, kind: 1, threadHead: true });
+      notify('MMS ' + (o.name || o.address), o.subject || o.body || '');
+      renderThreads(); renderThread(); break;
+    case 'sms_status':
+      $('smsStatus').textContent = 'Message ' + o.status + (o.status === 'sent' ? ' ✓' : '');
+      if (o.status === 'sent') send({ type: 'get_sms' });
+      break;
+    case 'call_state':
+      diag('Call state ' + S.callState + ' -> ' + o.state + ' ' + (o.number || ''));
+      S.ownerId = o.ownerId || '';
+      if (typeof o.muted === 'boolean') S.muted = o.muted;
+      setCallState(o.state, o.number || '', o.name || '');
+      if (o.state === 'active' && S.ownerId && S.ownerId !== deviceId) {
+        setCallState('answered_elsewhere', S.callNumber, S.callName);
+      }
+      if (o.state === 'missed') {
+        notify('Missed call', S.callName || S.callNumber);
+        send({ type: 'get_call_log' });
+      }
+      if (o.state === 'ended') send({ type: 'get_call_log' });
+      break;
+    case 'call_waiting':
+      notify('Call waiting', 'Second call: ' + (o.name || o.number));
+      diag('Call waiting: ' + (o.name || o.number)); break;
+    case 'alert': notify(o.title || 'Gateway alert', o.body || ''); break;
+    case 'diag': diag('Gateway: ' + o.message); break;
+    case 'error': S.status = o.message || S.status; diag('Gateway error: ' + o.message); renderPill(); break;
+  }
+}
+function notify(title, body) {
+  try {
+    if ('Notification' in window && Notification.permission === 'granted') {
+      new Notification(title, { body: String(body || '') });
+    }
+  } catch (e) {}
+}
+
+/* ---------- call state + ringtone ---------- */
+let ringTimer = null, ringNodes = null, durationTimer = null;
+function setCallState(state, number, name) {
+  const prev = S.callState;
+  S.callState = state;
+  if (number) S.callNumber = number;
+  S.callName = name || contactName(S.callNumber) || S.callName;
+  if (state === 'ringing' && prev !== 'ringing') {
+    S.audioDown = 0; S.audioUp = 0; S.answering = false; S.callStartedAt = null;
+    startRing();
+    notify('Incoming call', S.callName || S.callNumber);
+  }
+  if (state !== 'ringing') stopRing();
+  if (state === 'active') {
+    S.answering = false;
+    if (!S.callStartedAt) S.callStartedAt = Date.now();
+    if (!S.ownerId || S.ownerId === deviceId) startMic();
+  }
+  if (['ended', 'missed', 'idle', 'answered_elsewhere'].includes(state)) {
+    S.callStartedAt = null; S.answering = false; S.muted = false; stopMic();
+    if (state !== 'idle') setTimeout(() => {
+      if (['ended', 'missed', 'answered_elsewhere'].includes(S.callState)) {
+        S.callState = 'idle'; S.callNumber = ''; S.callName = ''; S.ownerId = '';
+        renderCall();
+      }
+    }, 1800);
+  }
+  renderCall();
+}
+function renderCall() {
+  const inCall = ['ringing', 'active', 'dialing', 'holding'].includes(S.callState);
+  const show = inCall || ['ended', 'missed', 'answered_elsewhere'].includes(S.callState);
+  $('callScreen').classList.toggle('sel', show);
+  if (!show) { clearInterval(durationTimer); return; }
+  const dur = S.callStartedAt ? Math.floor((Date.now() - S.callStartedAt) / 1000) : 0;
+  const durText = Math.floor(dur / 60) + ':' + String(dur % 60).padStart(2, '0');
+  $('callState').textContent =
+    S.callState === 'ringing' ? 'Incoming call'
+    : S.callState === 'dialing' ? 'Dialing…'
+    : S.callState === 'holding' ? 'On hold · ' + durText
+    : S.callState === 'active' ? 'In call · ' + durText + (S.muted ? ' · muted' : '')
+    : S.callState === 'missed' ? 'Missed call'
+    : S.callState === 'answered_elsewhere' ? 'Answered on another device'
+    : 'Call ended';
+  $('callWho').textContent = S.callName || S.callNumber || 'Unknown';
+  $('callNum').textContent = S.callName ? S.callNumber : '';
+  $('callAvatar').textContent = initials(S.callName, S.callNumber);
+  $('callMeta').textContent = (S.path || 'Connecting') +
+    (S.rtt != null ? ' · ' + S.rtt + ' ms' : '') +
+    (S.callState === 'active'
+      ? (Date.now() - S.lastAudioAt < 3000 && S.lastAudioAt ? ' · audio flowing' : ' · waiting for audio…')
+      : '');
+  $('callCounters').textContent = inCall
+    ? 'audio ↓' + S.audioDown + ' ↑' + S.audioUp + ' frames' : '';
+  $('answerBtn').classList.toggle('hidden', S.callState !== 'ringing');
+  $('endBtn').classList.toggle('hidden', !inCall);
+  $('endBtn').setAttribute('aria-label', S.callState === 'ringing' ? 'Reject call' : 'End call');
+  const active = S.callState === 'active' || S.callState === 'holding';
+  $('muteBtn').classList.toggle('hidden', !active);
+  $('muteBtn').textContent = S.muted ? 'Unmute' : 'Mute';
+  $('dtmfBtn').classList.toggle('hidden', !active);
+  $('holdBtn').classList.toggle('hidden', !active);
+  $('holdBtn').textContent = S.callState === 'holding' ? 'Resume' : 'Hold';
+  $('callHint').textContent = S.callState === 'ringing'
+    ? 'Answering opens your microphone for this call only.'
+    : 'Use headphones or keep volume moderate to reduce echo.';
+  clearInterval(durationTimer);
+  if (inCall) durationTimer = setInterval(renderCall, 1000);
+}
+function ensureAudioCtx() {
+  if (!window._simCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    window._simCtx = new AC();
+  }
+  if (window._simCtx.state === 'suspended') window._simCtx.resume().catch(() => {});
+  return window._simCtx;
+}
+function startRing() {
+  stopRing();
+  const buzz = () => { try { navigator.vibrate && navigator.vibrate([400, 200, 400]); } catch (e) {} };
+  buzz();
+  const ctx = ensureAudioCtx();
+  const beep = () => {
+    buzz();
+    if (!ctx) return;
+    try {
+      const t = ctx.currentTime;
+      [440, 480].forEach((f) => {
+        const osc = ctx.createOscillator(), g = ctx.createGain();
+        osc.frequency.value = f; osc.type = 'sine';
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.06, t + 0.05);
+        g.gain.setValueAtTime(0.06, t + 0.9);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 1.0);
+        osc.connect(g).connect(ctx.destination);
+        osc.start(t); osc.stop(t + 1.05);
+      });
+    } catch (e) {}
+  };
+  beep();
+  ringTimer = setInterval(beep, 3000);
+}
+function stopRing() {
+  if (ringTimer) { clearInterval(ringTimer); ringTimer = null; }
+  try { navigator.vibrate && navigator.vibrate(0); } catch (e) {}
+}
+$('answerBtn').addEventListener('click', () => {
+  ensureAudioCtx(); stopRing();
+  S.answering = true; S.ownerId = deviceId;
+  diag('Answer tapped — microphone starting');
+  startMic();
+  send({ type: 'answer' });
+});
+$('endBtn').addEventListener('click', () => {
+  stopRing(); stopMic();
+  send({ type: S.callState === 'ringing' ? 'reject' : 'hangup' });
+});
+$('muteBtn').addEventListener('click', () => send({ type: 'set_mute', muted: !S.muted }));
+$('holdBtn').addEventListener('click', () =>
+  send({ type: S.callState === 'holding' ? 'unhold_call' : 'hold_call' }));
+$('dtmfBtn').addEventListener('click', () => $('dtmfKeys').classList.toggle('sel'));
+
+/* ---------- WebAudio: PCM16 16 kHz, 20 ms frames (same wire) ---------- */
+let micStream = null, micNode = null, micSource = null, playAt = 0;
+async function startMic() {
+  if (micStream) return;
+  const ctx = ensureAudioCtx();
+  if (!ctx || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    diag('Microphone unavailable (needs https + browser support)');
+    $('callHint').textContent = 'Microphone unavailable — this page needs https and mic permission. You can still hear the caller.';
+    return;
+  }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (e) {
+    diag('Microphone permission denied: ' + e.message);
+    $('callHint').textContent = 'Microphone permission denied — caller cannot hear you. Allow mic for this site and re-answer.';
+    return;
+  }
+  micSource = ctx.createMediaStreamSource(micStream);
+  // ScriptProcessor: widest browser support (incl. older Safari/Linux
+  // browsers on the iPhone 7). Resample to 16 kHz, frame 320 samples.
+  micNode = ctx.createScriptProcessor(2048, 1, 1);
+  let pending = [];
+  micNode.onaudioprocess = (ev) => {
+    if (S.muted || S.callState === 'holding') return;
+    if (!(S.callState === 'active' || S.answering)) return;
+    if (S.ownerId && S.ownerId !== deviceId) return;
+    const input = ev.inputBuffer.getChannelData(0);
+    const ratio = ctx.sampleRate / 16000;
+    const outLen = Math.floor(input.length / ratio);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio, lo = Math.floor(pos), hi = Math.min(lo + 1, input.length - 1);
+      pending.push(input[lo] + (input[hi] - input[lo]) * (pos - lo));
+    }
+    while (pending.length >= 320) {
+      const frame = new Int16Array(320);
+      for (let i = 0; i < 320; i++) {
+        frame[i] = Math.max(-32768, Math.min(32767, Math.round(pending[i] * 32767)));
+      }
+      pending = pending.slice(320);
+      if (S.session && S.authed && S.ws && S.ws.readyState === WebSocket.OPEN) {
+        S.audioUp++;
+        S.session.encryptAudio(new Uint8Array(frame.buffer)).then((wire) => {
+          if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(wire);
+        }).catch(() => {});
+      }
+    }
+    if (pending.length > 16000) pending = pending.slice(-320); // never grow forever
+  };
+  micSource.connect(micNode);
+  micNode.connect(ctx.destination); // required for processing; node outputs silence
+  diag('Microphone live at ' + ctx.sampleRate + ' Hz → 16 kHz PCM uplink');
+}
+function stopMic() {
+  try { if (micNode) micNode.disconnect(); } catch (e) {}
+  try { if (micSource) micSource.disconnect(); } catch (e) {}
+  try { if (micStream) micStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+  micNode = micSource = micStream = null;
+  playAt = 0;
+}
+function playAudio(frame) {
+  S.audioDown++; S.lastAudioAt = Date.now();
+  const mine = !S.ownerId || S.ownerId === deviceId;
+  if (!(S.callState === 'active' || S.callState === 'holding' || S.answering) || !mine) return;
+  const ctx = ensureAudioCtx();
+  if (!ctx) return;
+  const samples = Math.floor(frame.length / 2);
+  if (!samples) return;
+  const buf = ctx.createBuffer(1, samples, 16000);
+  const ch = buf.getChannelData(0);
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  for (let i = 0; i < samples; i++) ch[i] = view.getInt16(i * 2, true) / 32768;
+  const src = ctx.createBufferSource();
+  src.buffer = buf; src.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (playAt < now + 0.03) playAt = now + 0.12; // small jitter buffer
+  if (playAt > now + 0.45) { playAt = now + 0.12; return; } // drop backlog frame
+  src.start(playAt);
+  playAt += samples / 16000;
+}
+
+/* ---------- keypads ---------- */
+const LETTERS = { '2': 'ABC', '3': 'DEF', '4': 'GHI', '5': 'JKL', '6': 'MNO', '7': 'PQRS', '8': 'TUV', '9': 'WXYZ', '0': '+' };
+let dial = '';
+function buildKeys(el, onKey) {
+  ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'].forEach((d) => {
+    const b = document.createElement('button');
+    b.className = 'key';
+    b.innerHTML = esc(d) + (LETTERS[d] ? '<small>' + LETTERS[d] + '</small>' : '');
+    b.setAttribute('aria-label', 'Digit ' + d + (LETTERS[d] ? ' ' + LETTERS[d] : ''));
+    let longTimer = null, longFired = false;
+    b.addEventListener('pointerdown', () => {
+      longFired = false;
+      if (d === '0') longTimer = setTimeout(() => { longFired = true; onKey('+'); }, 550);
+    });
+    b.addEventListener('pointerup', () => { clearTimeout(longTimer); if (!longFired) onKey(d); });
+    b.addEventListener('pointerleave', () => clearTimeout(longTimer));
+    el.appendChild(b);
+  });
+}
+function renderDialName() {
+  $('dialNum').textContent = dial;
+  $('dialName').textContent = dial ? contactName(dial) : '';
+}
+buildKeys($('dialKeys'), (d) => { dial += d; renderDialName(); });
+buildKeys($('dtmfKeys'), (d) => send({ type: 'dtmf', digit: d }));
+$('dialBack').addEventListener('click', () => { dial = dial.slice(0, -1); renderDialName(); });
+function dialNumber(number) {
+  if (!number) return;
+  ensureAudioCtx();
+  S.muted = false; S.ownerId = deviceId; S.audioDown = 0; S.audioUp = 0;
+  setCallState('dialing', number, contactName(number));
+  send({ type: 'dial', number });
+}
+$('dialCall').addEventListener('click', () => dialNumber(dial));
+
+/* ---------- recents / contacts ---------- */
+function avatarHtml(name, number, photo) {
+  if (photo) return '<div class="avatar"><img alt="" src="data:image/jpeg;base64,' + esc(photo) + '"></div>';
+  return '<div class="avatar">' + esc(initials(name, number)) + '</div>';
+}
+function renderRecents() {
+  const q = $('recentsSearch').value.trim().toLowerCase();
+  const items = S.callLog.filter((e) =>
+    !q || (e.name || '').toLowerCase().includes(q) || digits(e.number).includes(digits(q)));
+  if (!items.length) {
+    $('recentsList').innerHTML = '<div class="empty">' +
+      (S.authed ? 'No recent calls on the gateway yet.' : 'Connect to the gateway to load recents.') + '</div>';
+    return;
+  }
+  $('recentsList').innerHTML = items.map((e, i) => {
+    const kind = e.kind === 3 ? '<span class="missed">Missed</span>'
+      : e.kind === 2 ? 'Outgoing' : '<span class="incoming">Incoming</span>';
+    const name = e.name || contactName(e.number);
+    return '<button class="item" data-num="' + esc(e.number) + '">' +
+      avatarHtml(name, e.number) +
+      '<div style="flex:1;min-width:0"><div class="t">' + esc(name || e.number) + '</div>' +
+      '<div class="s">' + kind + (name ? ' · ' + esc(e.number) : '') + '</div></div>' +
+      '<div class="when">' + fmtWhen(e.date) + '</div></button>';
+  }).join('');
+  $('recentsList').querySelectorAll('.item').forEach((el) =>
+    el.addEventListener('click', () => dialNumber(el.dataset.num)));
+}
+function renderContacts() {
+  const q = $('contactsSearch').value.trim().toLowerCase();
+  const items = S.contacts.filter((c) =>
+    !q || (c.name || '').toLowerCase().includes(q) || digits(c.number).includes(digits(q)));
+  if (!items.length) {
+    $('contactsList').innerHTML = '<div class="empty">' +
+      (S.authed ? 'No contacts synced from the gateway.' : 'Connect to the gateway to load contacts.') + '</div>';
+    return;
+  }
+  $('contactsList').innerHTML = items.slice(0, 400).map((c) =>
+    '<button class="item" data-num="' + esc(c.number) + '">' +
+    avatarHtml(c.name, c.number, c.photo) +
+    '<div style="flex:1;min-width:0"><div class="t">' + esc(c.name || c.number) + '</div>' +
+    '<div class="s">' + esc(c.number) + '</div></div></button>').join('');
+  $('contactsList').querySelectorAll('.item').forEach((el) =>
+    el.addEventListener('click', () => {
+      dial = el.dataset.num; renderDialName(); showTab('keypad');
+    }));
+}
+$('recentsSearch').addEventListener('input', renderRecents);
+$('contactsSearch').addEventListener('input', renderContacts);
+
+/* ---------- messages ---------- */
+function threads() {
+  const byAddr = new Map();
+  for (const m of S.sms) {
+    if (!byAddr.has(m.address)) byAddr.set(m.address, []);
+    byAddr.get(m.address).push(m);
+  }
+  return [...byAddr.entries()]
+    .map(([address, items]) => ({ address, items: items.slice().sort((a, b) => a.date - b.date) }))
+    .sort((a, b) => b.items[b.items.length - 1].date - a.items[a.items.length - 1].date);
+}
+function renderThreads() {
+  const q = $('smsSearch').value.trim().toLowerCase();
+  const list = threads().filter((t) => !q ||
+    t.address.toLowerCase().includes(q) ||
+    (contactName(t.address) || '').toLowerCase().includes(q) ||
+    t.items.some((m) => (m.body || '').toLowerCase().includes(q)));
+  if (!list.length) {
+    $('threadList').innerHTML = '<div class="empty">' +
+      (S.authed ? 'No messages on the gateway yet.' : 'Connect to the gateway to load messages.') + '</div>';
+    return;
+  }
+  $('threadList').innerHTML = list.map((t) => {
+    const last = t.items[t.items.length - 1];
+    const name = contactName(t.address);
+    return '<button class="item" data-addr="' + esc(t.address) + '">' +
+      avatarHtml(name, t.address) +
+      '<div style="flex:1;min-width:0"><div class="t">' + esc(name || t.address) + '</div>' +
+      '<div class="s">' + (last.kind === 2 ? 'You: ' : '') + esc(last.body || '') + '</div></div>' +
+      '<div class="when">' + fmtWhen(last.date) + '</div></button>';
+  }).join('');
+  $('threadList').querySelectorAll('.item').forEach((el) =>
+    el.addEventListener('click', () => openThread(el.dataset.addr)));
+}
+function openThread(address) {
+  S.threadAddress = address;
+  $('threadListWrap').classList.add('hidden');
+  $('threadWrap').classList.remove('hidden');
+  renderThread();
+}
+function renderThread() {
+  if (!S.threadAddress) return;
+  const name = contactName(S.threadAddress);
+  $('threadTitle').textContent = name || S.threadAddress;
+  $('threadSub').textContent = name ? S.threadAddress : '';
+  const t = threads().find((x) => x.address === S.threadAddress);
+  const items = t ? t.items : [];
+  $('threadBody').innerHTML = items.length
+    ? items.map((m) => '<div class="bubble ' + (m.kind === 2 ? 'me' : 'them') + '">' +
+        esc(m.body || '') + '<span class="when">' + fmtWhen(m.date) + '</span></div>').join('')
+    : '<div class="empty">No messages with this number yet.</div>';
+  window.scrollTo(0, document.body.scrollHeight);
+}
+$('smsSearch').addEventListener('input', renderThreads);
+$('threadBack').addEventListener('click', () => {
+  S.threadAddress = '';
+  $('threadWrap').classList.add('hidden');
+  $('threadListWrap').classList.remove('hidden');
+});
+$('threadCall').addEventListener('click', () => dialNumber(S.threadAddress));
+$('newSmsBtn').addEventListener('click', () => {
+  const n = prompt('Number to message:');
+  if (n && n.trim()) openThread(n.trim());
+});
+$('smsSend').addEventListener('click', () => {
+  const body = $('smsCompose').value.trim();
+  if (!body || !S.threadAddress) return;
+  const id = 'web-' + Date.now() + '-' + (++S.smsSeq);
+  send({ type: 'send_sms', to: S.threadAddress, body, id });
+  S.sms.unshift({ address: S.threadAddress, body, date: Date.now(), kind: 2, threadHead: true });
+  $('smsCompose').value = '';
+  $('smsStatus').textContent = 'Sending…';
+  renderThread(); renderThreads();
+});
+
+/* ---------- pairing actions ---------- */
+function applyPayload(p) {
+  if (!p) { $('pairErr').textContent = 'That is not a SIM Relay pairing payload.'; return; }
+  $('fCode').value = p.code;
+  if (p.host) $('fHost').value = p.host;
+  if (p.relay) $('fRelay').value = p.relay;
+  if (p.secret) $('fSecret').value = p.secret;
+  $('fMode').value = 'auto';
+  $('pairErr').textContent = '';
+  diag('Pairing filled from QR payload — connecting');
+  connect();
+}
+$('pasteBtn').addEventListener('click', () => applyPayload(parsePairingPayload($('fPaste').value)));
+$('scanBtn').addEventListener('click', async () => {
+  if (!('BarcodeDetector' in window) || !navigator.mediaDevices) {
+    $('pairErr').textContent = 'Camera QR scanning is not supported in this browser — paste the QR payload instead.';
+    return;
+  }
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    const video = document.createElement('video');
+    video.srcObject = stream; video.playsInline = true;
+    video.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:cover;z-index:20;background:#000';
+    document.body.appendChild(video);
+    await video.play();
+    const detector = new BarcodeDetector({ formats: ['qr_code'] });
+    const started = Date.now();
+    const tick = async () => {
+      if (Date.now() - started > 60000) { cleanup(); return; }
+      try {
+        const codes = await detector.detect(video);
+        if (codes.length) { const v = codes[0].rawValue; cleanup(); applyPayload(parsePairingPayload(v)); return; }
+      } catch (e) {}
+      requestAnimationFrame(tick);
+    };
+    const cleanup = () => {
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      video.remove();
+    };
+    video.addEventListener('click', cleanup);
+    tick();
+    diag('QR scanner open — point at the gateway QR (tap video to cancel)');
+  } catch (e) {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    $('pairErr').textContent = 'Camera unavailable: ' + e.message + ' — paste the QR payload instead.';
+  }
+});
+$('connectBtn').addEventListener('click', () => { ensureAudioCtx(); $('pairErr').textContent = ''; connect(); });
+$('refreshBtn').addEventListener('click', () => { ensureAudioCtx(); connect(); });
+$('forgetBtn').addEventListener('click', () => {
+  ['code', 'secret', 'host'].forEach((k) => store.del(k));
+  $('fCode').value = ''; $('fSecret').value = ''; $('fHost').value = '';
+  S.terminal = true;
+  try { if (S.ws) S.ws.close(); } catch (e) {}
+  S.authed = false; S.status = 'Pairing forgotten on this browser'; renderPill();
+  diag('Pairing forgotten on this browser');
+});
+$('notifBtn').addEventListener('click', async () => {
+  if (!('Notification' in window)) { diag('Notifications not supported in this browser'); return; }
+  const r = await Notification.requestPermission();
+  diag('Notification permission: ' + r);
+});
+$('ringTestBtn').addEventListener('click', () => {
+  ensureAudioCtx(); startRing(); setTimeout(stopRing, 3500);
+});
+
+/* ---------- boot ---------- */
+loadSettings();
+renderRecents(); renderContacts(); renderThreads(); renderPill();
+if (store.get('code', '')) { showTab('keypad'); connect(); }
+else {
+  showTab('settings');
+  $('pairNote').textContent = 'First time here: open SIM Relay Gateway on the Android phone, ' +
+    'then scan its QR (or paste the payload / type the code + secret) and tap Save + connect.';
+  S.status = 'Pair this browser to your gateway'; renderPill();
+}
+diag('Web client ready · device ' + deviceId);
+</script>
+</body>
+</html>

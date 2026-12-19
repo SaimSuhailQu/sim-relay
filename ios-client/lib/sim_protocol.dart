@@ -257,3 +257,125 @@ String exportConversation(String address, List<dynamic> items) {
   }
   return buf.toString();
 }
+
+/// ---- v1.6.0: multiple gateways (lines), update check, QR parse ----
+
+/// One stored gateway (line) on the iPhone. Switching the active
+/// gateway reconnects with that gateway's own pairing secret; the
+/// gateway app itself is unchanged. Only one line is active at a
+/// time (no simultaneous dual-ring).
+class GatewayProfile {
+  final String id;
+  String name, code, host, relayUrl, mode, secret;
+  GatewayProfile({
+    required this.id,
+    required this.name,
+    this.code = '',
+    this.host = '',
+    this.relayUrl = '',
+    this.mode = 'auto',
+    this.secret = '',
+  });
+  Map<String, dynamic> toJson() => {
+        'id': id, 'name': name, 'code': code, 'host': host,
+        'relayUrl': relayUrl, 'mode': mode, 'secret': secret,
+      };
+  factory GatewayProfile.fromJson(Map<String, dynamic> j) => GatewayProfile(
+        id: '${j['id'] ?? ''}',
+        name: '${j['name'] ?? 'Gateway'}',
+        code: '${j['code'] ?? ''}',
+        host: '${j['host'] ?? ''}',
+        relayUrl: '${j['relayUrl'] ?? ''}',
+        mode: '${j['mode'] ?? 'auto'}',
+        secret: '${j['secret'] ?? ''}',
+      );
+}
+
+String encodeGateways(List<GatewayProfile> list) =>
+    jsonEncode(list.map((g) => g.toJson()).toList());
+
+List<GatewayProfile> decodeGateways(String? raw) {
+  if (raw == null || raw.isEmpty) return [];
+  try {
+    final list = jsonDecode(raw) as List;
+    return list
+        .whereType<Map>()
+        .map((e) => GatewayProfile.fromJson(Map<String, dynamic>.from(e)))
+        .where((g) => g.id.isNotEmpty)
+        .toList();
+  } catch (_) {
+    return [];
+  }
+}
+
+/// First v1.6.0 launch: fold the legacy single-gateway prefs into a
+/// one-entry gateway list so existing pairing survives untouched.
+/// Returns null when there is nothing to migrate (no legacy code).
+GatewayProfile? migrateLegacyGateway({
+  required String code,
+  required String host,
+  required String relayUrl,
+  required String mode,
+  required String secret,
+  String name = 'Gateway 1',
+  String id = 'gw-legacy',
+}) {
+  if (code.trim().isEmpty) return null;
+  return GatewayProfile(
+    id: id, name: name, code: code.trim().toUpperCase(),
+    host: host.trim(), relayUrl: relayUrl.trim(),
+    mode: mode.isEmpty ? 'auto' : mode, secret: secret,
+  );
+}
+
+/// Id of the next gateway after [currentId] (pill cycle), wrapping.
+/// Returns [currentId] when there is nothing to switch to.
+String nextGatewayId(List<GatewayProfile> list, String currentId) {
+  if (list.length < 2) return currentId;
+  final i = list.indexWhere((g) => g.id == currentId);
+  if (i < 0) return list.first.id;
+  return list[(i + 1) % list.length].id;
+}
+
+/// The active gateway, falling back to the first entry; null if none.
+GatewayProfile? activeGateway(List<GatewayProfile> list, String activeId) {
+  if (list.isEmpty) return null;
+  for (final g in list) {
+    if (g.id == activeId) return g;
+  }
+  return list.first;
+}
+
+/// Compare dotted versions: negative if a<b, 0 if equal, positive if
+/// a>b. Non-numeric parts count as 0 ('1.6.0' > '1.5.9' > '1.5').
+int compareVersions(String a, String b) {
+  List<int> parts(String v) => v
+      .split('.')
+      .map((p) => int.tryParse(p.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+      .toList();
+  final pa = parts(a), pb = parts(b);
+  for (var i = 0; i < math.max(pa.length, pb.length); i++) {
+    final x = i < pa.length ? pa[i] : 0;
+    final y = i < pb.length ? pb[i] : 0;
+    if (x != y) return x - y;
+  }
+  return 0;
+}
+
+/// Parse a gateway pairing QR payload
+/// (simrelay://pair?code=..&host=..&relay=..&s=..); null if invalid.
+Map<String, String>? parsePairingQr(String text) {
+  final uri = Uri.tryParse(text.trim());
+  if (uri == null || uri.scheme != 'simrelay' || uri.host != 'pair') {
+    return null;
+  }
+  final q = uri.queryParameters;
+  final code = (q['code'] ?? '').trim().toUpperCase();
+  if (code.isEmpty) return null;
+  return {
+    'code': code,
+    'host': (q['host'] ?? '').trim(),
+    'relay': (q['relay'] ?? '').trim(),
+    'secret': (q['s'] ?? '').trim(),
+  };
+}

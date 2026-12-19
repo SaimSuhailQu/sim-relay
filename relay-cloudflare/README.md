@@ -48,3 +48,12 @@ active, still far below limits for personal use.
 `npm install && npm test` — boots the Worker locally (workerd/miniflare),
 joins gateway + 2 clients, exchanges JSON and binary audio frames both ways,
 checks room isolation, gateway replacement and bad-room rejection.
+
+## Web client on the same Worker (v1.6.0)
+`wrangler.toml` carries static assets from `../web` with
+`run_worker_first = true`: after the next `npm run deploy`,
+`https://sim-relay.<your-subdomain>.workers.dev/` serves the browser
+handset, `/health` returns `sim-relay ok`, and the `wss://` relay is
+unchanged (websocket upgrades always hit the Worker code first).
+Until that deploy, the web client is live on GitHub Pages:
+https://saimsuhailqu.github.io/sim-relay-source/

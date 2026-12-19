@@ -73,6 +73,16 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.headers.get('Upgrade') !== 'websocket') {
+      // v1.6.0: the same Worker also hosts the web client (static
+      // assets from ../web) so https://<host>/ is a browser handset
+      // and wss://<host>/?room=.. stays the relay. run_worker_first
+      // guarantees websocket upgrades reach this code, never the
+      // asset handler. Without the ASSETS binding (older deploys)
+      // behaviour is unchanged. /health is the plain-text probe.
+      if (url.pathname === '/health') {
+        return new Response('sim-relay ok', { status: 200 });
+      }
+      if (env.ASSETS) return env.ASSETS.fetch(request);
       return new Response('sim-relay ok', { status: 200 });
     }
     const room = url.searchParams.get('room') || '';

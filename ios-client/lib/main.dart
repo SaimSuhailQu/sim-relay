@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:convert';
@@ -19,6 +20,12 @@ const platinum = Color(0xFFEDEDEA), ink = Color(0xFFF5F5F4);
 const dim = Color(0xFF8E8E93), dim2 = Color(0xFF6E6E72);
 const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
+// v1.6.0: version + public links (update checker reads the SideStore
+// source; web client is the browser handset, same protocol v2).
+const appVersion = '1.6.0';
+const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
+const sideStoreSourceUrl =
+    'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
 // SSmart POS surface alphas: pattern-in-cards 0.42, modal 0.90,
 // floating 0.50 + blur sigma 12, input/chip 0.65.
 const patternCardAlpha = 0.42, modalAlpha = 0.90, floatingAlpha = 0.50;
@@ -175,6 +182,12 @@ class Relay {
   bool recordingEnabled = false, recordingNow = false;
   int selectedSubId = -1;
   bool otpAutoCopy = false; // set from prefs by Home
+  // v1.6.0: active gateway (line) + ring style, set from prefs.
+  String gatewayName = '';
+  int gatewayCount = 0;
+  String ringMode = 'sound_vibrate'; // sound_vibrate|vibrate|silent
+  bool hapticsOn = true;
+  Timer? _vibrateTimer;
   void Function(String otp)? onOtpAutoCopy;
   final Map<String, String> smsStatus = {};
   void Function() onChange = () {};
@@ -215,7 +228,9 @@ class Relay {
       await _notif.show(
           ring ? 424242 : DateTime.now().millisecondsSinceEpoch ~/ 1000, title, body,
           NotificationDetails(iOS: DarwinNotificationDetails(
-              presentAlert: true, presentSound: true, presentBadge: true,
+              presentAlert: true,
+              presentSound: !ring || ringMode == 'sound_vibrate',
+              presentBadge: true,
               // Time-sensitive breaks through Focus for incoming calls.
               interruptionLevel: ring
                   ? InterruptionLevel.timeSensitive
@@ -229,26 +244,64 @@ class Relay {
   /// 4s until the call state leaves ringing.
   void _startRingAlerts() {
     _ringTimer?.cancel();
+    _vibrateTimer?.cancel();
     final who = callName.isNotEmpty ? callName : callNumber;
     notify('Incoming call', who, ring: true);
     _ringTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       if (callState != 'ringing') { _ringTimer?.cancel(); return; }
       notify('Incoming call', who, ring: true);
     });
+    // Vibration is separate from the notification sound so
+    // 'vibrate only' still buzzes and 'silent' stays truly silent.
+    if (ringMode != 'silent') {
+      HapticFeedback.vibrate();
+      _vibrateTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (callState != 'ringing') { _vibrateTimer?.cancel(); return; }
+        HapticFeedback.vibrate();
+      });
+    }
   }
-  void _stopRingAlerts() => _ringTimer?.cancel();
+  void _stopRingAlerts() { _ringTimer?.cancel(); _vibrateTimer?.cancel(); }
 
   Future<void> connect() async {
    try {
     _terminalError = false; // manual connect always retries
     final p = await SharedPreferences.getInstance();
-    final code = (p.getString('code') ?? '').trim().toUpperCase();
+    // v1.6.0 multiple gateways: migrate legacy single-gateway prefs
+    // into the gateway list once, then connect to the ACTIVE gateway
+    // with its own pairing secret. Legacy keys stay in sync so a
+    // downgrade still finds a pairing.
+    var gateways = decodeGateways(p.getString('gateways'));
+    if (gateways.isEmpty) {
+      final mig = migrateLegacyGateway(
+        code: p.getString('code') ?? '',
+        host: p.getString('host') ?? '',
+        relayUrl: p.getString('relayUrl') ?? defaultRelayUrl,
+        mode: p.getString('mode') ?? 'auto',
+        secret: p.getString('pairSecret') ?? '',
+      );
+      if (mig != null) {
+        gateways = [mig];
+        await p.setString('gateways', encodeGateways(gateways));
+        await p.setString('activeGatewayId', mig.id);
+        diag('Migrated existing pairing to gateway list (${mig.name})');
+      }
+    }
+    final active = activeGateway(gateways, p.getString('activeGatewayId') ?? '');
+    gatewayCount = gateways.length;
+    gatewayName = active?.name ?? '';
+    ringMode = p.getString('ringMode') ?? 'sound_vibrate';
+    hapticsOn = p.getBool('haptics') ?? true;
+    final code = (active?.code ?? p.getString('code') ?? '').trim().toUpperCase();
     _code = code;
-    _secret = p.getString('pairSecret') ?? '';
-    final host = (p.getString('host') ?? '').trim();
+    _secret = active?.secret ?? p.getString('pairSecret') ?? '';
+    final host = (active?.host ?? p.getString('host') ?? '').trim();
     // Prefilled relay so internet/auto mode works out of the box.
-    final relayUrl = (p.getString('relayUrl') ?? defaultRelayUrl).trim();
-    final mode = p.getString('mode') ?? 'auto';
+    final relayUrl = (active != null && active.relayUrl.isNotEmpty
+            ? active.relayUrl
+            : p.getString('relayUrl') ?? defaultRelayUrl)
+        .trim();
+    final mode = active?.mode ?? p.getString('mode') ?? 'auto';
     deviceId = p.getString('deviceId') ?? '';
     if (deviceId.isEmpty) {
       deviceId = 'dev-${DateTime.now().millisecondsSinceEpoch}-${DateTime.now().microsecond}';
@@ -312,7 +365,7 @@ class Relay {
       diag('$label encrypted handshake did not complete in 5s');
       if (path == 'internet' && idx + 1 >= paths.length) {
         status = 'Gateway did not answer encrypted handshake — '
-            'update the S8 gateway app to v1.5.0 (both sides must update)';
+            'update the S8 gateway app to v$appVersion (both sides must update)';
         onChange();
       }
       _attemptFailed(paths, idx, code, host, relayUrl, gen);
@@ -441,7 +494,7 @@ class Relay {
           // Old gateway (v1.3 plaintext). Fail plainly, never downgrade.
           _authTimer?.cancel(); _terminalError = true;
           status = 'Gateway app is an old version — update the S8 gateway '
-              'to v1.5.0, then tap refresh (both sides must update)';
+              'to v$appVersion, then tap refresh (both sides must update)';
           diag('Old plaintext gateway refused — upgrade needed on S8');
           try { ch?.sink.close(); } catch (_) {}
           break;
@@ -786,8 +839,9 @@ class Relay {
   }
   String diagnosticsExport() {
     final buf = StringBuffer()
-      ..writeln('SIM Relay iPhone diagnostics v1.5.0')
+      ..writeln('SIM Relay iPhone diagnostics v$appVersion')
       ..writeln('Status: $status')
+      ..writeln('Gateway: $gatewayName ($gatewayCount stored)')
       ..writeln('Path: $activePath · RTT: ${rttMs ?? '-'}ms · jitter: ${jitterMs.toStringAsFixed(0)}ms')
       ..writeln('Encryption: AES-GCM protocol v2 · '
           '${strongPairing ? 'QR-secret pairing' : 'code-only pairing'}')
@@ -815,6 +869,53 @@ class Relay {
   Future<void> stopKeepalive() async {
     try { await audioChannel.invokeMethod('keepalive_stop'); } catch (_) {}
   }
+  /// v1.6.0: switch the active line. All per-gateway state is
+  /// cleared first so contacts/SMS/call state from the old gateway
+  /// can never bleed into the new one; then reconnect with the new
+  /// gateway's own code/secret. One active line at a time.
+  Future<void> switchGateway(String id) async {
+    final p = await SharedPreferences.getInstance();
+    final gateways = decodeGateways(p.getString('gateways'));
+    final target = activeGateway(gateways, id);
+    if (target == null || target.id != id) return;
+    await p.setString('activeGatewayId', id);
+    // Keep legacy keys mirroring the active gateway.
+    await p.setString('code', target.code);
+    await p.setString('host', target.host);
+    await p.setString('relayUrl',
+        target.relayUrl.isEmpty ? defaultRelayUrl : target.relayUrl);
+    await p.setString('mode', target.mode);
+    if (target.secret.isEmpty) {
+      await p.remove('pairSecret');
+    } else {
+      await p.setString('pairSecret', target.secret);
+    }
+    _stopRingAlerts();
+    stopAudio();
+    contacts = []; callLog = []; sms = []; devices = []; blocked = [];
+    auditLog = []; revoked = []; rules = {}; shopQueue = [];
+    scheduledSms = []; recordings = []; simSlots = []; health = {};
+    callState = 'idle'; callNumber = ''; callName = '';
+    callOwnerId = ''; callOwnerName = ''; waitingNumber = '';
+    waitingName = ''; missedNumber = ''; missedName = '';
+    alertTitle = ''; alertBody = ''; heldNumber = '';
+    unreadSms = 0; battery = -1; signalLevel = -1; rttMs = null;
+    sim = ''; muted = false; answering = false; callStartedAt = null;
+    _sendQueue.clear();
+    diag('Switching line to ${target.name}');
+    onChange();
+    await connect();
+  }
+
+  Future<void> cycleGateway() async {
+    final p = await SharedPreferences.getInstance();
+    final gateways = decodeGateways(p.getString('gateways'));
+    final next = nextGatewayId(gateways, p.getString('activeGatewayId') ?? '');
+    if (next != (p.getString('activeGatewayId') ?? '')) {
+      await switchGateway(next);
+    }
+  }
+
   void refreshAll() {
     send({'type': 'get_status'}); send({'type': 'get_contacts'});
     send({'type': 'get_call_log'}); send({'type': 'get_sms'});
@@ -892,6 +993,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     'Please call me when free.',
   ];
   bool otpAutoCopy = false;
+  // v1.6.0 polish state: onboarding wizard, biometric Settings lock,
+  // ring style + haptics, update checker.
+  bool showOnboarding = false;
+  int onboardPage = 0;
+  bool biometricLock = false;
+  bool settingsUnlocked = false;
+  bool _authPrompted = false;
+  String ringMode = 'sound_vibrate';
+  bool hapticsOn = true;
+  String updateStatus = '';
+  bool checkingUpdate = false;
   final _autoReplyCtrl = TextEditingController();
   final _vipCtrl = TextEditingController();
   final _spamCtrl = TextEditingController();
@@ -975,6 +1087,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         templates = p.getStringList('templates') ?? templates;
         otpAutoCopy = p.getBool('otpAutoCopy') ?? false;
         relay.otpAutoCopy = otpAutoCopy;
+        showOnboarding = !(p.getBool('onboarded') ?? false);
+        biometricLock = p.getBool('biometricSettings') ?? false;
+        ringMode = p.getString('ringMode') ?? 'sound_vibrate';
+        hapticsOn = p.getBool('haptics') ?? true;
+        relay.ringMode = ringMode;
+        relay.hapticsOn = hapticsOn;
       });
     });
     relay.onOtpAutoCopy = (otp) {
@@ -1025,6 +1143,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   fontWeight: FontWeight.w700, letterSpacing: -0.4)),
               const Spacer(),
               IconButton(icon: const Icon(Icons.refresh, color: dim),
+                  tooltip: 'Reconnect to gateway',
                   onPressed: () { relay.connect(); }),
             ])),
           if (relay.missedNumber.isNotEmpty && !inCall)
@@ -1091,13 +1210,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 child: Padding(padding: const EdgeInsets.all(12),
                   child: Text('Call answered on ${relay.callOwnerName.isEmpty ? 'another device' : relay.callOwnerName}',
                       style: const TextStyle(color: teal))))),
-          Expanded(child: [favouritesTab(), recents(), contactsTab(), dialer(), messages(), settings()][tab]),
+          Expanded(child: switch (tab) {
+            0 => favouritesTab(),
+            1 => recents(),
+            2 => contactsTab(),
+            3 => dialer(),
+            4 => messages(),
+            _ => settingsGate(),
+          }),
           // Reserved strip: content ends here, pill floats over the
           // waves in this space — nothing tappable hides behind it.
           const SizedBox(height: kPillClearance),
         ])),
         if (!showCallScreen) floatingPill(inCall),
         if (showCallScreen) callOverlay(),
+        if (showOnboarding && !showCallScreen) onboardingOverlay(),
       ]),
       // Floating pill dock, SSmart POS geometry: transparent outer,
       // 16pt side margins, 10 top / 14 bottom, capsule radius 999,
@@ -1128,9 +1255,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   Widget _tabItem(int i, IconData icon, String label, {int badge = 0}) {
     final sel = tab == i;
-    return Expanded(child: InkWell(
+    return Expanded(child: Semantics(
+        button: true, selected: sel, label: label,
+        child: InkWell(
         borderRadius: BorderRadius.circular(999),
         onTap: () => setState(() {
+          if (hapticsOn) HapticFeedback.selectionClick();
+          if (tab == 5 && i != 5) {
+            // Leaving Settings re-locks it (biometric gate).
+            settingsUnlocked = false;
+            _authPrompted = false;
+          }
           tab = i;
           if (i == 4) relay.unreadSms = 0; // opening Messages clears badge
         }),
@@ -1153,7 +1288,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           Text(label, style: TextStyle(fontSize: 9,
               color: sel ? platinum : dim2,
               fontWeight: sel ? FontWeight.w700 : FontWeight.w500)),
-        ]))));
+        ])))));
   }
 
   String _callDuration() {
@@ -1188,7 +1323,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       icon = Icons.call;
       dot = green;
     } else if (relay.authed) {
-      text = '${relay.activePath}'
+      text = '${relay.gatewayCount > 1 && relay.gatewayName.isNotEmpty ? '${relay.gatewayName} · ' : ''}${relay.activePath}'
           '${relay.battery >= 0 ? ' · S8 ${relay.battery}%${relay.charging ? ' charging' : ''}' : ''}'
           '${relay.rttMs != null ? ' · ${relay.rttMs} ms' : ''}';
       icon = relay.activePath == 'Internet relay' ? Icons.cloud_outlined : Icons.wifi;
@@ -1220,6 +1355,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     style: TextStyle(color: ink, fontSize: 13,
                         fontWeight: inCall ? FontWeight.w700 : FontWeight.w600),
                     overflow: TextOverflow.ellipsis)),
+                if (!inCall && relay.gatewayCount > 1)
+                  IconButton(
+                    icon: const Icon(Icons.swap_horiz, size: 19, color: teal),
+                    tooltip: 'Switch line (${relay.gatewayName})',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () async {
+                      if (hapticsOn) HapticFeedback.lightImpact();
+                      await relay.cycleGateway();
+                      if (mounted) setState(() {});
+                    }),
                 Icon(inCall ? Icons.keyboard_arrow_up : Icons.chevron_right,
                     size: 18, color: dim),
               ]))))));
@@ -1317,11 +1463,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             const SizedBox(height: 28),
             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
               if (relay.callState == 'ringing') ...[
-                _roundBtn(green, Icons.call, () => relay.send({'type': 'answer'})),
+                _roundBtn(green, Icons.call, () => relay.send({'type': 'answer'}), label: 'Answer call'),
                 const SizedBox(width: 56),
               ],
               _roundBtn(red, Icons.call_end,
-                  () => relay.send({'type': relay.callState == 'ringing' ? 'reject' : 'hangup'})),
+                  () => relay.send({'type': relay.callState == 'ringing' ? 'reject' : 'hangup'}),
+                  label: relay.callState == 'ringing' ? 'Reject call' : 'End call'),
             ]),
             const SizedBox(height: 22),
             Wrap(alignment: WrapAlignment.center, spacing: 10, runSpacing: 10, children: [
@@ -1383,11 +1530,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ])),
       ]));
 
-  Widget _roundBtn(Color c, IconData icon, VoidCallback? onTap, {double size = 72}) =>
-      Material(color: c, shape: const CircleBorder(),
-        child: InkWell(customBorder: const CircleBorder(), onTap: onTap,
+  Widget _roundBtn(Color c, IconData icon, VoidCallback? onTap,
+          {double size = 72, String label = ''}) =>
+      Semantics(button: true, label: label,
+        child: Material(color: c, shape: const CircleBorder(),
+        child: InkWell(customBorder: const CircleBorder(),
+          onTap: onTap == null ? null : () {
+            if (hapticsOn) HapticFeedback.mediumImpact();
+            onTap();
+          },
           child: SizedBox(width: size, height: size,
-            child: Icon(icon, color: Colors.white, size: size * 0.44))));
+            child: Icon(icon, color: Colors.white, size: size * 0.44)))));
 
   static const _letters = {'2': 'ABC', '3': 'DEF', '4': 'GHI', '5': 'JKL',
     '6': 'MNO', '7': 'PQRS', '8': 'TUV', '9': 'WXYZ', '0': '+'};
@@ -1411,10 +1564,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   Widget _key(String d, double size, void Function(String) onKey,
           {void Function(String)? onLongKey}) =>
-      Material(
+      Semantics(button: true,
+        label: 'Digit $d${_letters[d] != null ? ' ${_letters[d]}' : ''}',
+        child: Material(
       color: Colors.transparent, shape: const CircleBorder(),
       child: InkWell(customBorder: const CircleBorder(),
-        onTap: () => onKey(d),
+        onTap: () {
+          if (hapticsOn) HapticFeedback.lightImpact();
+          onKey(d);
+        },
         onLongPress: d == '0'
             ? () => onKey('+')
             : (onLongKey != null && '23456789'.contains(d)
@@ -1435,7 +1593,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               Text(_letters[d]!, style: TextStyle(color: dim,
                   fontSize: size * 0.13, letterSpacing: 2.2,
                   fontWeight: FontWeight.w600, height: 1.1)),
-          ]))));
+          ])))));
 
   void _speedDial(String digit) {
     final assigned = speedDial[digit];
@@ -2022,18 +2180,257 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             : Text(hint, style: const TextStyle(color: dim)),
       );
 
+
+  /// v1.6.0 first-run wizard. Shown once (pref 'onboarded'), can be
+  /// skipped, and never blocks an incoming call screen.
+  Widget onboardingOverlay() {
+    const pages = <(String, String, IconData)>[
+      ('Your SIM, on this iPhone',
+       'SIM Relay keeps your SIM in the Android gateway phone and turns '
+       'this iPhone into the handset: calls, SMS and OTPs over Wi-Fi or '
+       'the internet, end-to-end encrypted.',
+       Icons.sim_card_outlined),
+      ('Set up the gateway phone',
+       'On the Android phone: install SIM Relay Gateway, grant the '
+       'permissions, tap "Set as default phone app" (needed to answer '
+       'and end calls), set the call-control PIN, and allow background / '
+       'battery exemption so Samsung does not kill it.',
+       Icons.phone_android_outlined),
+      ('Pair this iPhone',
+       'In Settings, scan the QR code on the gateway screen. The QR '
+       'carries the pairing secret that makes the encryption strong. '
+       'Typing the 8-character code also works, but is weaker.',
+       Icons.qr_code_scanner),
+      ('Know the limits',
+       'Keep this app backgrounded (do not swipe it away): a force-quit '
+       'app cannot ring — VoIP push needs a paid Apple developer '
+       'account. USSD and emergency calls do not relay. A second '
+       'gateway line and a web client (browser handset) are in '
+       'Settings / About.',
+       Icons.info_outline),
+    ];
+    final page = pages[onboardPage.clamp(0, pages.length - 1)];
+    Future<void> finish({bool goSettings = false}) async {
+      final p = await SharedPreferences.getInstance();
+      await p.setBool('onboarded', true);
+      if (!mounted) return;
+      setState(() {
+        showOnboarding = false;
+        if (goSettings) tab = 5;
+      });
+    }
+    return Positioned.fill(child: Stack(children: [
+      const Positioned.fill(child: ColoredBox(color: bg)),
+      const Positioned.fill(child: AsciiWaves()),
+      SafeArea(child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 18, 24, 28),
+        child: Column(children: [
+          Row(children: [
+            const Text('Welcome to SIM Relay',
+                style: TextStyle(color: ink, fontSize: 20,
+                    fontWeight: FontWeight.w700)),
+            const Spacer(),
+            TextButton(onPressed: () => finish(),
+                child: const Text('Skip', style: TextStyle(color: dim))),
+          ]),
+          const Spacer(),
+          Icon(page.$3, color: teal, size: 64),
+          const SizedBox(height: 22),
+          Text(page.$1, textAlign: TextAlign.center,
+              style: const TextStyle(color: ink, fontSize: 26,
+                  fontWeight: FontWeight.w700)),
+          const SizedBox(height: 14),
+          Text(page.$2, textAlign: TextAlign.center,
+              style: const TextStyle(color: dim, fontSize: 15, height: 1.5)),
+          const Spacer(),
+          Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            for (var i = 0; i < pages.length; i++)
+              Container(
+                width: 8, height: 8,
+                margin: const EdgeInsets.symmetric(horizontal: 4),
+                decoration: BoxDecoration(shape: BoxShape.circle,
+                    color: i == onboardPage ? platinum : dim2)),
+          ]),
+          const SizedBox(height: 20),
+          SizedBox(width: double.infinity, child: FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: platinum,
+                foregroundColor: bg,
+                padding: const EdgeInsets.symmetric(vertical: 15),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14))),
+            onPressed: () {
+              if (hapticsOn) HapticFeedback.lightImpact();
+              if (onboardPage < pages.length - 1) {
+                setState(() => onboardPage++);
+              } else {
+                finish(goSettings: true);
+              }
+            },
+            child: Text(onboardPage < pages.length - 1
+                    ? 'Next' : 'Pair in Settings',
+                style: const TextStyle(fontWeight: FontWeight.w800)))),
+        ]),
+      )),
+    ]));
+  }
+
+  /// v1.6.0 biometric gate for Settings (optional toggle). Face/Touch
+  /// ID with device-passcode fallback via LocalAuthentication in the
+  /// native overlay; no entitlement needed for sideloading.
+  Widget settingsGate() {
+    if (!biometricLock || settingsUnlocked) return settings();
+    if (!_authPrompted) {
+      _authPrompted = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _unlockSettings());
+    }
+    return Center(child: Padding(
+      padding: const EdgeInsets.all(28),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const Icon(Icons.lock_outline, color: teal, size: 52),
+        const SizedBox(height: 16),
+        const Text('Settings locked',
+            style: TextStyle(color: ink, fontSize: 20,
+                fontWeight: FontWeight.w700)),
+        const SizedBox(height: 8),
+        const Text('Unlock with Face ID / Touch ID or your passcode to '
+            'change pairing, gateways and security settings.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: dim, height: 1.5)),
+        const SizedBox(height: 20),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: platinum,
+              foregroundColor: bg),
+          onPressed: _unlockSettings,
+          child: const Text('Unlock',
+              style: TextStyle(fontWeight: FontWeight.w800))),
+      ]),
+    ));
+  }
+
+  Future<void> _unlockSettings() async {
+    String result;
+    try {
+      result = await Relay.audioChannel
+              .invokeMethod<String>('biometric_auth') ?? 'unavailable';
+    } catch (e) {
+      result = 'unavailable:$e';
+    }
+    if (!mounted) return;
+    if (result == 'ok') {
+      setState(() => settingsUnlocked = true);
+      relay.diag('Settings unlocked (biometric/passcode)');
+    } else if (result.startsWith('unavailable')) {
+      // No biometrics/passcode on this device: never lock the user
+      // out of their own settings — disable the gate and say so.
+      final p = await SharedPreferences.getInstance();
+      await p.setBool('biometricSettings', false);
+      if (!mounted) return;
+      setState(() { biometricLock = false; settingsUnlocked = true; });
+      relay.diag('Biometric lock unavailable ($result) — gate disabled');
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Face/Touch ID unavailable on this device — '
+              'Settings lock turned off.')));
+    } else {
+      relay.diag('Settings unlock not completed: $result');
+    }
+  }
+
+  /// v1.6.0 update checker: reads the public SideStore source and
+  /// compares its version with this build. Read-only; installing is
+  /// still done in SideStore.
+  Future<void> checkForUpdate() async {
+    setState(() { checkingUpdate = true; updateStatus = 'Checking…'; });
+    try {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 10);
+      final req = await client.getUrl(Uri.parse(sideStoreSourceUrl));
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      client.close();
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final apps = json['apps'] as List;
+      final latest = '${(apps.first as Map)['version']}';
+      if (!mounted) return;
+      setState(() {
+        checkingUpdate = false;
+        updateStatus = compareVersions(latest, appVersion) > 0
+            ? 'Update available: v$latest (this build v$appVersion). '
+                'Update in SideStore, and update the gateway APK too.'
+            : 'Up to date — v$appVersion is the latest in the source.';
+      });
+      relay.diag('Update check: latest v$latest, this v$appVersion');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        checkingUpdate = false;
+        updateStatus = 'Could not check (no internet?): $e';
+      });
+    }
+  }
+
+  /// Persist pairing fields into the ACTIVE gateway profile (creating
+  /// or migrating one if needed) and mirror them to legacy keys.
+  Future<void> saveActiveGatewayPairing(
+    SharedPreferences p, {
+    required String code,
+    required String host,
+    required String relayUrl,
+    required String mode,
+    String? secret,
+    bool clearSecret = false,
+  }) async {
+    var gateways = decodeGateways(p.getString('gateways'));
+    if (gateways.isEmpty) {
+      final mig = migrateLegacyGateway(
+        code: p.getString('code') ?? '', host: p.getString('host') ?? '',
+        relayUrl: p.getString('relayUrl') ?? Relay.defaultRelayUrl,
+        mode: p.getString('mode') ?? 'auto',
+        secret: p.getString('pairSecret') ?? '');
+      gateways = mig != null
+          ? [mig]
+          : [GatewayProfile(id: 'gw-${DateTime.now().millisecondsSinceEpoch}',
+              name: 'Gateway 1')];
+    }
+    final active = activeGateway(gateways, p.getString('activeGatewayId') ?? '')!;
+    active.code = code.trim().toUpperCase();
+    active.host = host.trim();
+    active.relayUrl = relayUrl.trim();
+    active.mode = mode;
+    if (clearSecret) active.secret = '';
+    if (secret != null && secret.isNotEmpty) active.secret = secret;
+    await p.setString('gateways', encodeGateways(gateways));
+    await p.setString('activeGatewayId', active.id);
+    await p.setString('code', active.code);
+    await p.setString('host', active.host);
+    await p.setString('relayUrl', active.relayUrl);
+    await p.setString('mode', active.mode);
+    if (active.secret.isEmpty) {
+      await p.remove('pairSecret');
+    } else {
+      await p.setString('pairSecret', active.secret);
+    }
+  }
+
   Widget settings() => FutureBuilder<SharedPreferences>(
       future: SharedPreferences.getInstance(),
       builder: (ctx, snap) {
         if (!snap.hasData) return const Center(
             child: CircularProgressIndicator(color: platinum));
         final p = snap.data!;
-        final code = TextEditingController(text: p.getString('code') ?? '');
-        final host = TextEditingController(text: p.getString('host') ?? '');
+        // v1.6.0: pairing fields edit the ACTIVE gateway profile.
+        final gateways = decodeGateways(p.getString('gateways'));
+        final activeId = p.getString('activeGatewayId') ?? '';
+        final activeGw = activeGateway(gateways, activeId);
+        final code = TextEditingController(
+            text: activeGw?.code ?? p.getString('code') ?? '');
+        final host = TextEditingController(
+            text: activeGw?.host ?? p.getString('host') ?? '');
         final relayUrl = TextEditingController(
-            text: p.getString('relayUrl') ?? Relay.defaultRelayUrl);
+            text: (activeGw != null && activeGw.relayUrl.isNotEmpty)
+                ? activeGw.relayUrl
+                : p.getString('relayUrl') ?? Relay.defaultRelayUrl);
         final devName = TextEditingController(text: p.getString('deviceName') ?? 'iPhone');
-        var mode = p.getString('mode') ?? 'auto';
+        var mode = activeGw?.mode ?? p.getString('mode') ?? 'auto';
         var keepalive = p.getBool('keepalive') ?? true;
         Widget field(TextEditingController c, String label) => Padding(
             padding: const EdgeInsets.only(bottom: 12),
@@ -2041,6 +2438,161 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 decoration: InputDecoration(labelText: label)));
         return StatefulBuilder(builder: (ctx, setSheet) =>
             ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 24), children: [
+              _section('Gateways (lines)'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                if (gateways.isEmpty)
+                  const ListTile(title: Text(
+                      'No gateway stored yet — pair below and it becomes Gateway 1.',
+                      style: TextStyle(color: dim))),
+                for (final g in gateways)
+                  ListTile(
+                    dense: true,
+                    leading: Icon(
+                        g.id == (activeGw?.id ?? '')
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        color: g.id == (activeGw?.id ?? '') ? green : dim),
+                    title: Text(g.name,
+                        style: TextStyle(
+                            color: ink,
+                            fontWeight: g.id == (activeGw?.id ?? '')
+                                ? FontWeight.w700 : FontWeight.w400)),
+                    subtitle: Text(
+                        '${g.code.isEmpty ? 'not paired' : g.code}'
+                        '${g.host.isNotEmpty ? ' · ${g.host}' : ''}'
+                        ' · ${g.secret.isNotEmpty ? 'QR-secret' : 'code-only'}'
+                        '${g.id == (activeGw?.id ?? '') ? ' · ACTIVE line' : ''}',
+                        style: const TextStyle(color: dim)),
+                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                      if (g.id != (activeGw?.id ?? ''))
+                        TextButton(
+                            onPressed: () async {
+                              if (hapticsOn) HapticFeedback.lightImpact();
+                              await relay.switchGateway(g.id);
+                              if (mounted) setState(() {});
+                            },
+                            child: const Text('Switch',
+                                style: TextStyle(color: teal))),
+                      IconButton(
+                          icon: const Icon(Icons.edit_outlined,
+                              color: dim, size: 18),
+                          tooltip: 'Rename gateway',
+                          onPressed: () async {
+                            final ctrl = TextEditingController(text: g.name);
+                            final name = await showDialog<String>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                      backgroundColor: graphiteCard,
+                                      title: const Text('Gateway name',
+                                          style: TextStyle(color: ink)),
+                                      content: TextField(controller: ctrl,
+                                          style: const TextStyle(color: ink),
+                                          decoration: const InputDecoration(
+                                              hintText: 'e.g. Shop SIM')),
+                                      actions: [
+                                        TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx),
+                                            child: const Text('Cancel')),
+                                        TextButton(
+                                            onPressed: () => Navigator.pop(
+                                                ctx, ctrl.text.trim()),
+                                            child: const Text('Save')),
+                                      ],
+                                    ));
+                            if (name != null && name.isNotEmpty) {
+                              g.name = name;
+                              await p.setString(
+                                  'gateways', encodeGateways(gateways));
+                              relay.gatewayName =
+                                  activeGateway(gateways, activeId)?.name ?? '';
+                              if (mounted) setState(() {});
+                            }
+                          }),
+                      if (gateways.length > 1 &&
+                          g.id != (activeGw?.id ?? ''))
+                        IconButton(
+                            icon: const Icon(Icons.delete_outline,
+                                color: red, size: 18),
+                            tooltip: 'Remove gateway',
+                            onPressed: () async {
+                              gateways.removeWhere((x) => x.id == g.id);
+                              await p.setString(
+                                  'gateways', encodeGateways(gateways));
+                              relay.gatewayCount = gateways.length;
+                              relay.diag('Removed gateway ${g.name}');
+                              if (mounted) setState(() {});
+                            }),
+                    ]),
+                    onTap: g.id == (activeGw?.id ?? '')
+                        ? null
+                        : () async {
+                            await relay.switchGateway(g.id);
+                            if (mounted) setState(() {});
+                          },
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                              foregroundColor: platinum,
+                              side: const BorderSide(color: cardBorderHi)),
+                          icon: const Icon(Icons.add, size: 18),
+                          label: const Text('Add gateway (second line)'),
+                          onPressed: () async {
+                            final ctrl = TextEditingController(
+                                text: 'Gateway ${gateways.length + 1}');
+                            final name = await showDialog<String>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                      backgroundColor: graphiteCard,
+                                      title: const Text('New gateway name',
+                                          style: TextStyle(color: ink)),
+                                      content: TextField(controller: ctrl,
+                                          style: const TextStyle(color: ink),
+                                          decoration: const InputDecoration(
+                                              hintText: 'e.g. Shop SIM')),
+                                      actions: [
+                                        TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(ctx),
+                                            child: const Text('Cancel')),
+                                        TextButton(
+                                            onPressed: () => Navigator.pop(
+                                                ctx, ctrl.text.trim()),
+                                            child: const Text('Add + switch')),
+                                      ],
+                                    ));
+                            if (name == null || name.isEmpty) return;
+                            final g = GatewayProfile(
+                                id: 'gw-${DateTime.now().millisecondsSinceEpoch}',
+                                name: name,
+                                relayUrl: Relay.defaultRelayUrl);
+                            gateways.add(g);
+                            await p.setString(
+                                'gateways', encodeGateways(gateways));
+                            await relay.switchGateway(g.id);
+                            if (mounted) setState(() {});
+                          }),
+                        const Padding(
+                          padding: EdgeInsets.only(top: 10),
+                          child: Text(
+                              'One line is active at a time. Switching '
+                              'reconnects with that gateway\'s own pairing '
+                              'secret and clears the old line\'s contacts, '
+                              'SMS and call state. Pair the new line below '
+                              '(scan its QR) after switching to it. The '
+                              'floating pill also has a switch button when '
+                              'more than one gateway is stored.',
+                              style: TextStyle(color: dim, fontSize: 12)),
+                        ),
+                      ]),
+                ),
+              ])),
+              const SizedBox(height: 20),
               _section('Pairing'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(children: [
@@ -2095,30 +2647,26 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         return;
                       }
                       if (scanned == null || scanned.isEmpty) return; // cancelled
-                      final uri = Uri.tryParse(scanned);
-                      final q = uri?.queryParameters ?? const <String, String>{};
-                      if (uri == null || uri.scheme != 'simrelay' ||
-                          uri.host != 'pair' || (q['code'] ?? '').isEmpty) {
+                      final q = parsePairingQr(scanned);
+                      if (q == null) {
                         if (!mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
                             content: Text('That is not a SIM Relay pairing QR. Scan the QR on the S8 gateway screen.')));
                         return;
                       }
                       setSheet(() {
-                        code.text = q['code']!.toUpperCase();
-                        if ((q['host'] ?? '').isNotEmpty) host.text = q['host']!;
-                        if ((q['relay'] ?? '').isNotEmpty) relayUrl.text = q['relay']!;
+                        code.text = q['code']!;
+                        if (q['host']!.isNotEmpty) host.text = q['host']!;
+                        if (q['relay']!.isNotEmpty) relayUrl.text = q['relay']!;
                         mode = 'auto';
                       });
-                      await p.setString('code', code.text.trim().toUpperCase());
-                      await p.setString('host', host.text.trim());
-                      await p.setString('relayUrl', relayUrl.text.trim());
-                      await p.setString('mode', 'auto');
-                      // v2 QR carries the pairing secret (strong encryption).
-                      if ((q['s'] ?? '').isNotEmpty) {
-                        await p.setString('pairSecret', q['s']!);
-                      }
-                      relay.diag('Paired by QR scan — connecting (auto)');
+                      // Pair into the ACTIVE gateway profile (v1.6.0);
+                      // the QR secret makes encryption strong.
+                      await saveActiveGatewayPairing(p,
+                          code: code.text, host: host.text,
+                          relayUrl: relayUrl.text, mode: 'auto',
+                          secret: q['secret']);
+                      relay.diag('Paired by QR scan into ${relay.gatewayName} — connecting (auto)');
                       relay.connect();
                       if (!mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -2132,16 +2680,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14))),
                     onPressed: () async {
-                      if (code.text.trim().toUpperCase() !=
-                          (p.getString('code') ?? '')) {
-                        // New code typed manually: old QR secret no longer
-                        // matches — code-only pairing until QR re-scan.
-                        await p.remove('pairSecret');
-                      }
-                      await p.setString('code', code.text.trim().toUpperCase());
-                      await p.setString('host', host.text.trim());
-                      await p.setString('relayUrl', relayUrl.text.trim());
-                      await p.setString('mode', mode);
+                      final newCode = code.text.trim().toUpperCase();
+                      final codeChanged =
+                          newCode != (activeGw?.code ?? p.getString('code') ?? '');
+                      // New code typed manually: old QR secret no longer
+                      // matches — code-only pairing until QR re-scan.
+                      await saveActiveGatewayPairing(p,
+                          code: newCode, host: host.text,
+                          relayUrl: relayUrl.text, mode: mode,
+                          clearSecret: codeChanged);
                       await p.setString('deviceName', devName.text.trim().isEmpty ? 'iPhone' : devName.text.trim());
                       await p.setBool('keepalive', keepalive);
                       if (keepalive) { relay.startKeepalive(); } else { relay.stopKeepalive(); }
@@ -2160,6 +2707,48 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 value: keepalive,
                 onChanged: (v) => setSheet(() => keepalive = v),
               )),
+              const SizedBox(height: 20),
+              _section('Alerts (this iPhone)'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                ListTile(
+                  dense: true,
+                  title: const Text('Incoming ring',
+                      style: TextStyle(color: ink)),
+                  subtitle: Wrap(spacing: 6, children: [
+                    for (final (value, label) in [
+                      ('sound_vibrate', 'Sound + vibrate'),
+                      ('vibrate', 'Vibrate only'),
+                      ('silent', 'Silent'),
+                    ])
+                      ChoiceChip(
+                        label: Text(label),
+                        selected: ringMode == value,
+                        onSelected: (_) async {
+                          setState(() => ringMode = value);
+                          relay.ringMode = value;
+                          await p.setString('ringMode', value);
+                          if (value != 'silent' && hapticsOn) {
+                            HapticFeedback.vibrate();
+                          }
+                        }),
+                  ]),
+                ),
+                SwitchListTile(
+                  activeColor: green,
+                  title: const Text('Haptics',
+                      style: TextStyle(color: ink)),
+                  subtitle: const Text(
+                      'Keypad, call buttons, tabs and line switching.',
+                      style: TextStyle(color: dim)),
+                  value: hapticsOn,
+                  onChanged: (v) async {
+                    setState(() => hapticsOn = v);
+                    relay.hapticsOn = v;
+                    await p.setBool('haptics', v);
+                    if (v) HapticFeedback.lightImpact();
+                  },
+                ),
+              ])),
               const SizedBox(height: 20),
               _section('Connected devices'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
@@ -2529,6 +3118,48 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 SwitchListTile(
                   activeColor: green,
+                  title: const Text('Face / Touch ID for Settings',
+                      style: TextStyle(color: ink)),
+                  subtitle: const Text(
+                      'Ask for Face ID, Touch ID or passcode each time '
+                      'Settings is opened. Calls and SMS stay one tap away.',
+                      style: TextStyle(color: dim)),
+                  value: biometricLock,
+                  onChanged: (v) async {
+                    if (v) {
+                      // Prove it works before locking Settings behind it.
+                      String result;
+                      try {
+                        result = await Relay.audioChannel
+                                .invokeMethod<String>('biometric_auth') ??
+                            'unavailable';
+                      } catch (e) {
+                        result = 'unavailable:$e';
+                      }
+                      if (result != 'ok') {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text(result
+                                      .startsWith('unavailable')
+                                  ? 'Face/Touch ID unavailable on this device — lock not enabled.'
+                                  : 'Unlock not completed — lock not enabled.')));
+                        }
+                        return;
+                      }
+                    }
+                    await p.setBool('biometricSettings', v);
+                    if (mounted) {
+                      setState(() {
+                        biometricLock = v;
+                        settingsUnlocked = true;
+                        _authPrompted = false;
+                      });
+                    }
+                    relay.diag('Biometric Settings lock ${v ? 'ON' : 'OFF'}');
+                  },
+                ),
+                SwitchListTile(
+                  activeColor: green,
                   title: const Text('Lock call controls on S8',
                       style: TextStyle(color: ink)),
                   subtitle: Text(
@@ -2552,6 +3183,53 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       'Rotate the pairing code on the S8 to cut off all phones; '
                       'revoke a lost phone in Connected devices above.',
                       style: TextStyle(color: dim)),
+                ),
+              ])),
+              const SizedBox(height: 20),
+              _section('About'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                const ListTile(
+                  dense: true,
+                  leading: Icon(Icons.sim_card_outlined, color: teal),
+                  title: Text('SIM Relay v$appVersion',
+                      style: TextStyle(color: ink)),
+                  subtitle: Text(
+                      'Protocol v2 end-to-end encryption (AES-256-GCM). '
+                      'Web client (browser handset): $webClientUrl',
+                      style: TextStyle(color: dim)),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                              foregroundColor: platinum,
+                              side: const BorderSide(color: cardBorderHi)),
+                          icon: const Icon(Icons.system_update_outlined,
+                              size: 18),
+                          label: Text(checkingUpdate
+                              ? 'Checking…'
+                              : 'Check for updates'),
+                          onPressed: checkingUpdate ? null : checkForUpdate),
+                        if (updateStatus.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Text(updateStatus,
+                                style: const TextStyle(
+                                    color: dim, fontSize: 12)),
+                          ),
+                        const Padding(
+                          padding: EdgeInsets.only(top: 10),
+                          child: Text(
+                              'Limits: force-quitting this app stops '
+                              'incoming rings (VoIP push needs a paid Apple '
+                              'developer account); USSD/emergency do not '
+                              'relay; one gateway line is active at a time.',
+                              style: TextStyle(color: dim, fontSize: 12)),
+                        ),
+                      ]),
                 ),
               ])),
               const SizedBox(height: 20),

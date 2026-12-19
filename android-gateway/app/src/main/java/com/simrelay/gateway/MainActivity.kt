@@ -72,11 +72,13 @@ class MainActivity : Activity() {
         fun tv(t: String, size: Float, color: String = "#F5F5F4") = TextView(this).apply {
             text = t; textSize = size; setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER }
         root.addView(tv("SIM Relay Gateway", 26f))
+        root.addView(tv("v1.6.0 · protocol v2 encrypted", 13f, "#8E8E93"))
         root.addView(tv("Pairing code", 14f, "#8E8E93"))
         codeView = tv(code, 40f); root.addView(codeView)
         root.addView(tv("Local address: $ip:${GatewayService.PORT}", 15f, "#8E8E93"))
         root.addView(tv("Scan with iPhone: Settings → Scan to pair", 14f, "#3CDC78"))
-        qrView = ImageView(this)
+        qrView = ImageView(this).apply {
+            contentDescription = "Pairing QR code — scan with the iPhone or web client" }
         refreshQr()
         root.addView(qrView, LinearLayout.LayoutParams(560, 560).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
@@ -283,6 +285,7 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background / battery exemption"; setOnClickListener {
             try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
+        root.addView(tv("Web client (browser handset): saimsuhailqu.github.io/sim-relay-source — pair it with this QR payload or code + secret.", 13f, "#2DD4BF"))
         root.addView(tv("Keep this phone charged, SIM inside, Wi-Fi/data on. Grant every permission. " +
             "Samsung: Settings → Battery → disable optimisation for this app, and allow background activity.", 13f, "#8E8E93"))
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#070708")) }
@@ -320,6 +323,45 @@ class MainActivity : Activity() {
             setMargins(48, 0, 48, 42) })
         setContentView(frame)
         startGateway()
+        maybeOnboard()
+    }
+
+    /** v1.6.0 first-run wizard: chained dialogs, once, skippable.
+     *  Covers the steps that silently break relaying if missed:
+     *  permissions, default phone app, PIN lock, battery exemption,
+     *  pairing. Sets pref 'onboarded' on finish or skip. */
+    private fun maybeOnboard() {
+        val prefs = Prefs.get(this)
+        if (prefs.getBoolean("onboarded", false)) return
+        val pages = listOf(
+            "Welcome to SIM Relay Gateway" to
+                "This phone holds the SIM. Your iPhone (or the web client in a browser) becomes the handset: calls, SMS and OTPs, end-to-end encrypted. Keep this phone charged, SIM inside, Wi-Fi/data on.",
+            "1 · Permissions + default phone app" to
+                "Grant every permission asked. Then tap \"Set as default phone app\" on the main screen — without it Android silently refuses answer/end from the iPhone.",
+            "2 · Call-control PIN" to
+                "Set the PIN (main screen). With the lock ON, nobody holding this phone can answer or end a call your iPhone is handling. Your iPhone keeps full control.",
+            "3 · Battery exemption" to
+                "Tap \"Allow background / battery exemption\" and disable Samsung battery optimisation for this app, or the gateway will be killed in the background.",
+            "4 · Pair your handset" to
+                "On the iPhone: Settings → Scan to pair, and scan the QR on this screen (it carries the strong-encryption secret). Or open the web client: saimsuhailqu.github.io/sim-relay-source"
+        )
+        fun show(i: Int) {
+            if (isFinishing) return
+            val (title, body) = pages[i]
+            val last = i == pages.size - 1
+            android.app.AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(body)
+                .setCancelable(false)
+                .setNegativeButton("Skip") { _, _ ->
+                    prefs.edit().putBoolean("onboarded", true).apply() }
+                .setPositiveButton(if (last) "Done" else "Next") { _, _ ->
+                    if (last) prefs.edit().putBoolean("onboarded", true).apply()
+                    else show(i + 1) }
+                .show()
+        }
+        // Let the permission prompt settle first.
+        Handler(Looper.getMainLooper()).postDelayed({ show(0) }, 1200)
     }
     override fun onResume() { super.onResume()
         status.text = if (GatewayService.instance != null) "Gateway running" else "Gateway starting…"

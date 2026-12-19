@@ -2,6 +2,7 @@ import Flutter
 import UIKit
 import AVFoundation
 import BackgroundTasks
+import LocalAuthentication
 
 @main
 @objc class AppDelegate: FlutterAppDelegate {
@@ -75,6 +76,8 @@ import BackgroundTasks
         result(nil)
       case "scan_qr":
         self?.startScan(result: result)
+      case "biometric_auth":
+        self?.biometricAuth(result: result)
       case "share_text":
         self?.shareText((call.arguments as? String) ?? "", result: result)
       default: result(FlutterMethodNotImplemented)
@@ -82,6 +85,37 @@ import BackgroundTasks
     }
     let events = FlutterEventChannel(name: "simrelay/audio_in", binaryMessenger: binaryMessenger)
     events.setStreamHandler(AudioStreamHandler { [weak self] sink in self?.audioSink = sink })
+  }
+
+  // ---- biometric Settings lock (v1.6.0) ----
+  // Face/Touch ID with device-passcode fallback
+  // (.deviceOwnerAuthentication). No entitlement is required, so this
+  // is safe in a sideloaded build; Info.plist carries
+  // NSFaceIDUsageDescription (added in CI). Returns "ok",
+  // "cancelled", or "unavailable:<reason>" — Dart never locks the
+  // user out when biometrics/passcode are unavailable.
+  private func biometricAuth(result: @escaping FlutterResult) {
+    let context = LAContext()
+    context.localizedFallbackTitle = "Use passcode"
+    var error: NSError?
+    guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+      result("unavailable:\(error?.localizedDescription ?? "no biometrics or passcode")")
+      return
+    }
+    context.evaluatePolicy(.deviceOwnerAuthentication,
+        localizedReason: "Unlock SIM Relay Settings") { success, authError in
+      DispatchQueue.main.async {
+        if success {
+          result("ok")
+        } else if let laError = authError as? LAError,
+                  laError.code == .userCancel || laError.code == .systemCancel
+                    || laError.code == .appCancel {
+          result("cancelled")
+        } else {
+          result("failed:\(authError?.localizedDescription ?? "unknown")")
+        }
+      }
+    }
   }
 
   // ---- background survival ----

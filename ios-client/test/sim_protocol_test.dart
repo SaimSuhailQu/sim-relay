@@ -130,4 +130,58 @@ void main() {
     ]);
     expect(exp.indexOf('hello') < exp.indexOf('reply'), isTrue);
   });
+
+  test('v1.6.0 gateways: encode/decode/migrate/switch', () {
+    final list = [
+      GatewayProfile(id: 'a', name: 'S8 SIM', code: 'ABCD2345',
+          host: '192.168.1.5', relayUrl: 'wss://r', mode: 'auto', secret: 's1'),
+      GatewayProfile(id: 'b', name: 'Shop SIM', code: 'WXYZ6789', secret: 's2'),
+    ];
+    final back = decodeGateways(encodeGateways(list));
+    expect(back.length, 2);
+    expect(back[0].name, 'S8 SIM');
+    expect(back[0].secret, 's1');
+    expect(back[1].code, 'WXYZ6789');
+    expect(decodeGateways(null), isEmpty);
+    expect(decodeGateways('not json'), isEmpty);
+    expect(decodeGateways('[{"name":"no id"}]'), isEmpty);
+    // Legacy migration keeps existing pairing; empty code = nothing.
+    final mig = migrateLegacyGateway(code: 'abcd2345', host: ' 10.0.0.2 ',
+        relayUrl: 'wss://r', mode: '', secret: 'sec');
+    expect(mig, isNotNull);
+    expect(mig!.code, 'ABCD2345');
+    expect(mig.host, '10.0.0.2');
+    expect(mig.mode, 'auto');
+    expect(mig.secret, 'sec');
+    expect(migrateLegacyGateway(code: ' ', host: '', relayUrl: '',
+        mode: 'auto', secret: ''), isNull);
+    // Switching wraps; single/none never switches.
+    expect(nextGatewayId(list, 'a'), 'b');
+    expect(nextGatewayId(list, 'b'), 'a');
+    expect(nextGatewayId(list, 'missing'), 'a');
+    expect(nextGatewayId([list.first], 'a'), 'a');
+    expect(activeGateway(list, 'b')!.name, 'Shop SIM');
+    expect(activeGateway(list, 'missing')!.id, 'a');
+    expect(activeGateway([], 'a'), isNull);
+  });
+
+  test('v1.6.0 version compare + pairing QR parse', () {
+    expect(compareVersions('1.6.0', '1.5.0') > 0, isTrue);
+    expect(compareVersions('1.5.0', '1.6.0') < 0, isTrue);
+    expect(compareVersions('1.6.0', '1.6.0'), 0);
+    expect(compareVersions('1.6', '1.6.0'), 0);
+    expect(compareVersions('1.10.0', '1.9.9') > 0, isTrue);
+    expect(compareVersions('2.0.0', '1.99.99') > 0, isTrue);
+    final q = parsePairingQr(
+        'simrelay://pair?code=abcd2345&host=192.168.1.5'
+        '&relay=wss%3A%2F%2Fsim-relay.saimsuhailqu.workers.dev&s=0123abcd');
+    expect(q, isNotNull);
+    expect(q!['code'], 'ABCD2345');
+    expect(q['host'], '192.168.1.5');
+    expect(q['relay'], 'wss://sim-relay.saimsuhailqu.workers.dev');
+    expect(q['secret'], '0123abcd');
+    expect(parsePairingQr('https://example.com'), isNull);
+    expect(parsePairingQr('simrelay://pair?host=1.2.3.4'), isNull);
+    expect(parsePairingQr(''), isNull);
+  });
 }

@@ -12,3 +12,11 @@ class_name = "RelayRoom"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RelayRoom"]
+
+# v1.6.0 web client: static assets from ../web, served by this Worker
+# on the next deploy. run_worker_first keeps websocket relay upgrades
+# on the Worker code path above.
+[assets]
+directory = "../web"
+binding = "ASSETS"
+run_worker_first = true

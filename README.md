@@ -1,117 +1,171 @@
 # SIM Relay
-Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone (Galaxy S8).
-SIM stays in the S8 — lawful relay, no IMEI tricks, iPhone never registers on the network.
+Use your SIM number on a non-PTA iPhone — or in any browser — through a
+PTA-approved Android phone (Galaxy S8) holding the SIM. The SIM stays in
+the gateway phone: lawful relay, no IMEI tricks, the handset never
+registers on the mobile network.
+
+**Current release: v1.6.0** (update gateway APK + iPhone client together;
+protocol v2, end-to-end encrypted).
 
 ## Pieces
-- `android-gateway/` — Kotlin app for the S8: holds SIM, relays calls/SMS/contacts/call log, streams call audio.
-- `ios-client/` — Flutter iPhone app (Noir Graphite): dialer, recents, messages, contacts, settings.
-- `relay/` — optional internet relay server for away-from-home use (Node).
-- `relay-cloudflare/` — same relay on Cloudflare Workers (free, always-on, TLS included).
+- `android-gateway/` — Kotlin gateway app for the S8: holds the SIM,
+  relays calls/SMS/contacts/call log, streams call audio, enforces smart
+  rules even while every handset is offline.
+- `ios-client/` — Flutter iPhone app (ASCII waves / Noir Graphite):
+  Favourites, Recents, Contacts, Keypad, Messages, Settings, floating
+  status pill + pill dock.
+- `web/` — browser handset (v1.6.0): dialer, incoming ring, SMS,
+  contacts/recents, WebAudio call audio, same protocol v2 encryption
+  (WebCrypto). Live at **https://saimsuhailqu.github.io/sim-relay-source/**
+  — works on PC and on the iPhone 7 (Linux browser). No install.
+- `relay-cloudflare/` — internet relay on Cloudflare Workers (free,
+  always-on, TLS). Deployed: `wss://sim-relay.saimsuhailqu.workers.dev`
+  (prefilled in both apps). Since v1.6.0 the Worker also serves the web
+  client as static assets on its next deploy, so
+  `https://sim-relay.saimsuhailqu.workers.dev/` becomes the same browser
+  handset and `/health` is the plain-text probe.
+- `relay/` — optional self-hosted Node relay (same wire protocol).
+- `tests/` — protocol v2 vectors (Node reference + web module), asserted
+  in CI against the Kotlin and Dart mirrors byte-for-byte.
 
 ## Install
-1. S8: install `sim-relay-gateway.apk`, open it, grant ALL permissions (SMS, phone, contacts,
-   call log, microphone), tap battery exemption, disable Samsung battery optimisation for the app.
-   Note the pairing code + local IP shown. Keep S8 charged, SIM in, Wi-Fi/data on.
-   **Tap "Set as default phone app" and accept** — Android only lets the default
-   phone app (via InCallService) answer/reject/end calls and send real DTMF;
-   without it, end-call is refused silently by Android. The gateway screen shows
-   call-control status, Answer/End buttons, and a diagnostics log of every call
-   command and its result (also mirrored to the iPhone Settings diagnostics log).
-   Note: as default phone app, incoming calls show the gateway screen on the S8
+1. **Gateway (S8):** install `sim-relay-gateway.apk`, open it, follow the
+   first-run wizard: grant ALL permissions (SMS, phone, contacts, call
+   log, microphone), tap **"Set as default phone app"** and accept
+   (Android only lets the default phone app answer/reject/end calls and
+   send real DTMF; without it end-call is refused silently), set the
+   call-control PIN, allow battery exemption + disable Samsung battery
+   optimisation. Keep the S8 charged, SIM in, Wi-Fi/data on. Note: as
+   default phone app, incoming calls show the gateway screen on the S8
    instead of Samsung's call screen.
-2. iPhone: add the SideStore source — SideStore → Sources → + → paste
+2. **iPhone:** SideStore → Sources → + → paste
    `https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json`
-   → Add Source → SIM Relay → Install (7-day refresh; updates appear automatically).
-   This repo is private, so the source JSON, icon and release IPA are mirrored to the
-   public `SaimSuhailQu/sim-relay-source` repo (code stays private). On each new release,
-   copy the IPA + APK + updated `sidestore_source.json` there. Manual IPA install also works. Settings → enter pairing
-   code + S8 local IP (same Wi-Fi mode) → Save + connect. Allow microphone + notifications.
-3. Internet mode: deploy `relay-cloudflare/` to Cloudflare Workers free plan
-   (see relay-cloudflare/README.md; Node version in `relay/` also works). Enter the same
-   URL in both apps — format `wss://sim-relay.<your-subdomain>.workers.dev` (no path;
-   apps append `/?room=<pairing code>&role=...` themselves): S8 gateway "Internet relay
-   URL" field → Save + restart service; iPhone Settings → Internet relay URL → mode
-   Internet → Save + connect. No app update needed, current versions speak this protocol.
+   → Add Source → SIM Relay → Install (7-day refresh; updates appear
+   automatically). This repo is private, so the source JSON, icon, IPA
+   and APK are mirrored to the public `SaimSuhailQu/sim-relay-source`
+   repo (code stays private). Manual IPA install also works.
+3. **Pair:** iPhone Settings → **Scan to pair** and scan the QR on the
+   gateway screen. The QR carries the pairing secret that makes the
+   encryption strong. Typing the 8-character code + local IP also works
+   (code-only pairing, labelled as such until you scan the QR).
+   Allow microphone + notifications. Connection mode Auto tries
+   same-Wi-Fi first, then falls back to the internet relay by itself;
+   the floating pill shows the active path.
+4. **Web client:** open https://saimsuhailqu.github.io/sim-relay-source/
+   → Pairing tab → scan the gateway QR with the camera, paste the QR
+   payload, or type code + secret → Save + connect. Pairing is stored
+   only in that browser; use "Forget pairing" on shared computers.
+   Microphone needs https (the Pages URL is https) and permission.
+   Same-Wi-Fi `ws://` from an https page is blocked by the browser
+   (mixed content), so the web client uses the internet relay unless
+   the page itself is served over http on your LAN.
 
 ## Features
-QR/manual pairing with authenticated channel · SMS in/out incl. OTPs, threads, delivery status ·
-incoming call alert, answer/reject, outgoing dial, hangup, DTMF, call log, missed calls ·
-two-way call audio (16 kHz PCM) · contacts sync/search · same-Wi-Fi and internet relay modes ·
-gateway foreground service, boot restart, SIM/network status · iPhone local notifications.
+- **Calls:** incoming ring on every paired handset (first answer wins,
+  others show "answered on <device>"), answer/reject/end, outgoing dial,
+  DTMF, hold/resume, mute, call-waiting swap (when the call allows
+  hold, else reject-second with reason), speed dial (long-press 2–9),
+  T9 contact search, recents search, call notes, missed-call call-back,
+  block list, dual-SIM slot display/selection, optional gateway call
+  recording (toggle, consent note, WAV on the S8).
+- **SMS:** threads, send + delivery status, OTPs (+ optional auto-copy),
+  MMS fetch/display best-effort, scheduled SMS, templates, conversation
+  export, spam keyword folder.
+- **Smart rules (gateway-enforced):** auto-reply when busy/silent
+  (custom text, per-number cooldown, never VIP/blocked/short codes),
+  silent hours with VIP bypass, shop-mode missed-customer call-back
+  queue, low-battery + signal-loss alerts.
+- **Second gateway / line (v1.6.0):** the iPhone stores multiple
+  gateways (name, code, local IP, relay, own pairing secret) and
+  switches the active line in Settings → Gateways or the pill's switch
+  button. Switching clears the old line's contacts/SMS/call state so
+  nothing bleeds across. One line is active at a time — no simultaneous
+  dual-ring. The gateway app is unchanged.
+- **Web client (v1.6.0):** full browser handset — keypad, ring UI with
+  answer/reject/end/DTMF/mute/hold, SMS threads + send, contacts,
+  recents, ringtone + vibration, notifications, ASCII/Noir theme.
+  Audio is 16 kHz PCM16, 20 ms frames, encrypted exactly like the
+  iPhone client.
+- **Polish (v1.6.0):** first-run onboarding wizard on both apps,
+  haptics, ringtone/vibration options (sound+vibrate / vibrate only /
+  silent), accessibility labels, empty states, update checker (reads
+  the SideStore source), About screen, theme audit against the
+  ASCII/Noir tokens.
+- **Floating pill:** capsule, frosted blur, translucent Noir Graphite
+  over the ASCII waves, always visible. Idle: active line, path,
+  gateway battery, latency (+ line-switch button when >1 gateway).
+  Minimised call: caller + live duration, tap to return. The gateway
+  has an equivalent in-app pill (never answers/ends; lock intact).
 
-## Floating pill (v1.3.1)
-SSmart POS-style floating pill in the iPhone client: capsule, frosted blur, translucent
-Noir Graphite over the ASCII waves, always visible above the tab dock (also now a floating
-pill dock). Idle it shows connection path (Same Wi-Fi / Internet relay), S8 battery and
-latency — tap opens Settings/status. During a call, minimise the call screen with the
-chevron and the pill shows caller + live duration — tap it to return to the call screen.
-Content reserves clearance above the pill, so it never covers the keypad or call buttons.
-The S8 gateway has an equivalent in-app floating status pill (clients online, path, battery,
-call status; tap scrolls to status/call section — it never answers/ends, lock intact).
+## Security
+- **End-to-end AES-256-GCM** for control, SMS and audio (protocol v2).
+  Session keys are HKDF-SHA256 derived from the pairing code + QR
+  pairing secret, per-session salts from both sides, separate keys per
+  direction, counter nonces, AAD binds direction + device, replayed
+  counters rejected. The internet relay only forwards ciphertext.
+  Code-only pairing is weaker (relay room name = code, so code-only
+  keys are relay-derivable) — scan/paste the QR for strong encryption.
+  The web client's crypto is verified against the same vectors in CI.
+- **S8 call-control lock** (default ON, PIN): nobody holding the
+  gateway can answer/end a call the handset is handling; temporary
+  unlock auto re-locks. PIN lockout with doubling backoff. Pairing
+  rotation (new code + secret kills the old instantly), per-device
+  revoke, audit log, privacy blur in the iOS app switcher.
+- **Biometric Settings lock (v1.6.0, optional):** Face/Touch ID with
+  device-passcode fallback gates the iPhone Settings tab. No
+  entitlement needed, safe sideloaded; if biometrics/passcode are
+  unavailable the gate disables itself rather than locking you out.
+- **Certificate pinning: deliberately skipped.** The relay runs on
+  Cloudflare `workers.dev`, whose certificates rotate on Cloudflare's
+  schedule and are shared infrastructure — a pinned SPKI hash would
+  break the relay on rotation with no warning. It would also add
+  little: call/SMS/audio content is already end-to-end encrypted, so a
+  TLS-intercepting relay sees only ciphertext plus the room name (the
+  pairing code). Revisit if the relay moves to a custom domain with a
+  controlled certificate.
+- Mixed old/new versions refuse plaintext plainly with an upgrade
+  message — always update both sides together.
 
 ## Honest limits
-- Call-audio capture depends on the S8 audio HAL. If silent, switch gateway audio mode to
-  Acoustic (speaker+mic) in iPhone Settings and keep the S8 nearby. Device test decides.
-- Sideloaded iPhone app cannot use VoIP push: incoming alerts need the app recently opened/alive.
-- USSD codes and emergency calls do not relay. DTMF tones are generated on the gateway and may
-  not inject into every call.
-- Internet relay audio passes through your relay server as ciphertext (v1.4.0) — see Security below.
+- **Force-quit stops incoming rings.** Sideloaded apps cannot use VoIP
+  push (PushKit needs a paid Apple developer account). Backgrounded
+  with keepalive ON (default) rings fine; swipe-away does not. The web
+  client likewise needs its tab open.
+- Call-audio capture depends on the gateway's audio HAL. If silent,
+  switch gateway audio mode to Acoustic (speaker+mic) and keep the S8
+  nearby. Device test decides.
+- USSD codes and emergency calls do not relay. DTMF is generated on the
+  gateway and may not inject into every call.
+- One gateway line active at a time on the iPhone; the web client pairs
+  to one gateway per browser profile.
+- MMS is best-effort (Android gives the WAP-push only to the default
+  SMS app; if the provider hides it, MMS is notify-only and the
+  gateway log says why).
 
-## Multi-device (v1.1.0)
-Pair as many iPhone clients as you like to one gateway (e.g. iPhone XS + iPhone 15 Pro) with the same pairing code — adding a device never unpairs existing ones, in same-Wi-Fi and internet relay modes. Incoming calls ring every connected client; first answer wins and the others show "answered on <device>". SMS/OTPs sync to all clients. Any client can dial out. Call audio goes only to the answering device. Settings on each client and the gateway home screen list devices with names and online status; set each phone's name in client Settings.
+## Web client hosting / deploy
+- **Live now:** GitHub Pages from the public mirror repo
+  (`docs/index.html` + `docs/protocol.mjs` in
+  `SaimSuhailQu/sim-relay-source`) →
+  https://saimsuhailqu.github.io/sim-relay-source/
+  The page contains no secrets; your pairing secret is entered by you
+  and stored only in your browser.
+- **On the relay Worker (next deploy):** `relay-cloudflare/` already
+  carries the static-assets config (`[assets] directory = "../web"`,
+  `run_worker_first = true`, `/health` probe). Deploy with
+  `cd relay-cloudflare && npm install && npx wrangler login && npm run deploy`
+  (or give Muse a Cloudflare token via the secure page — never in
+  chat). After that, `https://sim-relay.saimsuhailqu.workers.dev/` is
+  the web client and the `wss://` relay is unchanged. Verified locally
+  with `npm test` (worker + assets + room routing).
+- **Self-host:** serve `web/` from any static https host, or
+  `python3 -m http.server --directory web` on your LAN (http enables
+  same-Wi-Fi `ws://` local mode; microphone then needs a secure
+  context, so https is preferred).
 
-## Does the iPhone app need to stay open?
-Backgrounded (home screen / other app): incoming calls ring with a repeating time-sensitive notification and SMS alert, as long as Background keepalive (Settings, default ON) is on — it holds the connection with silent audio, restarts itself after interruptions (real call, Siri, alarm), and the app reconnects + replays a still-ringing call if the socket died. It uses some battery. **Force-quit (swipe away in the app switcher) is different: iOS then stops the app completely and nothing sideloaded can receive calls — no VoIP push without a paid Apple developer account. Leave it in the app switcher.** If iOS kills it under memory pressure, alerts resume on reopen. The Android gateway runs as a foreground service and stays up on its own.
-
-## Security + reliability (v1.4.0, protocol v2)
-**Update BOTH sides together** — v1.4.0 speaks an encrypted protocol and
-refuses plaintext v1.3 clients/gateways with a plain upgrade message
-instead of failing silently. After updating, **re-scan the gateway QR**
-on each iPhone: the QR now also carries a high-entropy pairing secret.
-
-- End-to-end AES-256-GCM encryption for control, SMS and audio frames.
-  Session keys are HKDF-SHA256 derived from the pairing code + QR
-  pairing secret, with per-session salts from both sides, separate
-  keys per direction, counter nonces and replay rejection. The
-  internet relay only forwards ciphertext envelopes. Manual code-only
-  pairing still works but is weaker (the relay room name is the code,
-  so code-only keys are relay-derivable) — the apps label it
-  "code-only" until you scan the QR.
-- Pairing rotation on the S8 (PIN-gated): new code + secret, old code
-  invalidated immediately, every phone must re-scan. Per-device revoke
-  list on the S8 and from a paired iPhone (a lost phone is cut off at
-  once). PIN lockout with doubling backoff after wrong tries. Audit
-  log (pair/revoke/lock/unlock/answer/end/rotate) on gateway + iPhone.
-  Remote S8 call-control lock toggle from the iPhone. Privacy blur in
-  the iOS app switcher.
-- Reconnect with exponential backoff + jitter on both sides, gateway
-  watchdog (relay/local server/listener/wake-lock self-heal), boot +
-  app-update restart, health checklist on both apps, diagnostics
-  export/share, crash guards, tighter jitter buffers (~160 ms), and
-  mid-call reconnect recovery (call continues on the S8, snapshot +
-  audio resume on re-auth).
-- Not in this batch: certificate pinning and biometric unlock.
-
-## Calling + SMS + smart rules + shop mode (v1.5.0)
-Update BOTH sides (gateway APK + iPhone client); protocol stays v2 encrypted,
-all new messages ride the encrypted channel.
-- Calling: hold/resume (telecom, only when the call allows hold), mute
-  (iPhone uplink + gateway telecom/mic), swap waiting/held call when hold
-  is allowed (otherwise reject-second stays, with the reason shown),
-  speed dial (long-press 2-9), T9 contact search on the keypad, recents
-  search, contact initials avatars (+ capped contact photos), call notes
-  per recent, optional gateway call recording (toggle default OFF, consent
-  note in both apps, WAV mixed both sides on the S8, share from gateway
-  screen), low-battery (<20%) + signal-loss alerts, dual-SIM slot display
-  + selection for dial/SMS where Android exposes the SIM account.
-- SMS: MMS fetch/display best-effort via the MMS provider (Android gives
-  the WAP-push only to the default SMS app; if the provider hides it, MMS
-  is notify-only and the gateway log says why), scheduled SMS (gateway
-  sends, list/cancel), templates/quick replies, conversation export/share,
-  spam keyword filter with Spam folder, OTP auto-copy toggle.
-- Smart rules (enforced on the gateway, even with iPhones offline):
-  auto-reply SMS when busy/in-call or in silent hours (custom text,
-  per-number cooldown, never VIP/blocked/short codes), silent-hours
-  schedule (ring suppressed except VIP), VIP numbers always ring.
-- Shop mode: missed-call customers join a persistent call-back queue on
-  the gateway (Recents tab: tap to call, mark done; repeat misses merge).
+## Release process
+Every release: full tests green on the exact commit in CI before
+tagging; tag `vX.Y.Z`; verify signed APK (icon + signature) and IPA;
+mirror IPA + APK + updated `source.json` (+ web `docs/` copy) to
+`SaimSuhailQu/sim-relay-source`; verify unauthenticated downloads and
+the live web URL. Never install v1.1.4 (broken CI icon check) or
+v1.3.3 (superseded same hour).

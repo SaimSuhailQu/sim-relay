@@ -12,6 +12,8 @@ jobs:
         with: {node-version: '20'}
       - name: Protocol v2 crypto/backoff vectors (Node reference)
         run: node tests/protocol.test.mjs
+      - name: Web client protocol v2 vectors (WebCrypto, exact browser module)
+        run: node tests/web_protocol.test.mjs
   android:
     needs: [protocol]
     runs-on: ubuntu-latest
@@ -73,6 +75,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Call audio through your gateway phone'" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'Connect to your gateway phone on Wi-Fi'" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Scan the pairing QR code on your gateway phone'" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :NSFaceIDUsageDescription string 'Unlock SIM Relay Settings'" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsLocalNetworking true" ios/Runner/Info.plist
           /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" ios/Runner/Info.plist

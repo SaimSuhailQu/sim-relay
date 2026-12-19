@@ -18,7 +18,7 @@ proc.stderr.on('data', d => { log += d; });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function waitReady() {
   for (let i = 0; i < 120; i++) {
-    try { const r = await fetch(`http://127.0.0.1:${PORT}/`); if ((await r.text()).includes('sim-relay ok')) return true; } catch {}
+    try { const r = await fetch(`http://127.0.0.1:${PORT}/health`); if ((await r.text()).includes('sim-relay ok')) return true; } catch {}
     await sleep(500);
   }
   return false;
@@ -47,6 +47,11 @@ async function waitMsg(ws, pred, ms = 5000) {
 
 try {
   ok('worker boots, health endpoint', await waitReady());
+  // v1.6.0: web client static assets served by the same Worker.
+  const page = await (await fetch(`http://127.0.0.1:${PORT}/`)).text();
+  ok('web client page served at /', page.includes('SIM Relay') && page.includes('protocol.mjs'));
+  const proto = await (await fetch(`http://127.0.0.1:${PORT}/protocol.mjs`)).text();
+  ok('web protocol module served', proto.includes('simrelay-v2-master'));
   const gw = await connect('gateway');
   const c1 = await connect('client');
   const c2 = await connect('client');
