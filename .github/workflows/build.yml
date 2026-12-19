@@ -30,7 +30,7 @@ jobs:
       - name: Scaffold + overlay client
         run: |
           flutter create --platforms=ios --project-name sim_relay_client --org com.simrelay scaffold
-          cp -r ios-client/lib scaffold/lib
+          cp ios-client/lib/main.dart scaffold/lib/main.dart
           cp ios-client/pubspec.yaml scaffold/pubspec.yaml
           cp ios-client/ios-overlay/AppDelegate.swift scaffold/ios/Runner/AppDelegate.swift
           cd scaffold
