@@ -58,6 +58,7 @@ jobs:
           cd scaffold
           /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Call audio through your gateway phone'" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'Connect to your gateway phone on Wi-Fi'" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Scan the pairing QR code on your gateway phone'" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Set :NSAppTransportSecurity:NSAllowsLocalNetworking true" ios/Runner/Info.plist
           /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity" ios/Runner/Info.plist

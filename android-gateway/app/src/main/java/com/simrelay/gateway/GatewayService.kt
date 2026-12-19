@@ -147,6 +147,16 @@ class GatewayService : Service() {
         startForeground(1, notif)
         val pm = getSystemService(PowerManager::class.java)
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "simrelay:gw").apply { acquire() }
+        // Push health updates when battery % / charging changes.
+        var lastBattery = -2; var lastCharging = false
+        registerReceiver(object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                val b = batteryPercent(); val ch = isCharging()
+                if (b != lastBattery || ch != lastCharging) {
+                    lastBattery = b; lastCharging = ch; broadcastStatus()
+                }
+            }
+        }, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         startLocalServer(); connectRelay(); listenCalls()
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
@@ -209,7 +219,37 @@ class GatewayService : Service() {
         // Extra fields; older clients ignore them (protocol stays compatible).
         "lockEnabled" to Prefs.lockEnabled(this),
         "callControlsLocked" to ControlLock.isLocked(this),
-        "pinSet" to Prefs.hasPin(this)))
+        "pinSet" to Prefs.hasPin(this),
+        // Gateway health for the iPhone Settings screen.
+        "battery" to batteryPercent(), "charging" to isCharging(),
+        "signalLevel" to signalLevel(),
+        "blocked" to JSONArray(Prefs.blockedNumbers(this))))
+    private fun batteryIntent(): Intent? = try {
+        registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    } catch (e: Exception) { null }
+    private fun batteryPercent(): Int {
+        val i = batteryIntent() ?: return -1
+        val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        return if (level >= 0 && scale > 0) level * 100 / scale else -1
+    }
+    private fun isCharging(): Boolean {
+        val s = batteryIntent()?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        return s == BatteryManager.BATTERY_STATUS_CHARGING ||
+            s == BatteryManager.BATTERY_STATUS_FULL
+    }
+    private fun signalLevel(): Int = try {
+        // TelephonyManager.signalStrength needs API 28 (the S8 is API 28).
+        if (Build.VERSION.SDK_INT >= 28)
+            getSystemService(TelephonyManager::class.java).signalStrength?.level ?: -1
+        else -1
+    } catch (e: Exception) { -1 }
+    fun onCallWaiting(number: String) {
+        diag("Call waiting: second call from $number")
+        broadcast(msg("call_waiting", "number" to number,
+            "name" to DataProviders.contactName(this, number)))
+    }
+    fun onCallWaitingEnded() = broadcast(msg("call_waiting_ended"))
     private fun simInfo(): String = try {
         val tm = getSystemService(TelephonyManager::class.java)
         "${tm.networkOperatorName ?: "?"} · ${if (tm.simState == TelephonyManager.SIM_STATE_READY) "SIM ready" else "SIM state ${tm.simState}"}"
@@ -263,6 +303,22 @@ class GatewayService : Service() {
             "audio_start" -> startAudio()
             "audio_stop" -> { audio?.stop(); broadcastStatus() }
             "set_audio_mode" -> { Prefs.setAudioMode(this, o.optString("mode", "voicecall")); broadcastStatus() }
+            "reject_waiting" -> {
+                if (CallService.instance?.rejectWaiting() == true) diag("Waiting call rejected from iPhone")
+                else diag("Reject waiting: no waiting call")
+            }
+            // iPhone is the owner's trusted device (full call control), so it
+            // may edit the block list; editing ON the S8 is behind the PIN.
+            "block_number" -> {
+                val n = o.optString("number").trim()
+                if (n.isNotBlank()) { Prefs.addBlocked(this, n); diag("Blocked number added: $n") }
+                broadcastStatus()
+            }
+            "unblock_number" -> {
+                val n = o.optString("number").trim()
+                Prefs.removeBlocked(this, n); diag("Blocked number removed: $n")
+                broadcastStatus()
+            }
         }
     }
     fun onSmsReceived(address: String, body: String, date: Long) =
@@ -397,6 +453,14 @@ class GatewayService : Service() {
         tm.listen(object : PhoneStateListener() {
             @Deprecated("deprecated") override fun onCallStateChanged(state: Int, number: String?) {
                 if (!number.isNullOrBlank()) ringingNumber = number
+                // Blocked callers are auto-rejected in CallService; never
+                // ring the clients or report a missed call for them.
+                if (ringingNumber.isNotBlank() &&
+                    Prefs.isBlocked(this@GatewayService, ringingNumber) &&
+                    state != TelephonyManager.CALL_STATE_OFFHOOK) {
+                    if (state == TelephonyManager.CALL_STATE_IDLE) ringingNumber = ""
+                    lastCallState = state; return
+                }
                 val name = DataProviders.contactName(this@GatewayService, ringingNumber)
                 when (state) {
                     TelephonyManager.CALL_STATE_RINGING -> {

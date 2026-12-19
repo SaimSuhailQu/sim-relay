@@ -98,9 +98,25 @@ class App extends StatelessWidget {
 }
 
 class Relay {
+  // Deployed Cloudflare relay, prefilled so internet mode works out of
+  // the box; still editable in Settings.
+  static const defaultRelayUrl = 'wss://sim-relay.saimsuhailqu.workers.dev';
   WebSocketChannel? ch;
   bool connected = false, authed = false;
   String status = 'Not connected', sim = '';
+  String activePath = ''; // 'Same Wi-Fi' | 'Internet relay' (auto mode)
+  int battery = -1, signalLevel = -1;
+  bool charging = false;
+  List<dynamic> blocked = <dynamic>[];
+  int unreadSms = 0;
+  String waitingNumber = '', waitingName = ''; // call waiting (2nd call)
+  String missedNumber = '', missedName = ''; // missed-call call-back banner
+  int? rttMs; // link latency from ping/pong
+  DateTime? lastAudioFrame;
+  int audioFrames = 0;
+  DateTime? _pingSent;
+  Timer? _pingTimer, _authTimer, _retryTimer;
+  int _connGen = 0;
   String callState = 'idle', callNumber = '', callName = '';
   String deviceId = '', deviceName = 'iPhone', callOwnerId = '', callOwnerName = '';
   List<dynamic> devices = <dynamic>[];
@@ -123,7 +139,17 @@ class Relay {
   Future<void> initNotif() async {
     try {
       await _notif.initialize(const InitializationSettings(
-          iOS: DarwinInitializationSettings()));
+          iOS: DarwinInitializationSettings()),
+          onDidReceiveNotificationResponse: (resp) {
+            // Missed-call notification tap = call back.
+            final n = resp.payload ?? '';
+            if (n.isNotEmpty) {
+              diag('Call back from missed-call notification: $n');
+              missedNumber = ''; missedName = '';
+              send({'type': 'dial', 'number': n});
+              onChange();
+            }
+          });
       await _notif.resolvePlatformSpecificImplementation<
           IOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true, badge: true, sound: true);
       diag('Notifications ready');
@@ -132,11 +158,12 @@ class Relay {
     }
   }
 
-  Future<void> notify(String title, String body) async {
+  Future<void> notify(String title, String body, {String? payload}) async {
     try {
       await _notif.show(
           DateTime.now().millisecondsSinceEpoch ~/ 1000, title, body,
-          const NotificationDetails(iOS: DarwinNotificationDetails()));
+          const NotificationDetails(iOS: DarwinNotificationDetails()),
+          payload: payload);
     } catch (e) {
       diag('Notification failed: $e');
     }
@@ -147,8 +174,9 @@ class Relay {
     final p = await SharedPreferences.getInstance();
     final code = (p.getString('code') ?? '').trim().toUpperCase();
     final host = (p.getString('host') ?? '').trim();
-    final relayUrl = (p.getString('relayUrl') ?? '').trim();
-    final mode = p.getString('mode') ?? 'local';
+    // Prefilled relay so internet/auto mode works out of the box.
+    final relayUrl = (p.getString('relayUrl') ?? defaultRelayUrl).trim();
+    final mode = p.getString('mode') ?? 'auto';
     deviceId = p.getString('deviceId') ?? '';
     if (deviceId.isEmpty) {
       deviceId = 'dev-${DateTime.now().millisecondsSinceEpoch}-${DateTime.now().microsecond}';
@@ -157,40 +185,104 @@ class Relay {
     deviceName = (p.getString('deviceName') ?? 'iPhone').trim();
     if (deviceName.isEmpty) deviceName = 'iPhone';
     if (code.isEmpty) { status = 'Enter pairing code in Settings'; onChange(); return; }
-    final url = mode == 'internet'
-        ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client'
-        : 'ws://$host:8765';
-    if (mode == 'internet' && relayUrl.isEmpty) { status = 'Enter relay URL in Settings'; onChange(); return; }
-    if (mode == 'local' && host.isEmpty) { status = 'Enter S8 local IP in Settings'; onChange(); return; }
     if (p.getBool('keepalive') ?? true) {
       // Deferred + guarded: keepalive audio must never block/crash launch.
       Future<void>.delayed(const Duration(seconds: 2), startKeepalive);
     }
-    try { await ch?.sink.close(); } catch (_) {}
-    status = 'Connecting…'; authed = false; onChange();
-    ch = WebSocketChannel.connect(Uri.parse(url));
-    connected = true;
-    ch!.stream.listen((data) {
-      if (data is List<int>) { _playAudio(Uint8List.fromList(data)); return; }
-      _onText(data as String, code, mode);
-    }, onDone: () {
-      connected = false; authed = false; status = 'Disconnected — retrying in 5s'; onChange();
-      Timer(const Duration(seconds: 5), connect);
-    }, onError: (e) {
-      connected = false; status = 'Connection error'; onChange();
-      Timer(const Duration(seconds: 5), connect);
-    });
-    if (mode == 'internet') {
-      authed = true; status = 'Connected via internet relay'; onChange();
-      send({'type': 'hello'}); refreshAll();
+    // Auto mode: same Wi-Fi first (lowest latency), internet relay as
+    // automatic fallback. The gateway listens on both at once.
+    final paths = <String>[];
+    if ((mode == 'local' || mode == 'auto') && host.isNotEmpty) paths.add('local');
+    if ((mode == 'internet' || mode == 'auto') && relayUrl.isNotEmpty) paths.add('internet');
+    if (paths.isEmpty) {
+      status = mode == 'local'
+          ? 'Enter S8 local IP in Settings'
+          : 'Enter relay URL in Settings';
+      onChange(); return;
     }
-    diag('Connecting: $url');
+    _retryTimer?.cancel();
+    _attempt(paths, 0, code, host, relayUrl);
    } catch (e) {
     connected = false; authed = false;
     status = 'Connection setup failed — see Settings log';
     diag('Connect failed: $e');
     onChange();
    }
+  }
+
+  void _attempt(List<String> paths, int idx, String code, String host, String relayUrl) {
+    final gen = ++_connGen;
+    final path = paths[idx];
+    final label = path == 'local' ? 'Same Wi-Fi' : 'Internet relay';
+    final url = path == 'internet'
+        ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client'
+        : 'ws://$host:8765';
+    try { ch?.sink.close(); } catch (_) {}
+    connected = false; authed = false; activePath = '';
+    status = 'Connecting · $label…'; onChange();
+    diag('Connecting via $label: $url');
+    WebSocketChannel channel;
+    try {
+      channel = WebSocketChannel.connect(Uri.parse(url));
+    } catch (e) {
+      _attemptFailed(paths, idx, code, host, relayUrl, gen);
+      return;
+    }
+    ch = channel;
+    _authTimer?.cancel();
+    _authTimer = Timer(const Duration(seconds: 4), () {
+      if (gen != _connGen || authed) return;
+      diag('$label did not answer in 4s');
+      _attemptFailed(paths, idx, code, host, relayUrl, gen);
+    });
+    channel.stream.listen((data) {
+      if (gen != _connGen) return;
+      connected = true;
+      if (data is List<int>) { _playAudio(Uint8List.fromList(data)); return; }
+      _onText(data as String, code, path);
+    }, onDone: () {
+      if (gen != _connGen) return;
+      _attemptFailed(paths, idx, code, host, relayUrl, gen);
+    }, onError: (e) {
+      if (gen != _connGen) return;
+      _attemptFailed(paths, idx, code, host, relayUrl, gen);
+    });
+    if (path == 'internet') {
+      // The relay room accepts immediately; hello registers this device.
+      connected = true; authed = true; activePath = label;
+      status = 'Connected · Internet relay'; onChange();
+      send({'type': 'hello'}); refreshAll(); _startPing();
+    }
+  }
+
+  void _attemptFailed(List<String> paths, int idx, String code, String host,
+      String relayUrl, int gen) {
+    if (gen != _connGen) return;
+    _authTimer?.cancel();
+    connected = false; authed = false; activePath = '';
+    try { ch?.sink.close(); } catch (_) {}
+    if (idx + 1 < paths.length) {
+      status = 'Same Wi-Fi unreachable — trying Internet relay…';
+      diag('Falling back to internet relay');
+      onChange();
+      _attempt(paths, idx + 1, code, host, relayUrl);
+    } else {
+      status = 'Disconnected — retrying in 5s'; onChange();
+      _retryTimer?.cancel();
+      // Retry from the top so returning home switches back to Wi-Fi.
+      _retryTimer = Timer(const Duration(seconds: 5), connect);
+    }
+  }
+
+  void _startPing() {
+    _pingTimer?.cancel();
+    _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!authed || _pingSent != null) return;
+      _pingSent = DateTime.now();
+      send({'type': 'ping'});
+      // No pong in 4s: clear so the next ping can measure again.
+      Timer(const Duration(seconds: 4), () => _pingSent = null);
+    });
   }
 
   void _onText(String text, String code, String mode) {
@@ -207,9 +299,27 @@ class Relay {
         send({'type': 'auth', 'token': token});
         break;
       case 'auth_ok':
-        authed = true; status = 'Connected to gateway'; diag('Connected as $deviceName'); refreshAll(); break;
+        authed = true; activePath = 'Same Wi-Fi';
+        status = 'Connected · Same Wi-Fi';
+        diag('Connected as $deviceName via Same Wi-Fi'); refreshAll(); _startPing(); break;
       case 'auth_fail':
+        // Wrong code: do not fall back to the relay room with a bad code.
+        _authTimer?.cancel();
         status = 'Pairing failed — check code'; break;
+      case 'pong':
+        if (_pingSent != null) {
+          rttMs = DateTime.now().difference(_pingSent!).inMilliseconds;
+          _pingSent = null;
+        }
+        break;
+      case 'call_waiting':
+        waitingNumber = '${o['number'] ?? ''}'; waitingName = '${o['name'] ?? ''}';
+        diag('Call waiting: second call from ${waitingName.isNotEmpty ? waitingName : waitingNumber}');
+        notify('Call waiting',
+            'Second call: ${waitingName.isNotEmpty ? waitingName : waitingNumber}');
+        break;
+      case 'call_waiting_ended':
+        waitingNumber = ''; waitingName = ''; break;
       case 'status':
         sim = '${o['sim'] ?? ''}';
         if (o.containsKey('defaultDialer')) {
@@ -230,11 +340,16 @@ class Relay {
           }
         }
         if (o['devices'] is List) devices = o['devices'] as List;
+        if (o['battery'] is num) battery = (o['battery'] as num).toInt();
+        charging = o['charging'] == true;
+        if (o['signalLevel'] is num) signalLevel = (o['signalLevel'] as num).toInt();
+        if (o['blocked'] is List) blocked = o['blocked'] as List;
         break;
       case 'contacts': contacts = o['items'] ?? []; break;
       case 'call_log': callLog = o['items'] ?? []; break;
       case 'sms_list': sms = o['items'] ?? []; break;
       case 'sms_in':
+        unreadSms++;
         sms.insert(0, {'address': o['address'], 'body': o['body'], 'date': o['date'], 'kind': 1, 'threadHead': true});
         notify('SMS ${o['name']?.toString().isNotEmpty == true ? o['name'] : o['address']}', '${o['body']}');
         break;
@@ -250,8 +365,14 @@ class Relay {
           diag('Call answered on $callOwnerName');
         }
         if (callState == 'answered_elsewhere') stopAudio();
-        if (callState == 'ended' || callState == 'missed') { stopAudio(); callOwnerId = ''; }
-        if (callState == 'missed') notify('Missed call', callName.isNotEmpty ? callName : callNumber);
+        if (callState == 'ended' || callState == 'missed') {
+          stopAudio(); callOwnerId = ''; waitingNumber = ''; waitingName = '';
+        }
+        if (callState == 'missed') {
+          missedNumber = callNumber; missedName = callName;
+          notify('Missed call — tap to call back',
+              callName.isNotEmpty ? callName : callNumber, payload: callNumber);
+        }
         break;
       case 'diag':
         diag('Gateway: ${o['message']}');
@@ -289,6 +410,7 @@ class Relay {
   Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
   void _playAudio(Uint8List frame) {
     if (!isCallOwner) return; // audio only on the answering device
+    lastAudioFrame = DateTime.now(); audioFrames++;
     audioChannel.invokeMethod('play', frame).catchError((_) => null);
   }
 }
@@ -300,14 +422,32 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> with WidgetsBindingObserver {
   final relay = Relay();
-  int tab = 2; // Keypad centre, like iOS Phone
-  String dial = '', search = '';
+  int tab = 3; // Keypad, like iOS Phone (Favourites first)
+  String dial = '', search = '', smsSearch = '';
+  bool speaker = true;
+  List<String> favourites = <String>[]; // 'name|number', persisted
+  bool isFavourite(String number) =>
+      favourites.any((f) => f.split('|').last == number);
+  Future<void> toggleFavourite(String name, String number) async {
+    setState(() {
+      if (isFavourite(number)) {
+        favourites.removeWhere((f) => f.split('|').last == number);
+      } else {
+        favourites.add('$name|$number');
+      }
+    });
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList('favourites', favourites);
+  }
   @override
   void initState() {
     super.initState();
     relay.onChange = () { if (mounted) setState(() {}); };
     relay.diag('App started');
     WidgetsBinding.instance.addObserver(this);
+    SharedPreferences.getInstance().then((p) {
+      if (mounted) setState(() => favourites = p.getStringList('favourites') ?? <String>[]);
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       relay.connect();
       Future<void>.delayed(const Duration(seconds: 1), relay.initNotif);
@@ -351,13 +491,43 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       style: const TextStyle(color: ink, fontSize: 13),
                       overflow: TextOverflow.ellipsis)),
                 ]))))),
+          if (relay.missedNumber.isNotEmpty && !inCall)
+            Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: GlassCard(margin: EdgeInsets.zero,
+                child: ListTile(dense: true,
+                  leading: const Icon(Icons.call_missed, color: red),
+                  title: Text('Missed call: ${relay.missedName.isNotEmpty ? relay.missedName : relay.missedNumber}',
+                      style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    TextButton(onPressed: () {
+                      final n = relay.missedNumber;
+                      relay.missedNumber = ''; relay.missedName = '';
+                      relay.send({'type': 'dial', 'number': n});
+                      setState(() {});
+                    }, child: const Text('Call back', style: TextStyle(color: green))),
+                    IconButton(icon: const Icon(Icons.close, color: dim, size: 18),
+                        onPressed: () => setState(() {
+                          relay.missedNumber = ''; relay.missedName = '';
+                        })),
+                  ])))),
+          if (relay.waitingNumber.isNotEmpty)
+            Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: GlassCard(margin: EdgeInsets.zero,
+                child: ListTile(dense: true,
+                  leading: const Icon(Icons.call, color: teal),
+                  title: Text('Call waiting: ${relay.waitingName.isNotEmpty ? relay.waitingName : relay.waitingNumber}',
+                      style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
+                  subtitle: const Text('Second incoming call', style: TextStyle(color: dim)),
+                  trailing: TextButton(onPressed: () =>
+                      relay.send({'type': 'reject_waiting'}),
+                      child: const Text('Reject', style: TextStyle(color: red)))))),
           if (relay.callState == 'answered_elsewhere')
             Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: GlassCard(margin: EdgeInsets.zero,
                 child: Padding(padding: const EdgeInsets.all(12),
                   child: Text('Call answered on ${relay.callOwnerName.isEmpty ? 'another device' : relay.callOwnerName}',
                       style: const TextStyle(color: teal))))),
-          Expanded(child: [recents(), contactsTab(), dialer(), messages(), settings()][tab]),
+          Expanded(child: [favouritesTab(), recents(), contactsTab(), dialer(), messages(), settings()][tab]),
         ])),
         if (inCall) callOverlay(),
       ]),
@@ -368,21 +538,35 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         child: SafeArea(top: false, child: Row(
           mainAxisAlignment: MainAxisAlignment.spaceAround,
           children: [
-            _tabItem(0, Icons.schedule, 'Recents'),
-            _tabItem(1, Icons.person_outline, 'Contacts'),
-            _tabItem(2, Icons.dialpad, 'Keypad'),
-            _tabItem(3, Icons.chat_bubble_outline, 'Messages'),
-            _tabItem(4, Icons.settings_outlined, 'Settings'),
+            _tabItem(0, Icons.star_outline, 'Favourites'),
+            _tabItem(1, Icons.schedule, 'Recents'),
+            _tabItem(2, Icons.person_outline, 'Contacts'),
+            _tabItem(3, Icons.dialpad, 'Keypad'),
+            _tabItem(4, Icons.chat_bubble_outline, 'Messages',
+                badge: relay.unreadSms),
+            _tabItem(5, Icons.settings_outlined, 'Settings'),
           ])))),
     );
   }
 
-  Widget _tabItem(int i, IconData icon, String label) {
+  Widget _tabItem(int i, IconData icon, String label, {int badge = 0}) {
     final sel = tab == i;
-    return InkWell(onTap: () => setState(() => tab = i),
-      child: Padding(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+    return InkWell(onTap: () => setState(() {
+          tab = i;
+          if (i == 4) relay.unreadSms = 0; // opening Messages clears badge
+        }),
+      child: Padding(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Icon(icon, size: 25, color: sel ? platinum : dim2),
+          Stack(clipBehavior: Clip.none, children: [
+            Icon(icon, size: 25, color: sel ? platinum : dim2),
+            if (badge > 0)
+              Positioned(right: -8, top: -5, child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(color: red,
+                    borderRadius: BorderRadius.circular(9)),
+                child: Text('$badge', style: const TextStyle(color: Colors.white,
+                    fontSize: 10, fontWeight: FontWeight.w800)))),
+          ]),
           const SizedBox(height: 2),
           Text(label, style: TextStyle(fontSize: 10,
               color: sel ? platinum : dim2,
@@ -400,7 +584,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             Text(relay.callName.isNotEmpty ? relay.callName : relay.callNumber,
                 style: const TextStyle(color: ink, fontSize: 36, fontWeight: FontWeight.w700)),
             Text(relay.callNumber, style: const TextStyle(color: dim, fontSize: 18)),
-            const SizedBox(height: 28),
+            const SizedBox(height: 10),
+            // Link quality: path + ping latency + whether audio is flowing.
+            Text(
+                '${relay.activePath.isEmpty ? 'Connecting' : relay.activePath}'
+                '${relay.rttMs != null ? ' · ${relay.rttMs} ms' : ''}'
+                '${relay.callState == 'active' ? (relay.lastAudioFrame != null && DateTime.now().difference(relay.lastAudioFrame!).inSeconds < 3 ? ' · audio flowing' : ' · waiting for audio…') : ''}',
+                style: TextStyle(
+                    color: (relay.rttMs ?? 0) > 400 ? red : teal, fontSize: 13)),
+            if (relay.waitingNumber.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text('Call waiting: ${relay.waitingName.isNotEmpty ? relay.waitingName : relay.waitingNumber}',
+                  style: const TextStyle(color: teal, fontSize: 15,
+                      fontWeight: FontWeight.w600)),
+              TextButton(
+                  onPressed: () => relay.send({'type': 'reject_waiting'}),
+                  child: const Text('Reject second call',
+                      style: TextStyle(color: red))),
+            ],
+            const SizedBox(height: 18),
             if (relay.callState == 'active') _keypad((d) =>
                 relay.send({'type': 'dtmf', 'digit': d}), size: 62),
             const SizedBox(height: 28),
@@ -412,6 +614,37 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               _roundBtn(red, Icons.call_end,
                   () => relay.send({'type': relay.callState == 'ringing' ? 'reject' : 'hangup'})),
             ]),
+            const SizedBox(height: 22),
+            Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(foregroundColor: platinum,
+                      side: const BorderSide(color: cardBorderHi)),
+                  icon: Icon(speaker ? Icons.volume_up : Icons.hearing, size: 18),
+                  label: Text(speaker ? 'Speaker' : 'Earpiece'),
+                  onPressed: () async {
+                    setState(() => speaker = !speaker);
+                    try {
+                      await Relay.audioChannel
+                          .invokeMethod('set_speaker', speaker);
+                    } catch (_) {}
+                  }),
+              if (relay.callState == 'ringing') ...[
+                const SizedBox(width: 14),
+                OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: red,
+                        side: const BorderSide(color: cardBorderHi)),
+                    icon: const Icon(Icons.block, size: 18),
+                    label: const Text('Block'),
+                    onPressed: () {
+                      relay.send({'type': 'block_number',
+                          'number': relay.callNumber});
+                      relay.send({'type': 'reject'});
+                    }),
+              ],
+            ]),
+            const Padding(padding: EdgeInsets.only(top: 8),
+                child: Text('Earpiece reduces echo; Speaker is louder.',
+                    style: TextStyle(color: dim2, fontSize: 12))),
           ]))),
       ]));
 
@@ -484,6 +717,32 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       child: Text(t, textAlign: TextAlign.center,
           style: const TextStyle(color: dim))));
 
+  Widget favouritesTab() {
+    if (favourites.isEmpty) {
+      return _empty('No favourites yet.\nTap the star next to a contact to add one here.');
+    }
+    return ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
+        itemCount: favourites.length, itemBuilder: (_, i) {
+      final parts = favourites[i].split('|');
+      final name = parts.first, number = parts.last;
+      return GlassCard(child: ListTile(
+        leading: CircleAvatar(backgroundColor: const Color(0x14EDEDEA),
+            child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
+                style: const TextStyle(color: platinum, fontWeight: FontWeight.w700))),
+        title: Text(name.isEmpty ? number : name,
+            style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
+        subtitle: Text(number, style: const TextStyle(color: dim)),
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          IconButton(icon: const Icon(Icons.star, color: Color(0xFFFFC94D)),
+              onPressed: () => toggleFavourite(name, number)),
+          IconButton(icon: const Icon(Icons.call, color: green),
+              onPressed: () => relay.send({'type': 'dial', 'number': number})),
+        ]),
+        onTap: () => relay.send({'type': 'dial', 'number': number}),
+      ));
+    });
+  }
+
   Widget recents() {
     if (relay.callLog.isEmpty) return _empty('No recent calls yet.\nConnect to the gateway to sync.');
     return ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
@@ -499,27 +758,75 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 fontWeight: FontWeight.w600)),
         subtitle: Text('$kind · ${dt.day}/${dt.month} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}',
             style: const TextStyle(color: dim)),
-        trailing: IconButton(icon: const Icon(Icons.call, color: green),
-            onPressed: () => relay.send({'type': 'dial', 'number': '${e['number']}'})),
+        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+          IconButton(icon: const Icon(Icons.block, color: dim, size: 20),
+              tooltip: 'Block this number',
+              onPressed: () {
+                relay.send({'type': 'block_number', 'number': '${e['number']}'});
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                    content: Text('${e['number']} blocked — future calls auto-rejected')));
+              }),
+          IconButton(icon: const Icon(Icons.call, color: green),
+              onPressed: () => relay.send({'type': 'dial', 'number': '${e['number']}'})),
+        ]),
       ));
     });
   }
 
+  // OTP/code extraction: prefer a 4-8 digit code near otp/code/pin words.
+  String? extractOtp(String body) {
+    final near = RegExp(r'(?:otp|code|pin|verification|verify)[^0-9]{0,24}(\d{4,8})',
+        caseSensitive: false).firstMatch(body);
+    if (near != null) return near.group(1);
+    final any = RegExp(r'\b\d{4,8}\b').firstMatch(body);
+    return any?.group(0);
+  }
+
+  void copyOtp(String otp) {
+    Clipboard.setData(ClipboardData(text: otp));
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('OTP $otp copied')));
+  }
+
   Widget messages() {
-    final heads = relay.sms.where((e) => (e as Map)['threadHead'] == true).toList();
-    if (heads.isEmpty) return _empty('No messages yet.\nSMS and OTPs from the SIM appear here.');
-    return ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
-        itemCount: heads.length, itemBuilder: (_, i) {
-      final e = heads[i] as Map;
-      return GlassCard(child: ListTile(
-        leading: const CircleAvatar(backgroundColor: Color(0x14EDEDEA),
-            child: Icon(Icons.person, color: platinum, size: 20)),
-        title: Text('${e['address']}', style: const TextStyle(color: ink,
-            fontWeight: FontWeight.w600)),
-        subtitle: Text('${e['body']}', maxLines: 2, style: const TextStyle(color: dim)),
-        onTap: () => openThread('${e['address']}'),
-      ));
-    });
+    var heads = relay.sms.where((e) => (e as Map)['threadHead'] == true).toList();
+    if (smsSearch.isNotEmpty) {
+      heads = heads.where((e) {
+        final m = e as Map;
+        return '${m['address']} ${m['body']}'
+            .toLowerCase().contains(smsSearch.toLowerCase());
+      }).toList();
+    }
+    return Column(children: [
+      Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 4), child: TextField(
+          style: const TextStyle(color: ink),
+          decoration: const InputDecoration(hintText: 'Search messages',
+              prefixIcon: Icon(Icons.search, color: dim)),
+          onChanged: (v) => setState(() => smsSearch = v))),
+      Expanded(child: heads.isEmpty
+          ? _empty(smsSearch.isEmpty
+              ? 'No messages yet.\nSMS and OTPs from the SIM appear here.'
+              : 'No messages match "$smsSearch".')
+          : ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
+              itemCount: heads.length, itemBuilder: (_, i) {
+              final e = heads[i] as Map;
+              final otp = extractOtp('${e['body']}');
+              return GlassCard(child: ListTile(
+                leading: const CircleAvatar(backgroundColor: Color(0x14EDEDEA),
+                    child: Icon(Icons.person, color: platinum, size: 20)),
+                title: Text('${e['address']}', style: const TextStyle(color: ink,
+                    fontWeight: FontWeight.w600)),
+                subtitle: Text('${e['body']}', maxLines: 2,
+                    style: const TextStyle(color: dim)),
+                trailing: otp == null ? null : TextButton(
+                    onPressed: () => copyOtp(otp),
+                    child: Text('Copy OTP\n$otp', textAlign: TextAlign.center,
+                        style: const TextStyle(color: teal, fontSize: 12,
+                            fontWeight: FontWeight.w700))),
+                onTap: () => openThread('${e['address']}'),
+              ));
+            })),
+    ]);
   }
 
   void openThread(String address) {
@@ -547,8 +854,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                       : graphiteCard.withOpacity(0.65),
                                   border: Border.all(color: cardBorder),
                                   borderRadius: BorderRadius.circular(16)),
-                              child: Text('${e['body']}',
-                                  style: const TextStyle(color: ink))));
+                              child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min, children: [
+                                Text('${e['body']}',
+                                    style: const TextStyle(color: ink)),
+                                if (!mine && extractOtp('${e['body']}') != null)
+                                  TextButton(
+                                      onPressed: () =>
+                                          copyOtp(extractOtp('${e['body']}')!),
+                                      child: Text(
+                                          'Copy OTP ${extractOtp('${e['body']}')}',
+                                          style: const TextStyle(color: teal,
+                                              fontWeight: FontWeight.w700))),
+                              ])));
                     })),
                     Padding(padding: const EdgeInsets.all(10), child: Row(children: [
                       Expanded(child: TextField(controller: ctrl,
@@ -592,6 +911,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     fontWeight: FontWeight.w600)),
                 subtitle: Text('${e['number']}', style: const TextStyle(color: dim)),
                 trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  IconButton(
+                      icon: Icon(isFavourite('${e['number']}')
+                              ? Icons.star : Icons.star_outline,
+                          color: isFavourite('${e['number']}')
+                              ? const Color(0xFFFFC94D) : dim),
+                      onPressed: () => toggleFavourite('${e['name']}', '${e['number']}')),
                   IconButton(icon: const Icon(Icons.chat_bubble_outline, color: dim),
                       onPressed: () => openThread('${e['number']}')),
                   IconButton(icon: const Icon(Icons.call, color: green),
@@ -618,9 +943,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         final p = snap.data!;
         final code = TextEditingController(text: p.getString('code') ?? '');
         final host = TextEditingController(text: p.getString('host') ?? '');
-        final relayUrl = TextEditingController(text: p.getString('relayUrl') ?? '');
+        final relayUrl = TextEditingController(
+            text: p.getString('relayUrl') ?? Relay.defaultRelayUrl);
         final devName = TextEditingController(text: p.getString('deviceName') ?? 'iPhone');
-        var mode = p.getString('mode') ?? 'local';
+        var mode = p.getString('mode') ?? 'auto';
         var keepalive = p.getBool('keepalive') ?? true;
         Widget field(TextEditingController c, String label) => Padding(
             padding: const EdgeInsets.only(bottom: 12),
@@ -642,13 +968,72 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         selectedBackgroundColor: platinum,
                         side: const BorderSide(color: cardBorder)),
                     segments: const [
+                      ButtonSegment(value: 'auto', label: Text('Auto')),
                       ButtonSegment(value: 'local', label: Text('Same Wi-Fi')),
-                      ButtonSegment(value: 'internet', label: Text('Internet relay')),
+                      ButtonSegment(value: 'internet', label: Text('Internet')),
                     ],
                     selected: {mode},
                     onSelectionChanged: (s) => setSheet(() => mode = s.first),
                   ),
-                  const SizedBox(height: 16),
+                  const Padding(padding: EdgeInsets.only(top: 10),
+                      child: Text('Auto tries Same Wi-Fi first, then falls back to the '
+                          'internet relay by itself. The status pill shows which path is active.',
+                          style: TextStyle(color: dim, fontSize: 12))),
+                  const SizedBox(height: 14),
+                  SizedBox(width: double.infinity, child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: platinum,
+                        side: const BorderSide(color: cardBorderHi),
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14))),
+                    icon: const Icon(Icons.qr_code_scanner),
+                    label: const Text('Scan to pair (gateway QR)',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    onPressed: () async {
+                      String? scanned;
+                      try {
+                        scanned = await Relay.audioChannel
+                            .invokeMethod<String>('scan_qr');
+                      } on PlatformException catch (e) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: Text(e.code == 'CAMERA_DENIED'
+                                ? 'Camera permission denied. Allow camera for SIM Relay in iPhone Settings, or type the code manually below.'
+                                : 'Scanner unavailable: ${e.message ?? e.code}')));
+                        return;
+                      } catch (_) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                            content: Text('Scanner unavailable on this device. Type the code manually below.')));
+                        return;
+                      }
+                      if (scanned == null || scanned.isEmpty) return; // cancelled
+                      final uri = Uri.tryParse(scanned);
+                      final q = uri?.queryParameters ?? const <String, String>{};
+                      if (uri == null || uri.scheme != 'simrelay' ||
+                          uri.host != 'pair' || (q['code'] ?? '').isEmpty) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                            content: Text('That is not a SIM Relay pairing QR. Scan the QR on the S8 gateway screen.')));
+                        return;
+                      }
+                      setSheet(() {
+                        code.text = q['code']!.toUpperCase();
+                        if ((q['host'] ?? '').isNotEmpty) host.text = q['host']!;
+                        if ((q['relay'] ?? '').isNotEmpty) relayUrl.text = q['relay']!;
+                        mode = 'auto';
+                      });
+                      await p.setString('code', code.text.trim().toUpperCase());
+                      await p.setString('host', host.text.trim());
+                      await p.setString('relayUrl', relayUrl.text.trim());
+                      await p.setString('mode', 'auto');
+                      relay.diag('Paired by QR scan — connecting (auto)');
+                      relay.connect();
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                          content: Text('Pairing filled from QR — connecting…')));
+                    })),
+                  const SizedBox(height: 12),
                   SizedBox(width: double.infinity, child: FilledButton(
                     style: FilledButton.styleFrom(backgroundColor: platinum,
                         foregroundColor: bg,
@@ -697,6 +1082,51 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         style: const TextStyle(color: dim)),
                   );
                 }),
+              ])),
+              const SizedBox(height: 20),
+              _section('Gateway health (S8)'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                ListTile(dense: true,
+                  leading: Icon(relay.charging ? Icons.battery_charging_full
+                      : Icons.battery_std,
+                      color: relay.battery >= 0 && relay.battery < 20 && !relay.charging
+                          ? red : green),
+                  title: Text(relay.battery < 0 ? 'Battery: —'
+                      : 'Battery: ${relay.battery}%${relay.charging ? ' · charging' : ''}',
+                      style: const TextStyle(color: ink)),
+                  subtitle: Text(
+                      'Signal: ${relay.signalLevel < 0 ? '—' : '${relay.signalLevel}/4'}'
+                      '${relay.sim.isNotEmpty ? ' · ${relay.sim}' : ''}',
+                      style: const TextStyle(color: dim))),
+                ListTile(dense: true,
+                  leading: Icon(Icons.link,
+                      color: relay.authed ? green : red),
+                  title: Text(relay.authed
+                      ? 'Connected · ${relay.activePath}'
+                          '${relay.rttMs != null ? ' · ${relay.rttMs} ms' : ''}'
+                      : 'Not connected',
+                      style: const TextStyle(color: ink)),
+                  subtitle: Text(relay.callControlsLocked == true
+                      ? 'S8 call controls LOCKED (PIN) — iPhone has full control'
+                      : 'S8 call controls unlocked/off',
+                      style: const TextStyle(color: dim))),
+              ])),
+              const SizedBox(height: 20),
+              _section('Blocked numbers'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                if (relay.blocked.isEmpty)
+                  const ListTile(title: Text('No blocked numbers. Block from Recents or an incoming call.',
+                      style: TextStyle(color: dim))),
+                ...relay.blocked.map((b) => ListTile(
+                      dense: true,
+                      leading: const Icon(Icons.block, color: red, size: 20),
+                      title: Text('$b', style: const TextStyle(color: ink)),
+                      trailing: TextButton(
+                          onPressed: () => relay.send(
+                              {'type': 'unblock_number', 'number': '$b'}),
+                          child: const Text('Unblock',
+                              style: TextStyle(color: teal))),
+                    )),
               ])),
               const SizedBox(height: 20),
               _section('Audio mode (gateway)'),

@@ -16,6 +16,8 @@ class CallService : InCallService() {
     companion object {
         @Volatile var instance: CallService? = null
         @Volatile var currentCall: Call? = null
+        // Second incoming call while one is active (call waiting).
+        @Volatile var waitingCall: Call? = null
         fun stateName(state: Int): String = when (state) {
             Call.STATE_NEW -> "new"; Call.STATE_DIALING -> "dialing"
             Call.STATE_RINGING -> "ringing"; Call.STATE_ACTIVE -> "active"
@@ -33,7 +35,26 @@ class CallService : InCallService() {
         }
     }
     override fun onCallAdded(call: Call) {
-        instance = this; currentCall = call
+        instance = this
+        val number = call.details?.handle?.schemeSpecificPart ?: ""
+        // Block list: auto-reject before any client rings.
+        if (number.isNotBlank() && Prefs.isBlocked(this, number)) {
+            GatewayService.instance?.diag("Blocked caller $number auto-rejected")
+            try {
+                if (call.state == Call.STATE_RINGING) call.reject(false, null)
+                else call.disconnect()
+            } catch (e: Exception) { }
+            return
+        }
+        if (currentCall != null && currentCall != call &&
+            currentCall!!.state == Call.STATE_ACTIVE) {
+            // Call waiting: keep the active call primary, alert clients.
+            waitingCall = call
+            call.registerCallback(callback)
+            GatewayService.instance?.onCallWaiting(number)
+            return
+        }
+        currentCall = call
         call.registerCallback(callback)
         GatewayService.instance?.onTelecomCallState(call, call.state)
         // We declared IN_CALL_SERVICE_UI, so we must show call UI:
@@ -48,8 +69,19 @@ class CallService : InCallService() {
     }
     override fun onCallRemoved(call: Call) {
         try { call.unregisterCallback(callback) } catch (e: Exception) { }
+        if (waitingCall == call) {
+            waitingCall = null
+            GatewayService.instance?.onCallWaitingEnded()
+        }
         if (currentCall == call) currentCall = null
         GatewayService.instance?.diag("Telecom call removed")
+    }
+    fun rejectWaiting(): Boolean {
+        val c = waitingCall ?: return false
+        try {
+            if (c.state == Call.STATE_RINGING) c.reject(false, null) else c.disconnect()
+        } catch (e: Exception) { return false }
+        return true
     }
     override fun onDestroy() { if (instance == this) instance = null; super.onDestroy() }
 

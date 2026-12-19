@@ -56,6 +56,14 @@ import AVFoundation
       case "play":
         if let data = call.arguments as? FlutterStandardTypedData { self?.play(data.data) }
         result(nil)
+      case "set_speaker":
+        // Echo-safe toggle: earpiece (override off) vs loudspeaker.
+        let speaker = (call.arguments as? Bool) ?? true
+        try? AVAudioSession.sharedInstance()
+          .overrideOutputAudioPort(speaker ? .speaker : .none)
+        result(nil)
+      case "scan_qr":
+        self?.startScan(result: result)
       default: result(FlutterMethodNotImplemented)
       }
     }
@@ -114,6 +122,40 @@ import AVFoundation
     engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
     try? AVAudioSession.sharedInstance().setActive(false)
   }
+  // Native QR scanner (AVFoundation) — no plugin, no extra entitlements,
+  // builds cleanly for sideload. Returns the scanned string, nil on
+  // cancel, or a CAMERA_DENIED FlutterError.
+  private func startScan(result: @escaping FlutterResult) {
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized:
+      presentScanner(result: result)
+    case .notDetermined:
+      AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+        DispatchQueue.main.async {
+          if granted { self?.presentScanner(result: result) }
+          else {
+            result(FlutterError(code: "CAMERA_DENIED",
+                                message: "Camera permission denied", details: nil))
+          }
+        }
+      }
+    default:
+      result(FlutterError(code: "CAMERA_DENIED",
+                          message: "Camera permission denied", details: nil))
+    }
+  }
+  private func presentScanner(result: @escaping FlutterResult) {
+    guard let root = window?.rootViewController else {
+      result(FlutterError(code: "NO_UI", message: "No view controller", details: nil))
+      return
+    }
+    var top = root
+    while let presented = top.presentedViewController { top = presented }
+    let scanner = ScanViewController()
+    scanner.onFinish = { value in result(value) }
+    scanner.modalPresentationStyle = .fullScreen
+    top.present(scanner, animated: true, completion: nil)
+  }
   private func play(_ data: Data) {
     guard let graphFormat = graphFormat else { return }
     let frames = AVAudioFrameCount(data.count / 2)
@@ -137,4 +179,82 @@ class AudioStreamHandler: NSObject, FlutterStreamHandler {
     onListen(events); return nil
   }
   func onCancel(withArguments arguments: Any?) -> FlutterError? { onListen(nil); return nil }
+}
+
+// Full-screen QR scanner: live preview, first QR wins, Cancel returns nil.
+class ScanViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+  var onFinish: ((String?) -> Void)?
+  private var session: AVCaptureSession?
+  private var finished = false
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = .black
+    let session = AVCaptureSession()
+    self.session = session
+    guard let device = AVCaptureDevice.default(for: .video),
+          let input = try? AVCaptureDeviceInput(device: device),
+          session.canAddInput(input) else {
+      finish(nil)
+      return
+    }
+    session.addInput(input)
+    let output = AVCaptureMetadataOutput()
+    guard session.canAddOutput(output) else { finish(nil); return }
+    session.addOutput(output)
+    output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+    output.metadataObjectTypes = [.qr]
+    let preview = AVCaptureVideoPreviewLayer(session: session)
+    preview.videoGravity = .resizeAspectFill
+    preview.frame = view.bounds
+    view.layer.addSublayer(preview)
+    let label = UILabel()
+    label.text = "Point at the QR code on the S8 gateway screen"
+    label.textColor = .white
+    label.textAlignment = .center
+    label.numberOfLines = 2
+    label.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(label)
+    let cancel = UIButton(type: .system)
+    cancel.setTitle("Cancel", for: .normal)
+    cancel.setTitleColor(.white, for: .normal)
+    cancel.titleLabel?.font = UIFont.boldSystemFont(ofSize: 18)
+    cancel.translatesAutoresizingMaskIntoConstraints = false
+    cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+    view.addSubview(cancel)
+    NSLayoutConstraint.activate([
+      label.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
+      label.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+      label.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
+      cancel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -28),
+      cancel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+    ])
+    DispatchQueue.global(qos: .userInitiated).async { session.startRunning() }
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    view.layer.sublayers?.first?.frame = view.bounds
+  }
+
+  @objc private func cancelTapped() { finish(nil) }
+
+  func metadataOutput(_ output: AVCaptureMetadataOutput,
+                      didOutput metadataObjects: [AVMetadataObject],
+                      from connection: AVCaptureConnection) {
+    guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+          obj.type == .qr, let value = obj.stringValue else { return }
+    finish(value)
+  }
+
+  private func finish(_ value: String?) {
+    guard !finished else { return }
+    finished = true
+    session?.stopRunning()
+    if presentingViewController == nil {
+      onFinish?(value)
+    } else {
+      dismiss(animated: true) { [weak self] in self?.onFinish?(value) }
+    }
+  }
 }

@@ -28,6 +28,9 @@ class MainActivity : Activity() {
     private lateinit var unlockBtn: Button
     private lateinit var lockSwitch: Switch
     private lateinit var pinBtn: Button
+    private lateinit var blockListView: TextView
+    private lateinit var qrView: ImageView
+    private var lastQrPayload = ""
     private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
         Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS,
@@ -64,9 +67,10 @@ class MainActivity : Activity() {
         root.addView(tv("Pairing code", 14f, "#8E8E93"))
         root.addView(tv(code, 40f))
         root.addView(tv("Local address: $ip:${GatewayService.PORT}", 15f, "#8E8E93"))
-        val qr = ImageView(this)
-        qr.setImageBitmap(qrBitmap("simrelay://pair?code=$code&host=$ip&port=${GatewayService.PORT}", 560))
-        root.addView(qr, LinearLayout.LayoutParams(560, 560).apply { gravity = Gravity.CENTER })
+        root.addView(tv("Scan with iPhone: Settings → Scan to pair", 14f, "#3CDC78"))
+        qrView = ImageView(this)
+        refreshQr()
+        root.addView(qrView, LinearLayout.LayoutParams(560, 560).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
         root.addView(tv("Call control (answer / end)", 16f))
         callView = tv("Checking…", 14f, "#8E8E93"); root.addView(callView)
@@ -125,6 +129,35 @@ class MainActivity : Activity() {
         root.addView(tv("While locked, this phone only shows call status — nobody can " +
             "answer, reject or end the call from the S8. Your iPhone keeps full control. " +
             "Unlocking lasts until the call ends or 2 minutes, then it re-locks itself.", 13f, "#8E8E93"))
+        root.addView(tv("Blocked numbers (auto-rejected)", 16f))
+        blockListView = tv("No blocked numbers", 14f, "#8E8E93"); root.addView(blockListView)
+        val blockInput = EditText(this).apply { hint = "Number to block"
+            inputType = InputType.TYPE_CLASS_PHONE
+            background = cardBg(); setTextColor(Color.parseColor("#F5F5F4"))
+            setHintTextColor(Color.parseColor("#6E6E72")) }
+        root.addView(blockInput)
+        val blockRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        blockRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#FF5A5A"))
+            text = "Block number"; setOnClickListener {
+                val n = blockInput.text.toString().trim()
+                if (n.isBlank()) return@setOnClickListener
+                gatedBlockEdit {
+                    Prefs.addBlocked(this@MainActivity, n); blockInput.text.clear()
+                    GatewayService.instance?.diag("Blocked number added on S8: $n")
+                    GatewayService.instance?.broadcastStatus(); refreshCall()
+                } } })
+        blockRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = "Unblock number"; setOnClickListener {
+                val n = blockInput.text.toString().trim()
+                if (n.isBlank()) return@setOnClickListener
+                gatedBlockEdit {
+                    Prefs.removeBlocked(this@MainActivity, n); blockInput.text.clear()
+                    GatewayService.instance?.diag("Blocked number removed on S8: $n")
+                    GatewayService.instance?.broadcastStatus(); refreshCall()
+                } } })
+        root.addView(blockRow)
+        root.addView(tv("Blocked callers are rejected automatically and never ring your iPhone. " +
+            "Editing this list on the S8 needs the PIN while the lock is on.", 13f, "#8E8E93"))
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
             text = "Grant permissions again"; setOnClickListener { requestPermissions(permsList, 1) } })
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
@@ -217,6 +250,18 @@ class MainActivity : Activity() {
             }
         }
     }
+    /** Block-list editing on the S8 is behind the PIN while the lock is on. */
+    private fun gatedBlockEdit(action: () -> Unit) {
+        when {
+            !Prefs.lockEnabled(this) || ControlLock.isTemporarilyUnlocked(this) -> action()
+            !Prefs.hasPin(this) -> {
+                Toast.makeText(this, "Set a PIN first — block list is locked",
+                    Toast.LENGTH_LONG).show()
+                setPinFlow { gatedBlockEdit(action) }
+            }
+            else -> promptPin("Enter PIN to edit blocked numbers") { action() }
+        }
+    }
     private fun unlockFlow() {
         if (!Prefs.hasPin(this)) {
             // No PIN yet: lock stays effective; set one, then unlock with it.
@@ -245,8 +290,23 @@ class MainActivity : Activity() {
         }
         return super.onKeyDown(keyCode, event)
     }
+    // Versioned pairing payload:
+    // simrelay://pair?v=1&code=<CODE>&host=<S8-IP>&port=8765&relay=<wss-url>
+    // Showing it while locked is fine: pairing still needs physical sight
+    // of this screen, and the lock only guards call controls.
+    private fun refreshQr() {
+        if (!::qrView.isInitialized) return
+        val payload = "simrelay://pair?v=1&code=${Prefs.pairingCode(this)}" +
+            "&host=${localIp()}&port=${GatewayService.PORT}" +
+            "&relay=${Uri.encode(Prefs.relayUrl(this))}"
+        if (payload != lastQrPayload) {
+            lastQrPayload = payload
+            qrView.setImageBitmap(qrBitmap(payload, 560))
+        }
+    }
     private fun refreshCall() {
         if (!::callView.isInitialized) return
+        refreshQr()
         val locked = ControlLock.isLocked(this)
         if (::callRow.isInitialized) callRow.visibility = if (locked) View.GONE else View.VISIBLE
         if (::unlockBtn.isInitialized) {
@@ -258,6 +318,11 @@ class MainActivity : Activity() {
         if (::lockSwitch.isInitialized) revertSwitch()
         if (::pinBtn.isInitialized) pinBtn.text =
             if (Prefs.hasPin(this)) "Change PIN" else "Set PIN (needed to unlock)"
+        if (::blockListView.isInitialized) {
+            val blocked = Prefs.blockedNumbers(this)
+            blockListView.text = if (blocked.isEmpty()) "No blocked numbers"
+                else blocked.joinToString("\n") { "🚫 $it" }
+        }
         callView.text = GatewayService.instance?.callControlSummary()
             ?: "Gateway starting…"
         val log = synchronized(GatewayService.diagLog) { GatewayService.diagLog.take(12) }

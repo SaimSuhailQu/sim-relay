@@ -15,7 +15,10 @@ object Prefs {
         }
         return code
     }
-    fun relayUrl(c: Context) = get(c).getString("relayUrl", "") ?: ""
+    // Deployed Cloudflare relay prefilled so internet mode works out of
+    // the box; still editable (clearing it explicitly keeps it empty).
+    const val DEFAULT_RELAY_URL = "wss://sim-relay.saimsuhailqu.workers.dev"
+    fun relayUrl(c: Context) = get(c).getString("relayUrl", DEFAULT_RELAY_URL) ?: DEFAULT_RELAY_URL
     fun setRelayUrl(c: Context, u: String) = get(c).edit().putString("relayUrl", u).apply()
     fun audioMode(c: Context) = get(c).getString("audioMode", "voicecall") ?: "voicecall"
     fun setAudioMode(c: Context, m: String) = get(c).edit().putString("audioMode", m).apply()
@@ -36,6 +39,26 @@ object Prefs {
             .joinToString("") { "%02x".format(it) }
         get(c).edit().putString("pinSalt", salt)
             .putString("pinHash", pinHash(salt, pin)).apply()
+    }
+    // --- Block list: auto-reject these callers before clients ring. ---
+    fun blockedNumbers(c: Context): List<String> =
+        (get(c).getStringSet("blocked", emptySet()) ?: emptySet()).sorted()
+    fun addBlocked(c: Context, number: String) {
+        val s = (get(c).getStringSet("blocked", emptySet()) ?: emptySet()).toMutableSet()
+        s.add(number.trim()); get(c).edit().putStringSet("blocked", s).apply()
+    }
+    fun removeBlocked(c: Context, number: String) {
+        val s = (get(c).getStringSet("blocked", emptySet()) ?: emptySet()).toMutableSet()
+        s.remove(number); get(c).edit().putStringSet("blocked", s).apply()
+    }
+    private fun digits(n: String) = n.filter { it.isDigit() }
+    fun isBlocked(c: Context, number: String): Boolean {
+        val d = digits(number); if (d.isEmpty()) return false
+        return blockedNumbers(c).any {
+            val b = digits(it)
+            b.isNotEmpty() && (b == d ||
+                (minOf(b.length, d.length) >= 7 && (b.endsWith(d) || d.endsWith(b))))
+        }
     }
     fun verifyPin(c: Context, pin: String): Boolean {
         val p = get(c)
