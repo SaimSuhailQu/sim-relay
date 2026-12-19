@@ -11,16 +11,25 @@
       "bundleIdentifier": "com.simrelay.simRelayClient",
       "developerName": "Saim Suhail",
       "subtitle": "Your SIM number on a non-PTA iPhone",
-      "version": "1.2.0",
+      "version": "1.3.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "SIM Relay v1.2.0 \u2014 call receiving + cut call fixed. Gateway now uses InCallService: on the S8 open SIM Relay Gateway and tap 'Set as default phone app' (Android only lets the default phone app answer/reject/end calls; before, end-call was silently refused). Answer/End buttons + diagnostics log on the gateway screen; every call command result also appears in iPhone Settings diagnostics. Update gateway APK and iPhone client both.",
-      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.2.0/sim-relay-client.ipa",
+      "versionDescription": "SIM Relay v1.3.0 \u2014 S8 call-control lock (default ON, PIN): nobody at the gateway phone can answer/reject/end your iPhone call; S8 shows call status only, unlock lasts until call ends or 2 minutes. Set your PIN in SIM Relay Gateway on the S8. New: Auto mode (Same Wi-Fi first, internet relay fallback, relay prefilled), QR scan-to-pair (Settings \u2192 Scan to pair), call waiting + missed-call call-back, SMS search + Copy OTP + unread badge, Favourites tab, S8 battery/signal health in Settings, in-call latency + speaker/earpiece toggle, block-number list. Update gateway APK and iPhone client both. Never install v1.1.4.",
+      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.0/sim-relay-client.ipa",
       "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
       "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
       "tintColor": "3CDC78",
-      "size": 6937691,
+      "size": 7014855,
       "minOSVersion": "13.0",
       "versions": [
+        {
+          "version": "1.3.0",
+          "buildVersion": "11",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.0/sim-relay-client.ipa",
+          "size": 7014855,
+          "minOSVersion": "13.0",
+          "localizedDescription": "SIM Relay v1.3.0 \u2014 S8 call-control lock (default ON, PIN): nobody at the gateway phone can answer/reject/end your iPhone call; S8 shows call status only, unlock lasts until call ends or 2 minutes. Set your PIN in SIM Relay Gateway on the S8. New: Auto mode (Same Wi-Fi first, internet relay fallback, relay prefilled), QR scan-to-pair (Settings \u2192 Scan to pair), call waiting + missed-call call-back, SMS search + Copy OTP + unread badge, Favourites tab, S8 battery/signal health in Settings, in-call latency + speaker/earpiece toggle, block-number list. Update gateway APK and iPhone client both. Never install v1.1.4."
+        },
         {
           "version": "1.2.0",
           "buildVersion": "10",
@@ -88,6 +97,15 @@
     }
   ],
   "news": [
+    {
+      "title": "SIM Relay v1.3.0 \u2014 S8 call lock + scan-to-pair + auto mode",
+      "identifier": "release-v1.3.0",
+      "date": "2026-12-19",
+      "tintColor": "3CDC78",
+      "notify": true,
+      "url": "https://github.com/SaimSuhailQu/sim-relay-source/releases/tag/v1.3.0",
+      "appID": "com.simrelay.simRelayClient"
+    },
     {
       "title": "SIM Relay v1.2.0 \u2014 answer/end call fix",
       "identifier": "release-v1.2.0",
