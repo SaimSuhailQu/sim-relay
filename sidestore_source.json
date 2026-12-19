@@ -11,16 +11,25 @@
       "bundleIdentifier": "com.simrelay.simRelayClient",
       "developerName": "Saim Suhail",
       "subtitle": "Your SIM number on a non-PTA iPhone",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "versionDate": "2026-12-19",
-      "versionDescription": "SIM Relay v1.1.0 \u2014 fixes the iOS launch crash and missing app icon. Multi-device: pair iPhone XS + 15 Pro to one gateway at once; incoming calls ring all, first answer wins, SMS/OTPs sync to all, audio only on the answering device, device list in Settings. Background keepalive (default ON) alerts incoming calls/SMS while backgrounded \u2014 do not force-quit the app.",
-      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.0/sim-relay-client.ipa",
+      "versionDescription": "SIM Relay v1.1.1 \u2014 fixes crash after notification permission prompt (audio keepalive format) and on every launch after. Startup hardened: first frame renders before notifications/connection/keepalive. Multi-device + background keepalive from v1.1.0 included.",
+      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.1/sim-relay-client.ipa",
       "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
       "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
       "tintColor": "3CDC78",
-      "size": 6956168,
+      "size": 6956748,
       "minOSVersion": "13.0",
       "versions": [
+        {
+          "version": "1.1.1",
+          "buildVersion": "5",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.1/sim-relay-client.ipa",
+          "size": 6956748,
+          "minOSVersion": "13.0",
+          "localizedDescription": "SIM Relay v1.1.1 \u2014 fixes crash after notification permission prompt (audio keepalive format) and on every launch after. Startup hardened: first frame renders before notifications/connection/keepalive. Multi-device + background keepalive from v1.1.0 included."
+        },
         {
           "version": "1.1.0",
           "buildVersion": "4",
@@ -43,6 +52,15 @@
     }
   ],
   "news": [
+    {
+      "title": "SIM Relay v1.1.1 Released!",
+      "identifier": "release-v1.1.1",
+      "caption": "Crash after notification prompt fixed. Update and tap the icon \u2014 app should open and stay open.",
+      "date": "2026-12-19",
+      "tintColor": "3CDC78",
+      "appID": "com.simrelay.simRelayClient",
+      "notify": true
+    },
     {
       "title": "SIM Relay v1.1.0 Released!",
       "identifier": "release-v1.1.0",
