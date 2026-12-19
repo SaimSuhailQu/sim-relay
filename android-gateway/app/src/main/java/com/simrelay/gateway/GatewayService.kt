@@ -212,6 +212,8 @@ class GatewayService : Service() {
                     sessionsByConn.entries.firstOrNull { it.value === session }?.key?.send(env)
                 } else if (relayAuthed) {
                     relayClient?.send(env)
+                } else {
+                    // No live path; frame dropped, reconnect will resume.
                 }
             } catch (e: Exception) { }
         }
@@ -458,6 +460,8 @@ class GatewayService : Service() {
                             ?.key?.send(env)
                     } else if (relayAuthed) {
                         relayClient?.send(env)
+                    } else {
+                        // No live path; frame dropped, reconnect resumes.
                     }
                 } catch (e: Exception) { }
             }
