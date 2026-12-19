@@ -441,6 +441,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   String dial = '', search = '', smsSearch = '';
   bool speaker = true;
   bool callMinimized = false; // call screen tucked away, pill shows call
+  bool showDtmf = false; // in-call keypad only when explicitly opened
   Timer? _tick;
   List<String> favourites = <String>[]; // 'name|number', persisted
   bool isFavourite(String number) =>
@@ -462,6 +463,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     relay.onChange = () {
       if (!['ringing', 'active', 'dialing'].contains(relay.callState)) {
         callMinimized = false;
+        showDtmf = false;
       }
       if (mounted) setState(() {});
     };
@@ -489,6 +491,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final inCall = ['ringing', 'active', 'dialing'].contains(relay.callState);
+    // Full call screen replaces everything: no pill, no tab dock.
+    // The pill appears only when the call is minimised.
+    final showCallScreen =
+        inCall && (!callMinimized || relay.callState == 'ringing');
     return Scaffold(
       backgroundColor: bg,
       body: Stack(children: [
@@ -543,9 +549,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           // waves in this space — nothing tappable hides behind it.
           const SizedBox(height: kPillClearance),
         ])),
-        floatingPill(inCall),
-        if (inCall && (!callMinimized || relay.callState == 'ringing'))
-          callOverlay(),
+        if (!showCallScreen) floatingPill(inCall),
+        if (showCallScreen) callOverlay(),
       ]),
       // Floating pill dock, SSmart POS geometry: transparent outer,
       // 16pt side margins, 10 top / 14 bottom, capsule radius 999,
@@ -553,7 +558,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       // cardBorderHi, always visible, no collapse. In layout flow as
       // bottomNavigationBar so content can never hide behind it.
       // iOS Phone tab order, Messages in place of Voicemail, Settings last.
-      bottomNavigationBar: SafeArea(top: false, bottom: false,
+      bottomNavigationBar: showCallScreen ? null : SafeArea(top: false, bottom: false,
         child: Padding(padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
           child: Frosted(borderRadius: BorderRadius.circular(999),
             child: Container(
@@ -671,22 +676,34 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ]))))));
   }
 
+  /// Clean full-screen call surface: opaque Noir Graphite base with
+  /// ASCII waves over it — nothing behind (keypad, pill, dock) can
+  /// show through. Name/number shown once; DTMF keypad only when
+  /// explicitly opened during an active call.
   Widget callOverlay() => Positioned.fill(child: Stack(children: [
+        const Positioned.fill(child: ColoredBox(color: bg)),
         const Positioned.fill(child: AsciiWaves()),
-        Container(color: bg.withOpacity(0.72),
-          child: SafeArea(child: Stack(children: [
+        SafeArea(child: Stack(children: [
             if (relay.callState != 'ringing')
               Positioned(top: 4, right: 12, child: IconButton(
                 tooltip: 'Minimise — call stays in the floating pill',
                 icon: const Icon(Icons.keyboard_arrow_down, color: platinum, size: 30),
                 onPressed: () => setState(() => callMinimized = true))),
-            Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-            Text(relay.callState == 'ringing' ? 'Incoming call' : relay.callState,
+            Positioned.fill(child: Column(
+                mainAxisAlignment: MainAxisAlignment.center, children: [
+            Text(relay.callState == 'ringing' ? 'Incoming call'
+                    : relay.callState == 'dialing' ? 'Dialing…'
+                    : _callDuration().isNotEmpty
+                        ? 'In call · ${_callDuration()}' : 'In call',
                 style: const TextStyle(color: dim, fontSize: 16)),
             const SizedBox(height: 12),
+            // Name/number once: name large + number under it, or the
+            // number alone large when there is no name.
             Text(relay.callName.isNotEmpty ? relay.callName : relay.callNumber,
+                textAlign: TextAlign.center,
                 style: const TextStyle(color: ink, fontSize: 36, fontWeight: FontWeight.w700)),
-            Text(relay.callNumber, style: const TextStyle(color: dim, fontSize: 18)),
+            if (relay.callName.isNotEmpty)
+              Text(relay.callNumber, style: const TextStyle(color: dim, fontSize: 18)),
             const SizedBox(height: 10),
             // Link quality: path + ping latency + whether audio is flowing.
             Text(
@@ -705,9 +722,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   child: const Text('Reject second call',
                       style: TextStyle(color: red))),
             ],
-            const SizedBox(height: 18),
-            if (relay.callState == 'active') _keypad((d) =>
-                relay.send({'type': 'dtmf', 'digit': d}), size: 62),
+            if (relay.callState == 'active' && showDtmf) ...[
+              const SizedBox(height: 18),
+              _keypad((d) => relay.send({'type': 'dtmf', 'digit': d}),
+                  size: 62),
+            ],
             const SizedBox(height: 28),
             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
               if (relay.callState == 'ringing') ...[
@@ -731,6 +750,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           .invokeMethod('set_speaker', speaker);
                     } catch (_) {}
                   }),
+              if (relay.callState == 'active') ...[
+                const SizedBox(width: 14),
+                OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: platinum,
+                        side: const BorderSide(color: cardBorderHi)),
+                    icon: const Icon(Icons.dialpad, size: 18),
+                    label: Text(showDtmf ? 'Hide keypad' : 'Keypad'),
+                    onPressed: () => setState(() => showDtmf = !showDtmf)),
+              ],
               if (relay.callState == 'ringing') ...[
                 const SizedBox(width: 14),
                 OutlinedButton.icon(
@@ -748,8 +776,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             const Padding(padding: EdgeInsets.only(top: 8),
                 child: Text('Earpiece reduces echo; Speaker is louder.',
                     style: TextStyle(color: dim2, fontSize: 12))),
-            ]),
-          ]))),
+            ])),
+          ])),
       ]));
 
   Widget _roundBtn(Color c, IconData icon, VoidCallback? onTap, {double size = 72}) =>
