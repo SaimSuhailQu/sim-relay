@@ -173,3 +173,87 @@ class Backoff {
     return c ~/ 2 + (rand.clamp(0.0, 0.999999) * (c ~/ 2)).floor();
   }
 }
+
+/// ---- v1.5.0 pure helpers (mirror of gateway Rules.kt) ----
+String digitsOnly(String n) => n.replaceAll(RegExp(r'[^0-9]'), '');
+
+bool sameNumber(String a, String b) {
+  final da = digitsOnly(a), db = digitsOnly(b);
+  return da.length >= 10 &&
+      db.length >= 10 &&
+      da.substring(da.length - 10) == db.substring(db.length - 10);
+}
+
+bool inSilentHours(int nowMin, int startMin, int endMin, bool enabled) {
+  if (!enabled || startMin == endMin) return false;
+  final now = ((nowMin % 1440) + 1440) % 1440;
+  return startMin < endMin
+      ? (now >= startMin && now < endMin)
+      : (now >= startMin || now < endMin);
+}
+
+String? spamMatch(String body, List<dynamic> keywords) {
+  final b = body.toLowerCase();
+  for (final k in keywords) {
+    final kw = '$k'.trim().toLowerCase();
+    if (kw.isNotEmpty && b.contains(kw)) return kw;
+  }
+  return null;
+}
+
+const _t9 = {
+  'a': '2', 'b': '2', 'c': '2', 'd': '3', 'e': '3', 'f': '3',
+  'g': '4', 'h': '4', 'i': '4', 'j': '5', 'k': '5', 'l': '5',
+  'm': '6', 'n': '6', 'o': '6', 'p': '7', 'q': '7', 'r': '7',
+  's': '7', 't': '8', 'u': '8', 'v': '8', 'w': '9', 'x': '9',
+  'y': '9', 'z': '9',
+};
+String t9Digits(String name) => name
+    .toLowerCase()
+    .split('')
+    .map((c) => _t9[c] ?? '')
+    .join();
+
+bool t9Match(String name, String number, String typed) {
+  final q = digitsOnly(typed);
+  if (q.length < 2) return false;
+  if (digitsOnly(number).contains(q)) return true;
+  return name
+      .toLowerCase()
+      .split(RegExp(r'[^a-z]+'))
+      .any((w) => w.isNotEmpty && t9Digits(w).startsWith(q));
+}
+
+String initialsOf(String name, [String number = '']) {
+  final words =
+      name.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+  if (words.isEmpty) return digitsOnly(number).isNotEmpty ? '#' : '?';
+  if (words.length == 1) return words.first[0].toUpperCase();
+  return (words.first[0] + words.last[0]).toUpperCase();
+}
+
+/// OTP/code extraction: prefer a 4-8 digit code near otp/code/pin words.
+String? extractOtpCode(String body) {
+  final near = RegExp(r'(?:otp|code|pin|verification|verify)[^0-9]{0,24}(\d{4,8})',
+          caseSensitive: false)
+      .firstMatch(body);
+  if (near != null) return near.group(1);
+  return RegExp(r'\b\d{4,8}\b').firstMatch(body)?.group(0);
+}
+
+/// Conversation export text (share sheet / clipboard).
+String exportConversation(String address, List<dynamic> items) {
+  final buf = StringBuffer('SIM Relay conversation with $address\n');
+  final sorted = [...items]
+    ..sort((a, b) => ((a as Map)['date'] as num? ?? 0)
+        .compareTo((b as Map)['date'] as num? ?? 0));
+  for (final e in sorted) {
+    final m = e as Map;
+    final dt = DateTime.fromMillisecondsSinceEpoch((m['date'] as num?)?.toInt() ?? 0);
+    final who = m['kind'] == 2 ? 'Me' : address;
+    buf.writeln(
+        '[${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')} '
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}] $who: ${m['body'] ?? ''}');
+  }
+  return buf.toString();
+}

@@ -91,3 +91,27 @@ on each iPhone: the QR now also carries a high-entropy pairing secret.
   mid-call reconnect recovery (call continues on the S8, snapshot +
   audio resume on re-auth).
 - Not in this batch: certificate pinning and biometric unlock.
+
+## Calling + SMS + smart rules + shop mode (v1.5.0)
+Update BOTH sides (gateway APK + iPhone client); protocol stays v2 encrypted,
+all new messages ride the encrypted channel.
+- Calling: hold/resume (telecom, only when the call allows hold), mute
+  (iPhone uplink + gateway telecom/mic), swap waiting/held call when hold
+  is allowed (otherwise reject-second stays, with the reason shown),
+  speed dial (long-press 2-9), T9 contact search on the keypad, recents
+  search, contact initials avatars (+ capped contact photos), call notes
+  per recent, optional gateway call recording (toggle default OFF, consent
+  note in both apps, WAV mixed both sides on the S8, share from gateway
+  screen), low-battery (<20%) + signal-loss alerts, dual-SIM slot display
+  + selection for dial/SMS where Android exposes the SIM account.
+- SMS: MMS fetch/display best-effort via the MMS provider (Android gives
+  the WAP-push only to the default SMS app; if the provider hides it, MMS
+  is notify-only and the gateway log says why), scheduled SMS (gateway
+  sends, list/cancel), templates/quick replies, conversation export/share,
+  spam keyword filter with Spam folder, OTP auto-copy toggle.
+- Smart rules (enforced on the gateway, even with iPhones offline):
+  auto-reply SMS when busy/in-call or in silent hours (custom text,
+  per-number cooldown, never VIP/blocked/short codes), silent-hours
+  schedule (ring suppressed except VIP), VIP numbers always ring.
+- Shop mode: missed-call customers join a persistent call-back queue on
+  the gateway (Recents tab: tap to call, mark done; repeat misses merge).

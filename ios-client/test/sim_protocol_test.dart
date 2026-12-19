@@ -109,4 +109,25 @@ void main() {
       expect(Backoff.delayMs(a, 0.999), lessThanOrEqualTo(c));
     }
   });
+
+  test('v1.5.0 T9 / initials / OTP / spam / silent hours', () {
+    expect(t9Digits('Mamu'), '624');
+    expect(t9Match('Jamshad Mamu', '03001234567', '526'), isTrue);
+    expect(t9Match('Jamshad Mamu', '03001234567', '624'), isTrue);
+    expect(t9Match('Jamshad Mamu', '03001234567', '999'), isFalse);
+    expect(initialsOf('Jamshad Mamu'), 'JM');
+    expect(initialsOf('', '03001234567'), '#');
+    expect(extractOtpCode('Your OTP is 482913. Do not share.'), '482913');
+    expect(extractOtpCode('no code here'), isNull);
+    expect(spamMatch('You won the LOTTERY', ['lottery']), 'lottery');
+    expect(spamMatch('Your OTP is 123456', ['lottery']), isNull);
+    expect(inSilentHours(23 * 60, 22 * 60, 7 * 60, true), isTrue);
+    expect(inSilentHours(12 * 60, 22 * 60, 7 * 60, true), isFalse);
+    expect(sameNumber('03001234567', '+92 300 1234567'), isTrue);
+    final exp = exportConversation('03001234567', [
+      {'date': 2000, 'kind': 2, 'body': 'reply'},
+      {'date': 1000, 'kind': 1, 'body': 'hello'},
+    ]);
+    expect(exp.indexOf('hello') < exp.indexOf('reply'), isTrue);
+  });
 }

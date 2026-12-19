@@ -36,6 +36,10 @@ class AudioBridge(private val ctx: Context,
     @Volatile var framesPlayed = 0L; private set
     @Volatile var silentFrames = 0L; private set
     @Volatile var callActive = false
+    // v1.5.0 recording taps (null unless recording toggle is on).
+    @Volatile var recordDown: ((ByteArray) -> Unit)? = null
+    @Volatile var recordUp: ((ByteArray) -> Unit)? = null
+    @Volatile var uplinkMuted = false // gateway mute: drop iPhone voice
     private var record: AudioRecord? = null
     private var track: AudioTrack? = null
     private val rate = 16000
@@ -149,6 +153,7 @@ class AudioBridge(private val ctx: Context,
                         silentFrames++
                         if (callActive && !heardSound) activeSilentFrames++
                     }
+                    recordDown?.invoke(buf.copyOf(n))
                     send(buf.copyOf(n)) // silent frames sent too: counters climb
                     // 4 s of silence WHILE ACTIVE and never heard sound:
                     // HAL is feeding zeros on this source; rotate.
@@ -203,6 +208,8 @@ class AudioBridge(private val ctx: Context,
     }
     fun play(frame: ByteArray) {
         if (!running) return
+        if (uplinkMuted) return // muted: iPhone voice never reaches the call
+        recordUp?.invoke(frame)
         if (!playQueue.offer(frame)) { playQueue.poll(); playQueue.offer(frame) } // drop oldest
     }
     fun stop() {

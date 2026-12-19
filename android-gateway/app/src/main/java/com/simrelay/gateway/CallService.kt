@@ -23,6 +23,7 @@ class CallService : InCallService() {
         @Volatile var instance: CallService? = null
         @Volatile var currentCall: Call? = null
         @Volatile var waitingCall: Call? = null
+        @Volatile var heldCall: Call? = null // v1.5.0 swap: parked call
         fun stateName(state: Int): String = when (state) {
             Call.STATE_NEW -> "new"; Call.STATE_DIALING -> "dialing"
             Call.STATE_RINGING -> "ringing"; Call.STATE_ACTIVE -> "active"
@@ -128,6 +129,11 @@ class CallService : InCallService() {
             waitingCall = null
             GatewayService.instance?.onCallWaitingEnded()
         }
+        if (heldCall == call) {
+            heldCall = null
+            log("Held call ended")
+            GatewayService.instance?.onHeldCallEnded()
+        }
         val wasCurrent = currentCall == call
         if (wasCurrent) currentCall = null
         if (wasCurrent) GatewayService.instance?.onTelecomCallRemoved(call)
@@ -171,6 +177,63 @@ class CallService : InCallService() {
             true
         } catch (e: Exception) { log("End failed: ${e.message}"); false }
     }
+    /** v1.5.0 hold/resume. Only when telecom says the call can hold;
+     *  otherwise refuse plainly instead of guessing. */
+    fun canHold(c: Call?): Boolean = try {
+        c != null && (c.details?.callCapabilities ?: 0) and
+            Call.Details.CAPABILITY_HOLD != 0
+    } catch (e: Exception) { false }
+    fun hold(): Boolean {
+        val c = currentCall ?: run { log("Hold refused: no telecom call"); return false }
+        if (c.state != Call.STATE_ACTIVE) {
+            log("Hold refused: call state=${stateName(c.state)}, not active"); return false }
+        if (!canHold(c)) { log("Hold refused: carrier/call does not allow hold (CAPABILITY_HOLD absent)"); return false }
+        return try { c.hold(); log("HOLD sent (explicit iPhone tap)"); true }
+        catch (e: Exception) { log("Hold failed: ${e.message}"); false }
+    }
+    fun unhold(): Boolean {
+        val c = currentCall ?: run { log("Resume refused: no telecom call"); return false }
+        if (c.state != Call.STATE_HOLDING) {
+            log("Resume refused: call state=${stateName(c.state)}, not holding"); return false }
+        return try { c.unhold(); log("UNHOLD/resume sent (explicit iPhone tap)"); true }
+        catch (e: Exception) { log("Resume failed: ${e.message}"); false }
+    }
+    /**
+     * v1.5.0 swap waiting/held call. Safe path only: current call must
+     * support hold. Hold current -> answer waiting (or unhold held).
+     * If hold is not allowed we refuse and the caller keeps the
+     * reject-second option — answering would drop the live call.
+     */
+    fun swap(): String {
+        val cur = currentCall ?: return "no live call to swap from"
+        val waiting = waitingCall
+        val held = heldCall
+        if (waiting != null && waiting.state == Call.STATE_RINGING) {
+            if (!canHold(cur)) return "this call cannot be put on hold, so swapping would drop it — reject the second call instead"
+            return try {
+                cur.hold()
+                heldCall = cur; currentCall = waiting; waitingCall = null
+                waiting.answer(android.telecom.VideoProfile.STATE_AUDIO_ONLY)
+                log("SWAP: held current, answered waiting (explicit iPhone tap)")
+                ""
+            } catch (e: Exception) { log("Swap failed: ${e.message}"); "swap failed: ${e.message}" }
+        }
+        if (held != null && held.state == Call.STATE_HOLDING) {
+            if (!canHold(cur)) return "this call cannot be put on hold, so swapping back would drop it"
+            return try {
+                cur.hold()
+                val back = held; heldCall = cur; currentCall = back
+                back.unhold()
+                log("SWAP BACK: held current, resumed held call (explicit iPhone tap)")
+                ""
+            } catch (e: Exception) { log("Swap back failed: ${e.message}"); "swap failed: ${e.message}" }
+        }
+        return "no waiting or held call to swap to"
+    }
+    /** v1.5.0 gateway mute via InCallService (telecom-level). */
+    fun setMuted(muted: Boolean): Boolean = try {
+        super.setMuted(muted); log("Gateway telecom mute=$muted"); true
+    } catch (e: Exception) { log("setMuted failed: ${e.message}"); false }
     fun dtmf(digit: String): Boolean {
         val c = currentCall ?: return false
         if (digit.isEmpty()) return false

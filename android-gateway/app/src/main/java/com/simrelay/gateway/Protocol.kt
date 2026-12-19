@@ -160,6 +160,59 @@ object Prefs {
             diff = diff or (candidate[i].code xor stored[i].code)
         return diff == 0
     }
+    // --- v1.5.0 smart rules / shop mode / scheduled SMS / recording.
+    // All persisted on the gateway so rules work even while every
+    // iPhone is offline; edited from the iPhone (encrypted) or S8.
+    fun rulesJson(c: Context): org.json.JSONObject = try {
+        org.json.JSONObject(get(c).getString("smartRules", "{}"))
+    } catch (e: Exception) { org.json.JSONObject() }
+    fun setRulesJson(c: Context, o: org.json.JSONObject) =
+        get(c).edit().putString("smartRules", o.toString()).apply()
+    fun ruleBool(c: Context, key: String, def: Boolean = false) =
+        rulesJson(c).optBoolean(key, def)
+    fun ruleInt(c: Context, key: String, def: Int) = rulesJson(c).optInt(key, def)
+    fun ruleText(c: Context, key: String, def: String) =
+        rulesJson(c).optString(key, def)
+    fun ruleList(c: Context, key: String): List<String> {
+        val arr = rulesJson(c).optJSONArray(key) ?: return emptyList()
+        return (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+    }
+    fun autoReplyLast(c: Context, number: String): Long =
+        get(c).getLong("autoReply:" + number.filter { it.isDigit() }.takeLast(10), 0L)
+    fun setAutoReplyLast(c: Context, number: String, at: Long) =
+        get(c).edit().putLong("autoReply:" + number.filter { it.isDigit() }.takeLast(10), at).apply()
+    fun recordingEnabled(c: Context) = get(c).getBoolean("callRecording", false)
+    fun setRecordingEnabled(c: Context, on: Boolean) =
+        get(c).edit().putBoolean("callRecording", on).apply()
+    fun selectedSubId(c: Context) = get(c).getInt("selectedSubId", -1)
+    fun setSelectedSubId(c: Context, id: Int) =
+        get(c).edit().putInt("selectedSubId", id).apply()
+    fun lastMmsId(c: Context) = get(c).getLong("lastMmsId", -1L)
+    fun setLastMmsId(c: Context, id: Long) =
+        get(c).edit().putLong("lastMmsId", id).apply()
+    // Scheduled SMS: [{id,to,body,at,sent}] persisted across restarts.
+    fun scheduledSms(c: Context): org.json.JSONArray = try {
+        org.json.JSONArray(get(c).getString("scheduledSms", "[]"))
+    } catch (e: Exception) { org.json.JSONArray() }
+    fun setScheduledSms(c: Context, a: org.json.JSONArray) =
+        get(c).edit().putString("scheduledSms", a.toString()).apply()
+    // Shop-mode call-back queue: [{id,number,name,date,count,done}].
+    fun shopQueue(c: Context): List<Rules.ShopEntry> = try {
+        val arr = org.json.JSONArray(get(c).getString("shopQueue", "[]"))
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Rules.ShopEntry(o.optString("id"), o.optString("number"),
+                o.optString("name"), o.optLong("date"), o.optInt("count", 1),
+                o.optBoolean("done"))
+        }
+    } catch (e: Exception) { emptyList() }
+    fun setShopQueue(c: Context, q: List<Rules.ShopEntry>) {
+        val arr = org.json.JSONArray()
+        q.forEach { e -> arr.put(org.json.JSONObject()
+            .put("id", e.id).put("number", e.number).put("name", e.name)
+            .put("date", e.date).put("count", e.count).put("done", e.done)) }
+        get(c).edit().putString("shopQueue", arr.toString()).apply()
+    }
 }
 
 /**

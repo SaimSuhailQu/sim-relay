@@ -165,6 +165,17 @@ class Relay {
   bool? callControlsLocked;
   bool get isCallOwner => callOwnerId.isEmpty || callOwnerId == deviceId;
   List<dynamic> contacts = <dynamic>[], callLog = <dynamic>[], sms = <dynamic>[];
+  // v1.5.0 state
+  bool muted = false, suppressedRing = false, silentNow = false;
+  bool canSwapWaiting = false;
+  String heldNumber = '', alertTitle = '', alertBody = '';
+  Map<String, dynamic> rules = {};
+  List<dynamic> shopQueue = <dynamic>[], scheduledSms = <dynamic>[];
+  List<dynamic> recordings = <dynamic>[], simSlots = <dynamic>[];
+  bool recordingEnabled = false, recordingNow = false;
+  int selectedSubId = -1;
+  bool otpAutoCopy = false; // set from prefs by Home
+  void Function(String otp)? onOtpAutoCopy;
   final Map<String, String> smsStatus = {};
   void Function() onChange = () {};
   static const audioChannel = MethodChannel('simrelay/audio');
@@ -301,7 +312,7 @@ class Relay {
       diag('$label encrypted handshake did not complete in 5s');
       if (path == 'internet' && idx + 1 >= paths.length) {
         status = 'Gateway did not answer encrypted handshake — '
-            'update the S8 gateway app to v1.4.0 (both sides must update)';
+            'update the S8 gateway app to v1.5.0 (both sides must update)';
         onChange();
       }
       _attemptFailed(paths, idx, code, host, relayUrl, gen);
@@ -430,7 +441,7 @@ class Relay {
           // Old gateway (v1.3 plaintext). Fail plainly, never downgrade.
           _authTimer?.cancel(); _terminalError = true;
           status = 'Gateway app is an old version — update the S8 gateway '
-              'to v1.4.0, then tap refresh (both sides must update)';
+              'to v1.5.0, then tap refresh (both sides must update)';
           diag('Old plaintext gateway refused — upgrade needed on S8');
           try { ch?.sink.close(); } catch (_) {}
           break;
@@ -506,7 +517,7 @@ class Relay {
         final queued = List.of(_sendQueue); _sendQueue.clear();
         for (final q in queued) { _sendRaw(q); }
         refreshAll(); _startPing();
-        if (callState == 'active' && isCallOwner) {
+        if ((callState == 'active' || callState == 'holding') && isCallOwner) {
           diag('Mid-call reconnect: resuming audio');
           startAudio();
         }
@@ -523,6 +534,7 @@ class Relay {
         break;
       case 'call_waiting':
         waitingNumber = '${o['number'] ?? ''}'; waitingName = '${o['name'] ?? ''}';
+        canSwapWaiting = o['canSwap'] == true;
         diag('Call waiting: second call from ${waitingName.isNotEmpty ? waitingName : waitingNumber}');
         notify('Call waiting',
             'Second call: ${waitingName.isNotEmpty ? waitingName : waitingNumber}');
@@ -560,13 +572,24 @@ class Relay {
         if (o['audit'] is List) auditLog = o['audit'] as List;
         if (o['revoked'] is List) revoked = o['revoked'] as List;
         if (o.containsKey('lockEnabled')) lockEnabled = o['lockEnabled'] == true;
+        if (o['rules'] is Map) rules = Map<String, dynamic>.from(o['rules'] as Map);
+        silentNow = o['silentNow'] == true;
+        if (o['shopQueue'] is List) shopQueue = o['shopQueue'] as List;
+        if (o['scheduledSms'] is List) scheduledSms = o['scheduledSms'] as List;
+        if (o['recordings'] is List) recordings = o['recordings'] as List;
+        if (o['simSlots'] is List) simSlots = o['simSlots'] as List;
+        recordingEnabled = o['recordingEnabled'] == true;
+        recordingNow = o['recordingNow'] == true;
+        if (o['selectedSubId'] is num) selectedSubId = (o['selectedSubId'] as num).toInt();
+        if (o.containsKey('muted')) muted = o['muted'] == true;
+        heldNumber = '${o['heldNumber'] ?? heldNumber}';
         // Reconcile: gateway says no live call but UI still shows one
         // (missed terminal broadcast) -> clear the stuck call screen.
         final gwState = '${o['callState'] ?? ''}';
         // Adopt a live call from status too: if the call_state ringing
         // broadcast was lost, the 5s status still makes the iPhone ring.
-        if (['ringing', 'active', 'dialing'].contains(gwState) &&
-            !['ringing', 'active', 'dialing'].contains(callState)) {
+        if (['ringing', 'active', 'dialing', 'holding'].contains(gwState) &&
+            !['ringing', 'active', 'dialing', 'holding'].contains(callState)) {
           diag('Status adopt: gateway callState=$gwState, showing call screen');
           callState = gwState;
           callNumber = '${o['callNumber'] ?? ''}';
@@ -574,10 +597,10 @@ class Relay {
           _armCallWatchdog();
           if (callState == 'ringing') _startRingAlerts();
           // Adopted active call must start audio too (was silent).
-          if (callState == 'active' && isCallOwner) startAudio();
+          if ((callState == 'active' || callState == 'holding') && isCallOwner) startAudio();
         }
         if (['idle', 'ended', 'missed'].contains(gwState) &&
-            ['ringing', 'active', 'dialing'].contains(callState)) {
+            ['ringing', 'active', 'dialing', 'holding'].contains(callState)) {
           diag('Status reconcile: gateway callState=$gwState, clearing stuck $callState screen');
           callState = 'ended'; callStartedAt = null; callOwnerId = ''; stopAudio();
           _stopRingAlerts();
@@ -588,9 +611,59 @@ class Relay {
       case 'call_log': callLog = o['items'] ?? []; break;
       case 'sms_list': sms = o['items'] ?? []; break;
       case 'sms_in':
+        final isSpam = o['spam'] == true;
+        if (!isSpam) unreadSms++;
+        sms.insert(0, {'address': o['address'], 'body': o['body'], 'date': o['date'], 'kind': 1, 'threadHead': true, 'spam': isSpam});
+        if (isSpam) {
+          diag('SMS from ${o['address']} filed to Spam folder');
+        } else {
+          notify('SMS ${o['name']?.toString().isNotEmpty == true ? o['name'] : o['address']}', '${o['body']}');
+          final otp = extractOtpCode('${o['body']}');
+          if (otp != null && otpAutoCopy) {
+            onOtpAutoCopy?.call(otp);
+            diag('OTP auto-copied to clipboard');
+          }
+        }
+        break;
+      case 'mms_in':
         unreadSms++;
-        sms.insert(0, {'address': o['address'], 'body': o['body'], 'date': o['date'], 'kind': 1, 'threadHead': true});
-        notify('SMS ${o['name']?.toString().isNotEmpty == true ? o['name'] : o['address']}', '${o['body']}');
+        sms.insert(0, {'address': o['address'], 'body': o['body'], 'date': o['date'],
+            'kind': 1, 'threadHead': true, 'mms': true,
+            'subject': o['subject'], 'image': o['image']});
+        notify('MMS ${o['name']?.toString().isNotEmpty == true ? o['name'] : o['address']}',
+            '${(o['subject'] ?? '').toString().isNotEmpty ? o['subject'] : o['body']}');
+        diag('MMS received from ${o['address']}');
+        break;
+      case 'alert':
+        alertTitle = '${o['title'] ?? 'Gateway alert'}';
+        alertBody = '${o['body'] ?? ''}';
+        notify(alertTitle, alertBody);
+        diag('Gateway alert: $alertTitle — $alertBody');
+        break;
+      case 'rules':
+        if (o['rules'] is Map) rules = Map<String, dynamic>.from(o['rules'] as Map);
+        silentNow = o['silentNow'] == true;
+        break;
+      case 'shop_queue':
+        if (o['items'] is List) shopQueue = o['items'] as List;
+        break;
+      case 'scheduled_list':
+        if (o['items'] is List) scheduledSms = o['items'] as List;
+        break;
+      case 'mute_state':
+        muted = o['muted'] == true;
+        diag(muted ? 'Call muted' : 'Call unmuted');
+        break;
+      case 'held_ended':
+        heldNumber = '';
+        diag('Held call ended');
+        break;
+      case 'auto_reply':
+        diag('Auto-reply SMS sent to ${o['number']} (${o['reason']})');
+        break;
+      case 'recording_saved':
+        diag('Call recording saved on S8: ${o['name']} (${o['size']} bytes) — share from gateway screen');
+        notify('Recording saved on gateway', '${o['name']}');
         break;
       case 'sms_status':
         smsStatus['${o['id']}'] = '${o['status']}'; break;
@@ -602,17 +675,24 @@ class Relay {
         if (callState == 'ended' || callState == 'missed' ||
             callState == 'idle') callStartedAt = null; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
         callOwnerId = '${o['ownerId'] ?? ''}'; callOwnerName = '${o['ownerName'] ?? ''}';
+        if (o.containsKey('muted')) muted = o['muted'] == true;
+        if (o.containsKey('heldNumber')) heldNumber = '${o['heldNumber'] ?? ''}';
+        suppressedRing = o['suppressed'] == true;
         if (callState == 'ringing') {
           answering = false; _droppedAudioLogged = false;
           audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
-          _startRingAlerts();
+          if (suppressedRing) {
+            diag('Silent hours: ring suppressed (not VIP) — banner only');
+          } else {
+            _startRingAlerts();
+          }
           // NO audio warm-up while ringing: starting the engine here
           // switched the microphone on before answer (and on every
           // paired iPhone). Mic starts only on answer/active owner.
         }
         if (callState != 'ringing') _stopRingAlerts();
         if (callState == 'active') { answering = false; diag('Telecom ACTIVE received, owner=$callOwnerId me=$deviceId'); }
-        if (callState == 'active' && isCallOwner) startAudio();
+        if ((callState == 'active' || callState == 'holding') && isCallOwner) startAudio();
         if (callState == 'active' && !isCallOwner) {
           callState = 'answered_elsewhere'; stopAudio();
           diag('Call answered on $callOwnerName');
@@ -620,11 +700,15 @@ class Relay {
         if (callState == 'answered_elsewhere') stopAudio();
         if (callState == 'ended' || callState == 'missed') {
           stopAudio(); answering = false; callOwnerId = ''; waitingNumber = ''; waitingName = '';
+          muted = false; heldNumber = '';
         }
         if (callState == 'missed') {
           missedNumber = callNumber; missedName = callName;
-          notify('Missed call — tap to call back',
-              callName.isNotEmpty ? callName : callNumber, payload: callNumber);
+          if (!suppressedRing) {
+            notify('Missed call — tap to call back',
+                callName.isNotEmpty ? callName : callNumber, payload: callNumber);
+          }
+          send({'type': 'get_shop'}); // shop queue refresh
         }
         break;
       case 'diagnostics':
@@ -660,7 +744,7 @@ class Relay {
   void _armEndWatchdog() {
     _callWatchdog?.cancel();
     _callWatchdog = Timer(const Duration(seconds: 6), () {
-      if (['ringing', 'active', 'dialing'].contains(callState)) {
+      if (['ringing', 'active', 'dialing', 'holding'].contains(callState)) {
         diag('Watchdog: no ended broadcast 6s after end tap, clearing call screen');
         callState = 'ended'; callStartedAt = null; stopAudio(); onChange();
       }
@@ -669,6 +753,7 @@ class Relay {
   void send(Map<String, dynamic> o) {
     if (o['type'] == 'dial') {
       // Optimistic dialing screen; gateway broadcast confirms/clears.
+      muted = false;
       callState = 'dialing'; callNumber = '${o['number'] ?? ''}';
       callName = ''; callOwnerId = deviceId; callOwnerName = deviceName;
       audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
@@ -677,6 +762,7 @@ class Relay {
     }
     if (o['type'] == 'answer') { _stopRingAlerts(); answering = true; callOwnerId = deviceId; callOwnerName = deviceName; _droppedAudioLogged = false; diag('Answer tapped at ${DateTime.now().toIso8601String()} — audio engine starting, owner claimed locally'); startAudio(); }
     if (o['type'] == 'hangup' || o['type'] == 'reject') _armEndWatchdog();
+    if (o['type'] == 'set_mute') { muted = o['muted'] == true; onChange(); }
     o['deviceId'] = deviceId; o['deviceName'] = deviceName;
     if (['answer', 'reject', 'hangup', 'dial', 'dtmf'].contains(o['type'])) {
       diag('Sent ${o['type']}${o['number'] != null ? ' ${o['number']}' : ''}');
@@ -700,7 +786,7 @@ class Relay {
   }
   String diagnosticsExport() {
     final buf = StringBuffer()
-      ..writeln('SIM Relay iPhone diagnostics v1.4.0')
+      ..writeln('SIM Relay iPhone diagnostics v1.5.0')
       ..writeln('Status: $status')
       ..writeln('Path: $activePath · RTT: ${rttMs ?? '-'}ms · jitter: ${jitterMs.toStringAsFixed(0)}ms')
       ..writeln('Encryption: AES-GCM protocol v2 · '
@@ -732,6 +818,14 @@ class Relay {
   void refreshAll() {
     send({'type': 'get_status'}); send({'type': 'get_contacts'});
     send({'type': 'get_call_log'}); send({'type': 'get_sms'});
+    send({'type': 'get_rules'}); send({'type': 'get_shop'});
+    send({'type': 'get_scheduled'}); send({'type': 'get_recordings'});
+  }
+  /// Merge + push smart rules to the gateway (enforced there).
+  void updateRules(Map<String, dynamic> patch) {
+    rules = {...rules, ...patch};
+    send({'type': 'set_rules', 'rules': patch});
+    onChange();
   }
   Future<void> startAudio() async {
     try {
@@ -740,7 +834,8 @@ class Relay {
     } catch (e) { diag('Call audio start failed: $e'); }
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
       // Mic uplink only while the call is actually active and ours.
-      if (data is Uint8List && isCallOwner && (callState == 'active' || answering)) {
+      if (data is Uint8List && isCallOwner && !muted &&
+          callState != 'holding' && (callState == 'active' || answering)) {
         audioTxFrames++;
         try {
           final sess = _session;
@@ -765,7 +860,7 @@ class Relay {
     _lastFrameAt = DateTime.now();
     // Only during an active call on the answering device. Idle frames
     // must never reach native play() (it used to auto-start the mic).
-    if ((callState != 'active' && !answering) || !isCallOwner) {
+    if ((callState != 'active' && callState != 'holding' && !answering) || !isCallOwner) {
       if (!_droppedAudioLogged) {
         _droppedAudioLogged = true;
         diag('Audio frame received but not played: state=$callState owner=$isCallOwner');
@@ -784,7 +879,45 @@ class Home extends StatefulWidget {
 class _HomeState extends State<Home> with WidgetsBindingObserver {
   final relay = Relay();
   int tab = 3; // Keypad, like iOS Phone (Favourites first)
-  String dial = '', search = '', smsSearch = '';
+  String dial = '', search = '', smsSearch = '', recentsSearch = '';
+  bool showSpam = false;
+  // v1.5.0 local state (persisted): speed dial digit->'name|number',
+  // call notes key->note, SMS templates, OTP auto-copy.
+  Map<String, String> speedDial = {};
+  Map<String, String> callNotes = {};
+  List<String> templates = [
+    'Assalam-o-Alaikum, I will call you back shortly.',
+    'Shop is open, please come.',
+    'Your order is ready.',
+    'Please call me when free.',
+  ];
+  bool otpAutoCopy = false;
+  final _autoReplyCtrl = TextEditingController();
+  final _vipCtrl = TextEditingController();
+  final _spamCtrl = TextEditingController();
+  bool _rulesFilled = false;
+  String _fmtMin(int m) =>
+      '${(m ~/ 60).toString().padLeft(2, '0')}:${(m % 60).toString().padLeft(2, '0')}';
+  Future<void> _saveLocal() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString('speedDial', jsonEncode(speedDial));
+    await p.setString('callNotes', jsonEncode(callNotes));
+    await p.setStringList('templates', templates);
+    await p.setBool('otpAutoCopy', otpAutoCopy);
+  }
+  Widget avatar(String name, String number, {double radius = 20, String? photo}) {
+    if (photo != null && photo.isNotEmpty) {
+      try {
+        return CircleAvatar(radius: radius,
+            backgroundImage: MemoryImage(base64Decode(photo)));
+      } catch (_) {}
+    }
+    return CircleAvatar(radius: radius,
+        backgroundColor: const Color(0x14EDEDEA),
+        child: Text(initialsOf(name, number),
+            style: const TextStyle(color: platinum,
+                fontWeight: FontWeight.w700)));
+  }
   bool speaker = true;
   bool callMinimized = false; // call screen tucked away, pill shows call
   bool showDtmf = false; // in-call keypad only when explicitly opened
@@ -807,7 +940,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     relay.onChange = () {
-      if (!['ringing', 'active', 'dialing'].contains(relay.callState)) {
+      if (!_rulesFilled && relay.rules.isNotEmpty) {
+        _rulesFilled = true;
+        _autoReplyCtrl.text = '${relay.rules['autoReplyText'] ?? ''}';
+        _vipCtrl.text =
+            ((relay.rules['vip'] as List?) ?? []).join(', ');
+        _spamCtrl.text =
+            ((relay.rules['spamKeywords'] as List?) ?? []).join(', ');
+      }
+      if (!['ringing', 'active', 'dialing', 'holding'].contains(relay.callState)) {
         callMinimized = false;
         showDtmf = false;
       }
@@ -815,13 +956,34 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     };
     // 1s tick so the floating pill call duration stays live.
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && relay.callState == 'active') setState(() {});
+      if (mounted && (relay.callState == 'active' || relay.callState == 'holding')) setState(() {});
     });
     relay.diag('App started');
     WidgetsBinding.instance.addObserver(this);
     SharedPreferences.getInstance().then((p) {
-      if (mounted) setState(() => favourites = p.getStringList('favourites') ?? <String>[]);
+      if (!mounted) return;
+      setState(() {
+        favourites = p.getStringList('favourites') ?? <String>[];
+        try {
+          speedDial = Map<String, String>.from(
+              jsonDecode(p.getString('speedDial') ?? '{}') as Map);
+        } catch (_) {}
+        try {
+          callNotes = Map<String, String>.from(
+              jsonDecode(p.getString('callNotes') ?? '{}') as Map);
+        } catch (_) {}
+        templates = p.getStringList('templates') ?? templates;
+        otpAutoCopy = p.getBool('otpAutoCopy') ?? false;
+        relay.otpAutoCopy = otpAutoCopy;
+      });
     });
+    relay.onOtpAutoCopy = (otp) {
+      Clipboard.setData(ClipboardData(text: otp));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('OTP $otp auto-copied')));
+      }
+    };
     WidgetsBinding.instance.addPostFrameCallback((_) {
       relay.connect();
       Future<void>.delayed(const Duration(seconds: 1), relay.initNotif);
@@ -847,7 +1009,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final inCall = ['ringing', 'active', 'dialing'].contains(relay.callState);
+    final inCall = ['ringing', 'active', 'dialing', 'holding'].contains(relay.callState);
     // Full call screen replaces everything: no pill, no tab dock.
     // The pill appears only when the call is minimised.
     final showCallScreen =
@@ -884,6 +1046,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           relay.missedNumber = ''; relay.missedName = '';
                         })),
                   ])))),
+          if (relay.alertTitle.isNotEmpty)
+            Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: GlassCard(margin: EdgeInsets.zero,
+                child: ListTile(dense: true,
+                  leading: const Icon(Icons.warning_amber, color: red),
+                  title: Text(relay.alertTitle,
+                      style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
+                  subtitle: Text(relay.alertBody, style: const TextStyle(color: dim)),
+                  trailing: IconButton(icon: const Icon(Icons.close, color: dim, size: 18),
+                      onPressed: () => setState(() {
+                        relay.alertTitle = ''; relay.alertBody = '';
+                      }))))),
+          if (relay.silentNow && !inCall)
+            const Padding(padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: GlassCard(margin: EdgeInsets.zero,
+                child: ListTile(dense: true,
+                  leading: Icon(Icons.nightlight_round, color: teal),
+                  title: Text('Silent hours active — only VIP numbers ring',
+                      style: TextStyle(color: ink, fontWeight: FontWeight.w600))))),
           if (relay.waitingNumber.isNotEmpty)
             Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: GlassCard(margin: EdgeInsets.zero,
@@ -891,10 +1072,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   leading: const Icon(Icons.call, color: teal),
                   title: Text('Call waiting: ${relay.waitingName.isNotEmpty ? relay.waitingName : relay.waitingNumber}',
                       style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
-                  subtitle: const Text('Second incoming call', style: TextStyle(color: dim)),
-                  trailing: TextButton(onPressed: () =>
-                      relay.send({'type': 'reject_waiting'}),
-                      child: const Text('Reject', style: TextStyle(color: red)))))),
+                  subtitle: Text(relay.canSwapWaiting
+                      ? 'Swap holds the current call'
+                      : 'Swap unavailable (call cannot hold) — reject second',
+                      style: const TextStyle(color: dim)),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    if (relay.canSwapWaiting)
+                      TextButton(onPressed: () =>
+                          relay.send({'type': 'swap_call'}),
+                          child: const Text('Swap', style: TextStyle(color: green))),
+                    TextButton(onPressed: () =>
+                        relay.send({'type': 'reject_waiting'}),
+                        child: const Text('Reject', style: TextStyle(color: red))),
+                  ])))),
           if (relay.callState == 'answered_elsewhere')
             Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: GlassCard(margin: EdgeInsets.zero,
@@ -992,7 +1182,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       final dur = _callDuration();
       text = relay.callState == 'ringing'
           ? 'Incoming · $who'
-          : '$who${dur.isNotEmpty ? ' · $dur' : ''} · tap to return';
+          : relay.callState == 'holding'
+              ? '$who · on hold${dur.isNotEmpty ? ' · $dur' : ''} · tap to return'
+              : '$who${relay.muted ? ' · muted' : ''}${dur.isNotEmpty ? ' · $dur' : ''} · tap to return';
       icon = Icons.call;
       dot = green;
     } else if (relay.authed) {
@@ -1048,11 +1240,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 onPressed: () => setState(() => callMinimized = true))),
             Positioned.fill(child: Column(
                 mainAxisAlignment: MainAxisAlignment.center, children: [
-            Text(relay.callState == 'ringing' ? 'Incoming call'
+            Text(relay.callState == 'ringing'
+                    ? (relay.suppressedRing ? 'Incoming call · silent hours' : 'Incoming call')
                     : relay.callState == 'dialing' ? 'Dialing…'
-                    : _callDuration().isNotEmpty
-                        ? 'In call · ${_callDuration()}' : 'In call',
+                    : relay.callState == 'holding'
+                        ? 'On hold${_callDuration().isNotEmpty ? ' · ${_callDuration()}' : ''}'
+                        : _callDuration().isNotEmpty
+                            ? 'In call · ${_callDuration()}${relay.muted ? ' · muted' : ''}'
+                            : 'In call',
                 style: const TextStyle(color: dim, fontSize: 16)),
+            const SizedBox(height: 14),
+            avatar(relay.callName, relay.callNumber, radius: 36),
             const SizedBox(height: 12),
             // Name/number once: name large + number under it, or the
             // number alone large when there is no name.
@@ -1081,12 +1279,37 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               Text('Call waiting: ${relay.waitingName.isNotEmpty ? relay.waitingName : relay.waitingNumber}',
                   style: const TextStyle(color: teal, fontSize: 15,
                       fontWeight: FontWeight.w600)),
-              TextButton(
-                  onPressed: () => relay.send({'type': 'reject_waiting'}),
-                  child: const Text('Reject second call',
-                      style: TextStyle(color: red))),
+              Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                if (relay.canSwapWaiting)
+                  TextButton(
+                      onPressed: () => relay.send({'type': 'swap_call'}),
+                      child: const Text('Swap (hold current)',
+                          style: TextStyle(color: green))),
+                TextButton(
+                    onPressed: () => relay.send({'type': 'reject_waiting'}),
+                    child: const Text('Reject second call',
+                        style: TextStyle(color: red))),
+              ]),
+              if (!relay.canSwapWaiting)
+                const Text('Swap unavailable: this call cannot be put on hold',
+                    style: TextStyle(color: dim2, fontSize: 12)),
             ],
-            if (relay.callState == 'active' && showDtmf) ...[
+            if (relay.heldNumber.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text('On hold: ${relay.heldNumber}',
+                  style: const TextStyle(color: teal, fontSize: 15,
+                      fontWeight: FontWeight.w600)),
+              TextButton(
+                  onPressed: () => relay.send({'type': 'swap_call'}),
+                  child: const Text('Swap back',
+                      style: TextStyle(color: green))),
+            ],
+            if (relay.recordingNow)
+              const Padding(padding: EdgeInsets.only(top: 10),
+                child: Text('● Recording on gateway (consent applies)',
+                    style: TextStyle(color: red, fontSize: 13,
+                        fontWeight: FontWeight.w700))),
+            if ((relay.callState == 'active' || relay.callState == 'holding') && showDtmf) ...[
               const SizedBox(height: 18),
               _keypad((d) => relay.send({'type': 'dtmf', 'digit': d}),
                   size: 62),
@@ -1101,7 +1324,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   () => relay.send({'type': relay.callState == 'ringing' ? 'reject' : 'hangup'})),
             ]),
             const SizedBox(height: 22),
-            Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            Wrap(alignment: WrapAlignment.center, spacing: 10, runSpacing: 10, children: [
+              if (relay.callState == 'active' || relay.callState == 'holding') ...[
+                OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                        foregroundColor: relay.muted ? red : platinum,
+                        side: const BorderSide(color: cardBorderHi)),
+                    icon: Icon(relay.muted ? Icons.mic_off : Icons.mic, size: 18),
+                    label: Text(relay.muted ? 'Unmute' : 'Mute'),
+                    onPressed: () => relay.send(
+                        {'type': 'set_mute', 'muted': !relay.muted})),
+                OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: platinum,
+                        side: const BorderSide(color: cardBorderHi)),
+                    icon: Icon(relay.callState == 'holding'
+                        ? Icons.play_arrow : Icons.pause, size: 18),
+                    label: Text(relay.callState == 'holding' ? 'Resume' : 'Hold'),
+                    onPressed: () => relay.send({'type': relay.callState == 'holding'
+                        ? 'unhold_call' : 'hold_call'})),
+              ],
               OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(foregroundColor: platinum,
                       side: const BorderSide(color: cardBorderHi)),
@@ -1114,8 +1355,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           .invokeMethod('set_speaker', speaker);
                     } catch (_) {}
                   }),
-              if (relay.callState == 'active') ...[
-                const SizedBox(width: 14),
+              if (relay.callState == 'active' || relay.callState == 'holding') ...[
                 OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(foregroundColor: platinum,
                         side: const BorderSide(color: cardBorderHi)),
@@ -1124,7 +1364,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     onPressed: () => setState(() => showDtmf = !showDtmf)),
               ],
               if (relay.callState == 'ringing') ...[
-                const SizedBox(width: 14),
                 OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(foregroundColor: red,
                         side: const BorderSide(color: cardBorderHi)),
@@ -1155,44 +1394,140 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   /// iOS Phone keypad: large translucent graphite circles, digit over
   /// letters, waves showing through each key.
-  Widget _keypad(void Function(String) onKey, {double size = 76}) {
+  Widget _keypad(void Function(String) onKey,
+      {double size = 76, void Function(String)? onLongKey}) {
     const rows = [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['*', '0', '#']];
     return Column(mainAxisSize: MainAxisSize.min, children: [
       for (final row in rows)
         Padding(padding: const EdgeInsets.only(bottom: 14),
           child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             for (final d in row) ...[
-              _key(d, size, onKey),
+              _key(d, size, onKey, onLongKey: onLongKey),
               if (d != row.last) const SizedBox(width: 26),
             ],
           ])),
     ]);
   }
 
-  Widget _key(String d, double size, void Function(String) onKey) => Material(
+  Widget _key(String d, double size, void Function(String) onKey,
+          {void Function(String)? onLongKey}) =>
+      Material(
       color: Colors.transparent, shape: const CircleBorder(),
       child: InkWell(customBorder: const CircleBorder(),
         onTap: () => onKey(d),
-        onLongPress: d == '0' ? () => onKey('+') : null,
+        onLongPress: d == '0'
+            ? () => onKey('+')
+            : (onLongKey != null && '23456789'.contains(d)
+                ? () => onLongKey(d)
+                : null),
         child: Container(width: size, height: size,
           decoration: BoxDecoration(shape: BoxShape.circle,
               gradient: cardGradient(), border: Border.all(color: cardBorder)),
           child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
             Text(d, style: TextStyle(color: ink, fontSize: size * 0.42,
                 fontWeight: FontWeight.w500, height: 1.0)),
-            if (_letters[d] != null)
+            if (onLongKey != null && speedDial[d] != null)
+              Text(initialsOf(speedDial[d]!.split('|').first),
+                  style: TextStyle(color: teal,
+                      fontSize: size * 0.15, fontWeight: FontWeight.w800,
+                      height: 1.1))
+            else if (_letters[d] != null)
               Text(_letters[d]!, style: TextStyle(color: dim,
                   fontSize: size * 0.13, letterSpacing: 2.2,
                   fontWeight: FontWeight.w600, height: 1.1)),
           ]))));
 
-  Widget dialer() => Column(children: [
+  void _speedDial(String digit) {
+    final assigned = speedDial[digit];
+    if (assigned != null && dial.isEmpty) {
+      relay.send({'type': 'dial', 'number': assigned.split('|').last});
+      return;
+    }
+    // Assign: pick from favourites/contacts or type a number.
+    final ctrl = TextEditingController(
+        text: assigned?.split('|').last ?? dial);
+    final nameCtrl = TextEditingController(
+        text: assigned?.split('|').first ?? '');
+    showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+          backgroundColor: graphiteCard,
+          title: Text('Speed dial $digit',
+              style: const TextStyle(color: ink)),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: nameCtrl,
+                style: const TextStyle(color: ink),
+                decoration: const InputDecoration(labelText: 'Name')),
+            TextField(controller: ctrl,
+                style: const TextStyle(color: ink),
+                keyboardType: TextInputType.phone,
+                decoration: const InputDecoration(labelText: 'Number')),
+            if (favourites.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Wrap(spacing: 6, children: [
+                for (final f in favourites.take(6))
+                  ActionChip(
+                    label: Text(f.split('|').first),
+                    onPressed: () {
+                      nameCtrl.text = f.split('|').first;
+                      ctrl.text = f.split('|').last;
+                    }),
+              ]),
+            ],
+          ]),
+          actions: [
+            if (assigned != null)
+              TextButton(onPressed: () async {
+                setState(() => speedDial.remove(digit));
+                await _saveLocal();
+                if (ctx.mounted) Navigator.pop(ctx);
+              }, child: const Text('Clear', style: TextStyle(color: red))),
+            TextButton(onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            TextButton(onPressed: () async {
+              if (ctrl.text.trim().isEmpty) return;
+              setState(() => speedDial[digit] =
+                  '${nameCtrl.text.trim()}|${ctrl.text.trim()}');
+              await _saveLocal();
+              if (ctx.mounted) Navigator.pop(ctx);
+            }, child: const Text('Save', style: TextStyle(color: green))),
+          ],
+        ));
+  }
+
+  Widget dialer() {
+    // T9 contact search: typed digits match contact names/numbers.
+    final matches = dial.length >= 2
+        ? relay.contacts.where((e) {
+            final m = e as Map;
+            return t9Match('${m['name']}', '${m['number']}', dial);
+          }).take(4).toList()
+        : const <dynamic>[];
+    return Column(children: [
         const Spacer(),
         SizedBox(height: 52, child: Center(child: Text(dial,
             style: const TextStyle(color: ink, fontSize: 40,
                 fontWeight: FontWeight.w500, letterSpacing: 1)))),
-        const SizedBox(height: 18),
-        _keypad((d) => setState(() => dial += d)),
+        if (matches.isNotEmpty)
+          SizedBox(height: 150, child: ListView(children: [
+            for (final e in matches)
+              GlassCard(child: ListTile(dense: true,
+                leading: avatar('${(e as Map)['name']}', '${e['number']}',
+                    radius: 16, photo: e['photo'] as String?),
+                title: Text('${e['name']}',
+                    style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
+                subtitle: Text('${e['number']}',
+                    style: const TextStyle(color: dim)),
+                trailing: const Icon(Icons.call, color: green),
+                onTap: () => relay.send(
+                    {'type': 'dial', 'number': '${e['number']}'}),
+              )),
+          ]))
+        else
+          const SizedBox(height: 18),
+        _keypad((d) => setState(() => dial += d),
+            onLongKey: _speedDial),
+        const Text('Long-press 2-9: speed dial · type to search contacts (T9)',
+            style: TextStyle(color: dim2, fontSize: 11)),
+        const SizedBox(height: 6),
         const SizedBox(height: 4),
         SizedBox(width: 76 + 26 + 76 + 26 + 76, child: Row(children: [
           const SizedBox(width: 76),
@@ -1207,6 +1542,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ])),
         const Spacer(),
       ]);
+  }
 
   Widget _empty(String t) => Center(child: Padding(
       padding: const EdgeInsets.all(24),
@@ -1222,9 +1558,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       final parts = favourites[i].split('|');
       final name = parts.first, number = parts.last;
       return GlassCard(child: ListTile(
-        leading: CircleAvatar(backgroundColor: const Color(0x14EDEDEA),
-            child: Text(name.isEmpty ? '?' : name[0].toUpperCase(),
-                style: const TextStyle(color: platinum, fontWeight: FontWeight.w700))),
+        leading: avatar(name, number),
         title: Text(name.isEmpty ? number : name,
             style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
         subtitle: Text(number, style: const TextStyle(color: dim)),
@@ -1239,44 +1573,141 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     });
   }
 
+  String _noteKey(Map e) => '${e['number']}|${e['date']}';
+  void _editNote(Map e) {
+    final key = _noteKey(e);
+    final ctrl = TextEditingController(text: callNotes[key] ?? '');
+    showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+          backgroundColor: graphiteCard,
+          title: Text('Call note — ${e['name']?.toString().isNotEmpty == true ? e['name'] : e['number']}',
+              style: const TextStyle(color: ink, fontSize: 16)),
+          content: TextField(controller: ctrl, maxLines: 3,
+              style: const TextStyle(color: ink),
+              decoration: const InputDecoration(
+                  hintText: 'e.g. asked about flour price, call Friday')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            TextButton(onPressed: () async {
+              setState(() {
+                if (ctrl.text.trim().isEmpty) {
+                  callNotes.remove(key);
+                } else {
+                  callNotes[key] = ctrl.text.trim();
+                }
+              });
+              await _saveLocal();
+              if (ctx.mounted) Navigator.pop(ctx);
+            }, child: const Text('Save', style: TextStyle(color: green))),
+          ],
+        ));
+  }
+
   Widget recents() {
-    if (relay.callLog.isEmpty) return _empty('No recent calls yet.\nConnect to the gateway to sync.');
-    return ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
-        itemCount: relay.callLog.length, itemBuilder: (_, i) {
-      final e = relay.callLog[i] as Map;
-      final kind = e['kind'] == 3 ? 'Missed' : e['kind'] == 2 ? 'Outgoing' : 'Incoming';
-      final dt = DateTime.fromMillisecondsSinceEpoch(e['date'] as int);
-      return GlassCard(child: ListTile(
-        leading: Icon(e['kind'] == 3 ? Icons.call_missed : Icons.call,
-            color: e['kind'] == 3 ? red : dim),
-        title: Text('${(e['name'] as String?)?.isNotEmpty == true ? e['name'] : e['number']}',
-            style: TextStyle(color: e['kind'] == 3 ? red : ink,
-                fontWeight: FontWeight.w600)),
-        subtitle: Text('$kind · ${dt.day}/${dt.month} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}',
-            style: const TextStyle(color: dim)),
-        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-          IconButton(icon: const Icon(Icons.block, color: dim, size: 20),
-              tooltip: 'Block this number',
-              onPressed: () {
-                relay.send({'type': 'block_number', 'number': '${e['number']}'});
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    content: Text('${e['number']} blocked — future calls auto-rejected')));
-              }),
-          IconButton(icon: const Icon(Icons.call, color: green),
-              onPressed: () => relay.send({'type': 'dial', 'number': '${e['number']}'})),
-        ]),
-      ));
-    });
+    final openShop = relay.shopQueue
+        .where((e) => (e as Map)['done'] != true).toList();
+    var list = relay.callLog;
+    if (recentsSearch.isNotEmpty) {
+      final q = recentsSearch.toLowerCase();
+      list = list.where((e) {
+        final m = e as Map;
+        return '${m['name']} ${m['number']} ${callNotes[_noteKey(m)] ?? ''}'
+            .toLowerCase().contains(q);
+      }).toList();
+    }
+    return Column(children: [
+      Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: TextField(
+              style: const TextStyle(color: ink),
+              decoration: const InputDecoration(hintText: 'Search recents',
+                  prefixIcon: Icon(Icons.search, color: dim)),
+              onChanged: (v) => setState(() => recentsSearch = v))),
+      Expanded(child: ListView(
+          padding: const EdgeInsets.symmetric(vertical: 8), children: [
+        if (openShop.isNotEmpty) ...[
+          const Padding(padding: EdgeInsets.fromLTRB(20, 6, 16, 6),
+              child: Text('SHOP MODE — MISSED CUSTOMERS TO CALL BACK',
+                  style: TextStyle(color: teal, fontSize: 11,
+                      fontWeight: FontWeight.w800, letterSpacing: 1.6))),
+          for (final e in openShop)
+            GlassCard(child: ListTile(
+              leading: avatar('${(e as Map)['name']}', '${e['number']}'),
+              title: Text(
+                  '${e['name']?.toString().isNotEmpty == true ? e['name'] : e['number']}'
+                  '${(e['count'] as num? ?? 1) > 1 ? ' ×${e['count']}' : ''}',
+                  style: const TextStyle(color: ink,
+                      fontWeight: FontWeight.w600)),
+              subtitle: Text('${e['number']} · missed '
+                  '${DateTime.fromMillisecondsSinceEpoch((e['date'] as num).toInt()).day}/'
+                  '${DateTime.fromMillisecondsSinceEpoch((e['date'] as num).toInt()).month} '
+                  '${DateTime.fromMillisecondsSinceEpoch((e['date'] as num).toInt()).hour.toString().padLeft(2, '0')}:'
+                  '${DateTime.fromMillisecondsSinceEpoch((e['date'] as num).toInt()).minute.toString().padLeft(2, '0')}',
+                  style: const TextStyle(color: dim)),
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(icon: const Icon(Icons.check_circle_outline,
+                        color: teal),
+                    tooltip: 'Mark done',
+                    onPressed: () =>
+                        relay.send({'type': 'shop_done', 'id': '${e['id']}'})),
+                IconButton(icon: const Icon(Icons.call, color: green),
+                    tooltip: 'Call back',
+                    onPressed: () => relay.send(
+                        {'type': 'dial', 'number': '${e['number']}'})),
+              ]),
+            )),
+          const SizedBox(height: 10),
+        ],
+        if (list.isEmpty)
+          Padding(padding: const EdgeInsets.all(24),
+              child: Text(recentsSearch.isEmpty
+                  ? 'No recent calls yet.
+Connect to the gateway to sync.'
+                  : 'No recents match "$recentsSearch".',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: dim))),
+        for (final raw in list) ...[
+          Builder(builder: (_) {
+            final e = raw as Map;
+            final kind = e['kind'] == 3 ? 'Missed'
+                : e['kind'] == 2 ? 'Outgoing' : 'Incoming';
+            final dt = DateTime.fromMillisecondsSinceEpoch(e['date'] as int);
+            final note = callNotes[_noteKey(e)];
+            return GlassCard(child: ListTile(
+              leading: avatar('${e['name'] ?? ''}', '${e['number']}'),
+              title: Text('${(e['name'] as String?)?.isNotEmpty == true ? e['name'] : e['number']}',
+                  style: TextStyle(color: e['kind'] == 3 ? red : ink,
+                      fontWeight: FontWeight.w600)),
+              subtitle: Text('$kind · ${dt.day}/${dt.month} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}'
+                  '${note != null ? '
+Note: $note' : ''}',
+                  style: const TextStyle(color: dim)),
+              isThreeLine: note != null,
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(icon: Icon(
+                        note != null ? Icons.sticky_note_2 : Icons.note_add_outlined,
+                        color: note != null ? teal : dim, size: 20),
+                    tooltip: 'Call note',
+                    onPressed: () => _editNote(e)),
+                IconButton(icon: const Icon(Icons.block, color: dim, size: 20),
+                    tooltip: 'Block this number',
+                    onPressed: () {
+                      relay.send({'type': 'block_number', 'number': '${e['number']}'});
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                          content: Text('${e['number']} blocked — future calls auto-rejected')));
+                    }),
+                IconButton(icon: const Icon(Icons.call, color: green),
+                    onPressed: () => relay.send({'type': 'dial', 'number': '${e['number']}'})),
+              ]),
+              onLongPress: () => _editNote(e),
+            ));
+          }),
+        ],
+      ])),
+    ]);
   }
 
   // OTP/code extraction: prefer a 4-8 digit code near otp/code/pin words.
-  String? extractOtp(String body) {
-    final near = RegExp(r'(?:otp|code|pin|verification|verify)[^0-9]{0,24}(\d{4,8})',
-        caseSensitive: false).firstMatch(body);
-    if (near != null) return near.group(1);
-    final any = RegExp(r'\b\d{4,8}\b').firstMatch(body);
-    return any?.group(0);
-  }
+  String? extractOtp(String body) => extractOtpCode(body);
 
   void copyOtp(String otp) {
     Clipboard.setData(ClipboardData(text: otp));
@@ -1285,7 +1716,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Widget messages() {
-    var heads = relay.sms.where((e) => (e as Map)['threadHead'] == true).toList();
+    final spamCount = relay.sms
+        .where((e) => (e as Map)['spam'] == true && e['threadHead'] == true)
+        .length;
+    final pendingSched = relay.scheduledSms
+        .where((e) => (e as Map)['sent'] != true).toList();
+    var heads = relay.sms.where((e) =>
+        (e as Map)['threadHead'] == true &&
+        ((e['spam'] == true) == showSpam)).toList();
     if (smsSearch.isNotEmpty) {
       heads = heads.where((e) {
         final m = e as Map;
@@ -1299,20 +1737,63 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           decoration: const InputDecoration(hintText: 'Search messages',
               prefixIcon: Icon(Icons.search, color: dim)),
           onChanged: (v) => setState(() => smsSearch = v))),
+      Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+          child: Row(children: [
+            ChoiceChip(
+              label: const Text('Inbox'),
+              selected: !showSpam,
+              onSelected: (_) => setState(() => showSpam = false)),
+            const SizedBox(width: 8),
+            ChoiceChip(
+              label: Text('Spam${spamCount > 0 ? ' ($spamCount)' : ''}'),
+              selected: showSpam,
+              onSelected: (_) => setState(() => showSpam = true)),
+            const Spacer(),
+            TextButton.icon(
+              icon: const Icon(Icons.add, size: 16),
+              label: const Text('Template'),
+              onPressed: _addTemplate),
+          ])),
+      if (pendingSched.isNotEmpty)
+        Padding(padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+            child: GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+              const ListTile(dense: true,
+                leading: Icon(Icons.schedule, color: teal),
+                title: Text('Scheduled SMS (gateway sends)',
+                    style: TextStyle(color: ink, fontWeight: FontWeight.w600))),
+              for (final e in pendingSched)
+                ListTile(dense: true,
+                  title: Text('${(e as Map)['to']}: ${e['body']}',
+                      style: const TextStyle(color: ink), maxLines: 1,
+                      overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                      DateTime.fromMillisecondsSinceEpoch((e['at'] as num).toInt())
+                          .toString().substring(0, 16),
+                      style: const TextStyle(color: dim)),
+                  trailing: TextButton(
+                    onPressed: () => relay.send(
+                        {'type': 'cancel_scheduled', 'id': '${e['id']}'}),
+                    child: const Text('Cancel',
+                        style: TextStyle(color: red)))),
+            ]))),
       Expanded(child: heads.isEmpty
           ? _empty(smsSearch.isEmpty
-              ? 'No messages yet.\nSMS and OTPs from the SIM appear here.'
+              ? (showSpam
+                  ? 'Spam folder empty.\nKeyword matches land here (Settings → Smart rules).'
+                  : 'No messages yet.\nSMS and OTPs from the SIM appear here.')
               : 'No messages match "$smsSearch".')
           : ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
               itemCount: heads.length, itemBuilder: (_, i) {
               final e = heads[i] as Map;
               final otp = extractOtp('${e['body']}');
               return GlassCard(child: ListTile(
-                leading: const CircleAvatar(backgroundColor: Color(0x14EDEDEA),
-                    child: Icon(Icons.person, color: platinum, size: 20)),
-                title: Text('${e['address']}', style: const TextStyle(color: ink,
+                leading: avatar('', '${e['address']}'),
+                title: Text('${e['address']}${e['mms'] == true ? ' · MMS' : ''}',
+                    style: const TextStyle(color: ink,
                     fontWeight: FontWeight.w600)),
-                subtitle: Text('${e['body']}', maxLines: 2,
+                subtitle: Text(
+                    '${(e['subject'] ?? '').toString().isNotEmpty ? '${e['subject']}\n' : ''}${e['body']}',
+                    maxLines: 2,
                     style: const TextStyle(color: dim)),
                 trailing: otp == null ? null : TextButton(
                     onPressed: () => copyOtp(otp),
@@ -1323,6 +1804,53 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ));
             })),
     ]);
+  }
+
+  void _addTemplate() {
+    final ctrl = TextEditingController();
+    showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+          backgroundColor: graphiteCard,
+          title: const Text('New SMS template',
+              style: TextStyle(color: ink)),
+          content: TextField(controller: ctrl, maxLines: 3,
+              style: const TextStyle(color: ink),
+              decoration: const InputDecoration(hintText: 'Template text')),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel')),
+            TextButton(onPressed: () async {
+              if (ctrl.text.trim().isEmpty) return;
+              setState(() => templates = [...templates, ctrl.text.trim()]);
+              await _saveLocal();
+              if (ctx.mounted) Navigator.pop(ctx);
+            }, child: const Text('Save', style: TextStyle(color: green))),
+          ],
+        ));
+  }
+  Future<void> _scheduleSms(String address, String body) async {
+    final now = DateTime.now();
+    final date = await showDatePicker(context: context,
+        initialDate: now, firstDate: now,
+        lastDate: now.add(const Duration(days: 365)));
+    if (date == null || !mounted) return;
+    final time = await showTimePicker(context: context,
+        initialTime: TimeOfDay.fromDateTime(now.add(const Duration(hours: 1))));
+    if (time == null) return;
+    final at = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+    if (at.isBefore(DateTime.now())) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Pick a future time for the scheduled SMS')));
+      }
+      return;
+    }
+    relay.send({'type': 'schedule_sms', 'to': address, 'body': body,
+        'at': at.millisecondsSinceEpoch,
+        'id': 'sched-${DateTime.now().millisecondsSinceEpoch}'});
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('SMS scheduled for ${at.toString().substring(0, 16)} — gateway sends it')));
+    }
   }
 
   void openThread(String address) {
@@ -1337,9 +1865,34 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     border: Border.all(color: cardBorder)),
                 padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
                 child: SizedBox(height: 560, child: Column(children: [
-                    Padding(padding: const EdgeInsets.all(16),
-                        child: Text(address, style: const TextStyle(color: ink,
-                            fontSize: 20, fontWeight: FontWeight.w700))),
+                    Padding(padding: const EdgeInsets.fromLTRB(16, 16, 8, 8),
+                        child: Row(children: [
+                          avatar('', address),
+                          const SizedBox(width: 12),
+                          Expanded(child: Text(address,
+                              style: const TextStyle(color: ink,
+                                  fontSize: 20, fontWeight: FontWeight.w700))),
+                          IconButton(
+                            icon: const Icon(Icons.share, color: platinum),
+                            tooltip: 'Export conversation',
+                            onPressed: () async {
+                              final text = exportConversation(address,
+                                  relay.sms.where((e) =>
+                                      (e as Map)['address'] == address).toList());
+                              try {
+                                await Relay.audioChannel
+                                    .invokeMethod('share_text', text);
+                              } catch (_) {
+                                await Clipboard.setData(
+                                    ClipboardData(text: text));
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(content: Text(
+                                          'Conversation copied to clipboard')));
+                                }
+                              }
+                            }),
+                        ])),
                     Expanded(child: ListView.builder(itemCount: thread.length, itemBuilder: (_, i) {
                       final e = thread[i] as Map; final mine = e['kind'] == 2;
                       return Align(alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
@@ -1353,6 +1906,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                               child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   mainAxisSize: MainAxisSize.min, children: [
+                                if ((e['subject'] ?? '').toString().isNotEmpty)
+                                  Text('${e['subject']}',
+                                      style: const TextStyle(color: teal,
+                                          fontWeight: FontWeight.w700)),
+                                if ((e['image'] ?? '').toString().isNotEmpty)
+                                  Padding(padding: const EdgeInsets.only(bottom: 6),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(10),
+                                      child: Image.memory(
+                                          base64Decode('${e['image']}'),
+                                          width: 200, fit: BoxFit.cover,
+                                          errorBuilder: (_, __, ___) =>
+                                              const Text('[MMS image]',
+                                                  style: TextStyle(color: dim))))),
                                 Text('${e['body']}',
                                     style: const TextStyle(color: ink)),
                                 if (!mine && extractOtp('${e['body']}') != null)
@@ -1365,7 +1932,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                               fontWeight: FontWeight.w700))),
                               ])));
                     })),
+                    if (templates.isNotEmpty)
+                      SizedBox(height: 42, child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          children: [
+                            for (final t in templates)
+                              Padding(padding: const EdgeInsets.only(right: 6),
+                                child: ActionChip(
+                                  label: Text(t, overflow: TextOverflow.ellipsis),
+                                  onPressed: () => ctrl.text = t)),
+                          ])),
                     Padding(padding: const EdgeInsets.all(10), child: Row(children: [
+                      IconButton(icon: const Icon(Icons.schedule, color: teal),
+                          tooltip: 'Schedule SMS',
+                          onPressed: () {
+                            if (ctrl.text.trim().isEmpty) return;
+                            _scheduleSms(address, ctrl.text.trim());
+                            ctrl.clear();
+                          }),
                       Expanded(child: TextField(controller: ctrl,
                           style: const TextStyle(color: ink),
                           decoration: const InputDecoration(hintText: 'Message'))),
@@ -1399,10 +1984,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               itemCount: list.length, itemBuilder: (_, i) {
               final e = list[i] as Map;
               return GlassCard(child: ListTile(
-                leading: CircleAvatar(backgroundColor: const Color(0x14EDEDEA),
-                    child: Text('${e['name']}'.isEmpty ? '?' : '${e['name']}'[0].toUpperCase(),
-                        style: const TextStyle(color: platinum,
-                            fontWeight: FontWeight.w700))),
+                leading: avatar('${e['name']}', '${e['number']}',
+                    photo: e['photo'] as String?),
                 title: Text('${e['name']}', style: const TextStyle(color: ink,
                     fontWeight: FontWeight.w600)),
                 subtitle: Text('${e['number']}', style: const TextStyle(color: dim)),
@@ -1686,6 +2269,227 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                             'For answer/end to work, on the S8 open SIM Relay Gateway and tap "Set as default phone app".',
                             style: TextStyle(color: dim))),
                   ]))),
+              const SizedBox(height: 20),
+              _section('Smart rules (enforced on gateway)'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                SwitchListTile(
+                  activeColor: green,
+                  title: const Text('Silent hours', style: TextStyle(color: ink)),
+                  subtitle: Text(relay.silentNow
+                      ? 'Active NOW — only VIP numbers ring this iPhone'
+                      : 'Ring suppressed except VIP numbers',
+                      style: const TextStyle(color: dim)),
+                  value: relay.rules['silentEnabled'] == true,
+                  onChanged: relay.authed
+                      ? (v) => relay.updateRules({'silentEnabled': v})
+                      : null,
+                ),
+                ListTile(dense: true,
+                  title: const Text('Silent from / until',
+                      style: TextStyle(color: ink)),
+                  subtitle: Text(
+                      '${_fmtMin((relay.rules['silentStartMin'] as num?)?.toInt() ?? 1320)}'
+                      ' → ${_fmtMin((relay.rules['silentEndMin'] as num?)?.toInt() ?? 420)}',
+                      style: const TextStyle(color: dim)),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    TextButton(onPressed: () async {
+                      final start = (relay.rules['silentStartMin'] as num?)?.toInt() ?? 1320;
+                      final t = await showTimePicker(context: context,
+                          initialTime: TimeOfDay(hour: start ~/ 60, minute: start % 60));
+                      if (t != null) {
+                        relay.updateRules(
+                            {'silentStartMin': t.hour * 60 + t.minute});
+                      }
+                    }, child: const Text('From')),
+                    TextButton(onPressed: () async {
+                      final end = (relay.rules['silentEndMin'] as num?)?.toInt() ?? 420;
+                      final t = await showTimePicker(context: context,
+                          initialTime: TimeOfDay(hour: end ~/ 60, minute: end % 60));
+                      if (t != null) {
+                        relay.updateRules(
+                            {'silentEndMin': t.hour * 60 + t.minute});
+                      }
+                    }, child: const Text('Until')),
+                  ])),
+                Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                  child: TextField(controller: _vipCtrl,
+                      style: const TextStyle(color: ink),
+                      decoration: const InputDecoration(
+                          labelText: 'VIP numbers (always ring, comma separated)'))),
+                SwitchListTile(
+                  activeColor: green,
+                  title: const Text('Auto-reply SMS when busy / in call',
+                      style: TextStyle(color: ink)),
+                  subtitle: const Text(
+                      'Replies to callers + SMS senders. Never VIP, blocked or short codes.',
+                      style: TextStyle(color: dim)),
+                  value: relay.rules['autoReplyBusy'] == true,
+                  onChanged: relay.authed
+                      ? (v) => relay.updateRules({'autoReplyBusy': v})
+                      : null,
+                ),
+                SwitchListTile(
+                  activeColor: green,
+                  title: const Text('Auto-reply SMS in silent hours',
+                      style: TextStyle(color: ink)),
+                  value: relay.rules['autoReplySilent'] == true,
+                  onChanged: relay.authed
+                      ? (v) => relay.updateRules({'autoReplySilent': v})
+                      : null,
+                ),
+                Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                  child: TextField(controller: _autoReplyCtrl, maxLines: 2,
+                      style: const TextStyle(color: ink),
+                      decoration: const InputDecoration(
+                          labelText: 'Auto-reply text',
+                          hintText: 'Assalam-o-Alaikum, I am busy right now…'))),
+                ListTile(dense: true,
+                  title: const Text('Auto-reply cooldown per number',
+                      style: TextStyle(color: ink)),
+                  subtitle: Wrap(spacing: 6, children: [
+                    for (final m in [5, 15, 30, 60])
+                      ChoiceChip(
+                        label: Text('${m}m'),
+                        selected: ((relay.rules['autoReplyCooldownMin']
+                                    as num?)?.toInt() ?? 30) == m,
+                        onSelected: (_) => relay.updateRules(
+                            {'autoReplyCooldownMin': m})),
+                  ])),
+                Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                  child: TextField(controller: _spamCtrl,
+                      style: const TextStyle(color: ink),
+                      decoration: const InputDecoration(
+                          labelText: 'Spam keywords (comma separated)',
+                          hintText: 'lottery, win prize, loan offer'))),
+                Padding(padding: const EdgeInsets.all(16),
+                  child: SizedBox(width: double.infinity,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                          backgroundColor: platinum, foregroundColor: bg),
+                      onPressed: relay.authed ? () {
+                        relay.updateRules({
+                          'vip': _vipCtrl.text.split(',')
+                              .map((e) => e.trim())
+                              .where((e) => e.isNotEmpty).toList(),
+                          'spamKeywords': _spamCtrl.text.split(',')
+                              .map((e) => e.trim())
+                              .where((e) => e.isNotEmpty).toList(),
+                          'autoReplyText': _autoReplyCtrl.text.trim(),
+                        });
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text(
+                                'Smart rules saved on gateway')));
+                      } : null,
+                      child: const Text('Save VIP / spam / auto-reply text',
+                          style: TextStyle(fontWeight: FontWeight.w800))))),
+              ])),
+              const SizedBox(height: 20),
+              _section('Call recording (gateway)'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                SwitchListTile(
+                  activeColor: red,
+                  title: const Text('Record calls on the S8',
+                      style: TextStyle(color: ink)),
+                  subtitle: const Text(
+                      'Both sides mixed to a WAV file on the gateway only. '
+                      'Recording may need the other person\'s consent — check local law and tell the caller. '
+                      'Share files from the gateway screen.',
+                      style: TextStyle(color: dim)),
+                  value: relay.recordingEnabled,
+                  onChanged: relay.authed
+                      ? (v) => relay.send({'type': 'set_recording', 'enabled': v})
+                      : null,
+                ),
+                if (relay.recordings.isEmpty)
+                  const ListTile(dense: true,
+                      title: Text('No recordings on gateway yet.',
+                          style: TextStyle(color: dim))),
+                for (final r in relay.recordings.take(5))
+                  ListTile(dense: true,
+                    leading: const Icon(Icons.audio_file, color: teal),
+                    title: Text('${(r as Map)['name']}',
+                        style: const TextStyle(color: ink, fontSize: 13)),
+                    subtitle: Text(
+                        '${(((r['size'] as num?) ?? 0) / 1024).toStringAsFixed(0)} KB · share from S8',
+                        style: const TextStyle(color: dim))),
+              ])),
+              const SizedBox(height: 20),
+              _section('SIM slots (dual-SIM gateway)'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                if (relay.simSlots.isEmpty)
+                  const ListTile(dense: true,
+                      title: Text('No SIM slots reported — connect, and grant phone permission on the S8.',
+                          style: TextStyle(color: dim))),
+                ListTile(dense: true,
+                  leading: Icon(relay.selectedSubId == -1
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                      color: relay.selectedSubId == -1 ? green : dim),
+                  title: const Text('Default SIM', style: TextStyle(color: ink)),
+                  onTap: () => relay.send(
+                      {'type': 'set_sim_slot', 'subId': -1})),
+                for (final s in relay.simSlots)
+                  ListTile(dense: true,
+                    leading: Icon(
+                        relay.selectedSubId == (s as Map)['subId']
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        color: relay.selectedSubId == s['subId']
+                            ? green : dim),
+                    title: Text(
+                        'SIM ${s['slot']}: ${s['carrier']}'
+                        '${(s['number'] ?? '').toString().isNotEmpty ? ' · ${s['number']}' : ''}',
+                        style: const TextStyle(color: ink)),
+                    subtitle: Text('${s['displayName']}',
+                        style: const TextStyle(color: dim)),
+                    onTap: () => relay.send({'type': 'set_sim_slot',
+                        'subId': (s['subId'] as num).toInt()})),
+                const ListTile(dense: true,
+                    subtitle: Text(
+                        'Selection applies to outgoing calls/SMS where Android exposes the SIM account; otherwise the default SIM is used and the gateway log says so.',
+                        style: TextStyle(color: dim))),
+              ])),
+              const SizedBox(height: 20),
+              _section('Messages + keypad (this iPhone)'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                SwitchListTile(
+                  activeColor: green,
+                  title: const Text('Auto-copy OTP codes',
+                      style: TextStyle(color: ink)),
+                  subtitle: const Text(
+                      'Incoming OTP is copied to the clipboard automatically.',
+                      style: TextStyle(color: dim)),
+                  value: otpAutoCopy,
+                  onChanged: (v) async {
+                    setState(() => otpAutoCopy = v);
+                    relay.otpAutoCopy = v;
+                    await _saveLocal();
+                  },
+                ),
+                if (speedDial.isEmpty)
+                  const ListTile(dense: true,
+                      title: Text('Speed dial: long-press 2-9 on the keypad to assign.',
+                          style: TextStyle(color: dim))),
+                for (final e in speedDial.entries)
+                  ListTile(dense: true,
+                    leading: CircleAvatar(
+                        backgroundColor: const Color(0x14EDEDEA),
+                        child: Text(e.key,
+                            style: const TextStyle(color: teal,
+                                fontWeight: FontWeight.w800))),
+                    title: Text(e.value.split('|').first.isEmpty
+                        ? e.value.split('|').last
+                        : e.value.split('|').first,
+                        style: const TextStyle(color: ink)),
+                    subtitle: Text(e.value.split('|').last,
+                        style: const TextStyle(color: dim)),
+                    trailing: IconButton(
+                        icon: const Icon(Icons.close, color: dim, size: 18),
+                        onPressed: () async {
+                          setState(() => speedDial.remove(e.key));
+                          await _saveLocal();
+                        })),
+              ])),
               const SizedBox(height: 20),
               _section('Health checklist'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [

@@ -80,7 +80,10 @@ class GatewayService : Service() {
         "Call state: ${callStateName()}${if (ringingNumber.isNotBlank()) " · $ringingNumber" else ""}\n" +
         "Health: battery ${batteryPercent()}%${if (isCharging()) " charging" else ""} · battery exemption ${if (batteryExempt()) "YES" else "NO — tap Allow background"} · signal ${signalLevel()}/4\n" +
         "Encryption: protocol v2 AES-GCM · ${allSessions().count { it.authed }} encrypted session(s) · revoked devices ${Prefs.revokedDevices(this).size}\n" +
-        "Permissions: SMS ${if (hasPerm(Manifest.permission.RECEIVE_SMS)) "yes" else "NO"} · contacts ${if (hasPerm(Manifest.permission.READ_CONTACTS)) "yes" else "NO"} · mic ${if (hasPerm(Manifest.permission.RECORD_AUDIO)) "yes" else "NO"} · call ${if (hasPerm(Manifest.permission.CALL_PHONE)) "yes" else "NO"}"
+        "Permissions: SMS ${if (hasPerm(Manifest.permission.RECEIVE_SMS)) "yes" else "NO"} · contacts ${if (hasPerm(Manifest.permission.READ_CONTACTS)) "yes" else "NO"} · mic ${if (hasPerm(Manifest.permission.RECORD_AUDIO)) "yes" else "NO"} · call ${if (hasPerm(Manifest.permission.CALL_PHONE)) "yes" else "NO"}\n" +
+        "Smart rules: silent hours ${if (Prefs.ruleBool(this, "silentEnabled")) "ON${if (silentNow()) " (active now)" else ""}" else "off"} · VIP ${Prefs.ruleList(this, "vip").size} · auto-reply busy=${Prefs.ruleBool(this, "autoReplyBusy")} silent=${Prefs.ruleBool(this, "autoReplySilent")} · spam keywords ${Prefs.ruleList(this, "spamKeywords").size}\n" +
+        "Shop call-backs open: ${Prefs.shopQueue(this).count { !it.done }} · scheduled SMS pending: ${(0 until Prefs.scheduledSms(this).length()).count { !Prefs.scheduledSms(this).getJSONObject(it).optBoolean("sent") }}\n" +
+        "Call recording: ${if (Prefs.recordingEnabled(this)) "ON (records to this phone)" else "off"} · SIM slots: ${simSlotsJson().length()} · selected subId ${Prefs.selectedSubId(this)}"
     fun callStateName(): String = when {
         CallService.currentCall != null -> CallService.stateName(CallService.currentCall!!.state)
         lastCallState == TelephonyManager.CALL_STATE_RINGING -> "ringing"
@@ -96,6 +99,53 @@ class GatewayService : Service() {
     @Volatile private var wasActive = false
     @Volatile private var lastEmitAt = 0L
     @Volatile var testCallActive = false
+    // ---- v1.5.0 smart rules helpers ----
+    fun silentNow(): Boolean {
+        val cal = java.util.Calendar.getInstance()
+        val nowMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 +
+            cal.get(java.util.Calendar.MINUTE)
+        return Rules.inSilentHours(nowMin,
+            Prefs.ruleInt(this, "silentStartMin", 22 * 60),
+            Prefs.ruleInt(this, "silentEndMin", 7 * 60),
+            Prefs.ruleBool(this, "silentEnabled"))
+    }
+    fun maybeAutoReply(number: String, inCall: Boolean) {
+        try {
+            val decision = Rules.autoReply(number,
+                Prefs.ruleList(this, "vip"),
+                Prefs.isBlocked(this, number),
+                Prefs.ruleBool(this, "autoReplyBusy"),
+                Prefs.ruleBool(this, "autoReplySilent"),
+                inCall, silentNow(),
+                Prefs.autoReplyLast(this, number),
+                System.currentTimeMillis(),
+                Prefs.ruleInt(this, "autoReplyCooldownMin", 30) * 60_000L)
+            if (!decision.send) {
+                diag("Auto-reply skipped for $number: ${decision.reason}")
+                return
+            }
+            val text = Prefs.ruleText(this, "autoReplyText",
+                "Assalam-o-Alaikum, I am busy right now and will call you back shortly. — SIM Relay auto-reply")
+            Prefs.setAutoReplyLast(this, number, System.currentTimeMillis())
+            audit("Auto-reply SMS sent to $number (${decision.reason})")
+            sendSms(number, text, "autoreply-${System.currentTimeMillis()}")
+            broadcast(msg("auto_reply", "number" to number, "reason" to decision.reason))
+        } catch (e: Exception) { diag("Auto-reply failed (ignored): ${e.message}") }
+    }
+    fun shopQueueJson(): JSONArray {
+        val arr = JSONArray()
+        Prefs.shopQueue(this).forEach { e -> arr.put(JSONObject()
+            .put("id", e.id).put("number", e.number).put("name", e.name)
+            .put("date", e.date).put("count", e.count).put("done", e.done)) }
+        return arr
+    }
+    fun broadcastShop() = broadcast(msg("shop_queue", "items" to shopQueueJson()))
+    fun onHeldCallEnded() {
+        diag("Held call ended — swap-back no longer available")
+        heldNumber = ""
+        broadcast(msg("held_ended"))
+        broadcastStatus()
+    }
     fun emitCallState(state: String, source: String, reason: String = "") {
         val terminal = state == "ended" || state == "missed"
         // Dedupe duplicate sources, but never let a stuck state swallow a
@@ -109,25 +159,62 @@ class GatewayService : Service() {
                 lastEmittedState == "idle")) return
         val prev = lastEmittedState
         lastEmittedState = state; lastEmitAt = System.currentTimeMillis()
-        if (state == "ringing") { wasRinging = true; if (prev != "active") { callOwnerId = null; callOwnerName = "" } }
+        if (state == "ringing") {
+            wasRinging = true
+            if (prev != "active" && prev != "holding") { callOwnerId = null; callOwnerName = "" }
+            // v1.5.0 silent hours: ring suppressed on iPhones except VIP.
+            suppressedRing = ringingNumber != "TEST" && Rules.suppressRing(
+                ringingNumber, Prefs.ruleList(this, "vip"), silentNow())
+            if (suppressedRing) {
+                diag("Silent hours: ring suppressed for $ringingNumber (not VIP)")
+                audit("Silent-hours suppressed ring from $ringingNumber")
+                maybeAutoReply(ringingNumber, inCall = false)
+            }
+        }
         if (state == "active") wasActive = true
         val name = if (ringingNumber == "TEST") "Test ring" else DataProviders.contactName(this, ringingNumber)
         diag("Call state $prev -> $state ($source)${if (ringingNumber.isNotBlank()) " $ringingNumber" else ""}${if (reason.isNotBlank()) " · $reason" else ""}")
         broadcast(msg("call_state", "state" to state, "number" to ringingNumber, "name" to name,
-            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName, "reason" to reason))
+            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName, "reason" to reason,
+            "muted" to muted, "heldNumber" to heldNumber,
+            "suppressed" to (suppressedRing && (state == "ringing" || state == "missed"))))
         when (state) {
             "ringing" -> Handler(Looper.getMainLooper()).postDelayed({
                 if (lastEmittedState == "ringing") {
                     diag("Re-broadcasting ringing (still ringing)")
                     broadcast(msg("call_state", "state" to "ringing", "number" to ringingNumber,
                         "name" to DataProviders.contactName(this, ringingNumber),
-                        "ownerId" to "", "ownerName" to ""))
+                        "ownerId" to "", "ownerName" to "",
+                        "suppressed" to suppressedRing))
                 }
             }, 6000)
-            "active" -> { audit("Call active (answered) owner=${callOwnerName.ifBlank { "S8/unknown" }} number=$ringingNumber"); val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}") }
+            "active" -> { audit("Call active (answered) owner=${callOwnerName.ifBlank { "S8/unknown" }} number=$ringingNumber"); val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}")
+                // v1.5.0 recording: only when the toggle is ON.
+                if (Prefs.recordingEnabled(this) && recorder?.recording != true) {
+                    if (recorder == null) recorder = CallRecorder(this) { diag(it) }
+                    recorder?.start(ringingNumber)
+                    wireRecorderTaps()
+                    broadcastStatus()
+                } }
+            "holding" -> diag("Call on HOLD (far side hears hold tone); audio stays up for resume")
             "ended", "missed" -> {
                 audit("Call $state number=$ringingNumber${if (reason.isNotBlank()) " $reason" else ""}")
+                // v1.5.0 shop mode: missed customer joins call-back queue.
+                if (state == "missed" && ringingNumber.isNotBlank() &&
+                    ringingNumber != "TEST" && !Prefs.isBlocked(this, ringingNumber)) {
+                    val q = Rules.shopAdd(Prefs.shopQueue(this), ringingNumber,
+                        DataProviders.contactName(this, ringingNumber),
+                        System.currentTimeMillis())
+                    Prefs.setShopQueue(this, q)
+                    diag("Shop mode: missed $ringingNumber queued for call-back (${q.count { !it.done }} open)")
+                    broadcastShop()
+                }
+                recorder?.stop()?.let { f ->
+                    broadcast(msg("recording_saved", "name" to f.name,
+                        "size" to f.length(), "number" to ringingNumber)) }
                 audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
+                muted = false; heldNumber = ""; waitingNumberGw = ""
+                suppressedRing = false
                 wasRinging = false; wasActive = false
                 if (ControlLock.isTemporarilyUnlocked(this)) {
                     ControlLock.relock(); diag("Call controls re-locked (call ended)")
@@ -138,13 +225,21 @@ class GatewayService : Service() {
     }
     private fun terminalState() = if (wasRinging && !wasActive) "missed" else "ended"
     fun onTelecomCallState(call: Call, state: Int) {
+        // Held/waiting calls must never overwrite the live call's state
+        // or number (v1.5.0 swap). Their removal is handled separately.
+        if (CallService.currentCall != null && call !== CallService.currentCall) {
+            diag("Telecom ${CallService.stateName(state)} for non-current call " +
+                "(held/waiting) — live call untouched")
+            return
+        }
         val number = call.details?.handle?.schemeSpecificPart ?: ""
         if (number.isNotBlank()) ringingNumber = number
         diag("Telecom call ${CallService.stateName(state)}${if (number.isNotBlank()) " $number" else ""}")
         if (ringingNumber.isNotBlank() && Prefs.isBlocked(this, ringingNumber)) return
         when (state) {
             Call.STATE_RINGING -> emitCallState("ringing", "telecom")
-            Call.STATE_ACTIVE, Call.STATE_HOLDING -> emitCallState("active", "telecom")
+            Call.STATE_ACTIVE -> emitCallState("active", "telecom")
+            Call.STATE_HOLDING -> emitCallState("holding", "telecom")
             Call.STATE_DIALING -> emitCallState("dialing", "telecom")
             Call.STATE_DISCONNECTING, Call.STATE_DISCONNECTED ->
                 emitCallState(terminalState(), "telecom",
@@ -171,11 +266,13 @@ class GatewayService : Service() {
         // while a client is away; on re-auth the snapshot + fresh audio
         // frames resume the call on the iPhone without redialling.
         if (lastEmittedState == "active" && audio?.running != true) startAudio()
-        if (lastEmittedState in listOf("ringing", "active", "dialing")) {
+        if (lastEmittedState in listOf("ringing", "active", "dialing", "holding")) {
             diag("Sending call snapshot ($lastEmittedState) to reconnecting client")
             reply(msg("call_state", "state" to lastEmittedState, "number" to ringingNumber,
                 "name" to DataProviders.contactName(this, ringingNumber),
-                "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
+                "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName,
+                "muted" to muted, "heldNumber" to heldNumber,
+                "suppressed" to suppressedRing))
         }
     }
     // Local buttons on the gateway screen. Gated by the control lock:
@@ -223,8 +320,18 @@ class GatewayService : Service() {
                       @Volatile var online: Boolean, @Volatile var lastSeen: Long, val conn: WebSocket?)
     private val devices = ConcurrentHashMap<String, Device>()
     private val connDevice = ConcurrentHashMap<WebSocket, String>()
-    @Volatile private var callOwnerId: String? = null
+        @Volatile private var callOwnerId: String? = null
     @Volatile private var callOwnerName: String = ""
+    // v1.5.0 calling state
+    @Volatile var muted = false
+    @Volatile private var heldNumber = ""
+    @Volatile private var waitingNumberGw = ""
+    @Volatile private var suppressedRing = false
+    private var recorder: CallRecorder? = null
+    private var batteryAlertArmed = true
+    private var signalBadStreak = 0
+    private var signalAlerted = false
+    private var hadSignal = false
     // One-line summary for the floating status pill on the gateway screen.
     fun pillSummary(): String {
         val online = devices.values.count { it.online }
@@ -294,13 +401,15 @@ class GatewayService : Service() {
             override fun onReceive(c: Context, i: Intent) {
                 val b = batteryPercent(); val ch = isCharging()
                 if (b != lastBattery || ch != lastCharging) {
-                    lastBattery = b; lastCharging = ch; broadcastStatus()
+                    lastBattery = b; lastCharging = ch; broadcastStatus(); checkAlerts()
                 }
             }
         }, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         try { startLocalServer() } catch (e: Exception) { diag("Local server start failed: ${e.message}") }
         try { connectRelay() } catch (e: Exception) { diag("Relay connect failed: ${e.message}") }
         try { listenCalls() } catch (e: Exception) { diag("Call listener failed: ${e.message}") }
+        Handler(Looper.getMainLooper()).postDelayed({
+            checkScheduledSms(); checkMms(); checkAlerts() }, 8000)
         startWatchdog()
         diag("Gateway started · defaultDialer=${isDefaultDialer()} readPhoneState=${hasPerm(Manifest.permission.READ_PHONE_STATE)} answer=${hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)}")
         pendingPhoneState?.let { pendingPhoneState = null; onPhoneStateBroadcast(it.first, it.second) }
@@ -328,6 +437,7 @@ class GatewayService : Service() {
                     connectRelay()
                 }
                 if (phoneListener == null) { diag("Watchdog: call listener missing — re-registering"); listenCalls() }
+                checkAlerts(); checkScheduledSms(); checkMms()
                 if (wakeLock?.isHeld != true) {
                     wakeLock = getSystemService(PowerManager::class.java)
                         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "simrelay:gw")
@@ -345,7 +455,7 @@ class GatewayService : Service() {
 
     // ---------- transport (protocol v2, encrypted) ----------
     private fun upgradeErrorText() =
-        "Gateway updated to SIM Relay v1.4.0 (encrypted protocol). " +
+        "Gateway updated to SIM Relay v1.5.0 (encrypted protocol). " +
         "Update this iPhone app too — both sides must update, then re-pair by QR if asked."
     private fun startLocalServer() {
         try { server?.stop() } catch (e: Exception) { }
@@ -356,7 +466,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.4.0")) } catch (e: Exception) { }
+                    "gwVersion" to "1.5.0")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -497,7 +607,7 @@ class GatewayService : Service() {
     /** Diagnostics export text (no pairing code/secret inside). */
     fun diagnosticsExport(): String {
         val log = synchronized(diagLog) { diagLog.toList() }
-        return "SIM Relay gateway diagnostics v1.4.0\n" +
+        return "SIM Relay gateway diagnostics v1.5.0\n" +
             callControlSummary() + "\n\nAudit log:\n" +
             Prefs.auditLog(this, 50).joinToString("\n").ifBlank { "(empty)" } +
             "\n\nDiagnostics:\n" + log.joinToString("\n").ifBlank { "(empty)" }
@@ -518,7 +628,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.4.0",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.5.0",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -530,7 +640,128 @@ class GatewayService : Service() {
         "detectionTelecom" to (CallService.instance != null),
         "relayConnected" to relayAuthed,
         "revoked" to JSONArray(Prefs.revokedDevices(this).toList()),
-        "audit" to JSONArray(Prefs.auditLog(this, 30))))
+        "audit" to JSONArray(Prefs.auditLog(this, 30)),
+        // v1.5.0: smart rules, shop queue, scheduled SMS, recording,
+        // dual-SIM slots, mute/hold state. Older clients ignore these.
+        "rules" to Prefs.rulesJson(this),
+        "silentNow" to silentNow(),
+        "shopQueue" to shopQueueJson(),
+        "scheduledSms" to Prefs.scheduledSms(this),
+        "recordingEnabled" to Prefs.recordingEnabled(this),
+        "recordingNow" to (recorder?.recording == true),
+        "recordings" to recordingsJson(),
+        "simSlots" to simSlotsJson(),
+        "selectedSubId" to Prefs.selectedSubId(this),
+        "muted" to muted, "heldNumber" to heldNumber))
+    fun recordingsJson(): JSONArray {
+        val arr = JSONArray()
+        try {
+            if (recorder == null) recorder = CallRecorder(this) { diag(it) }
+            recorder?.list()?.take(20)?.forEach { f -> arr.put(JSONObject()
+                .put("name", f.name).put("size", f.length())
+                .put("date", f.lastModified())) }
+        } catch (e: Exception) { }
+        return arr
+    }
+    /** Dual-SIM slots as Android exposes them (READ_PHONE_STATE).
+     *  Display always; selection applies to dial/SMS best-effort. */
+    fun simSlotsJson(): JSONArray {
+        val arr = JSONArray()
+        try {
+            val sm = getSystemService(android.telephony.SubscriptionManager::class.java)
+            val list = sm?.activeSubscriptionInfoList ?: emptyList()
+            for (info in list) {
+                arr.put(JSONObject()
+                    .put("subId", info.subscriptionId)
+                    .put("slot", info.simSlotIndex + 1)
+                    .put("carrier", info.carrierName?.toString() ?: "")
+                    .put("displayName", info.displayName?.toString() ?: "")
+                    .put("number", try { info.number ?: "" } catch (e: Exception) { "" }))
+            }
+        } catch (e: Exception) { diag("SIM slots unreadable: ${e.message}") }
+        return arr
+    }
+    private fun wireRecorderTaps() {
+        val rec = recorder ?: return
+        audio?.recordDown = { frame -> rec.onDownlink(frame) }
+        audio?.recordUp = { frame -> rec.onUplink(frame) }
+    }
+    /** Low-battery (<20%, not charging) + signal-loss alerts to iPhones. */
+    fun checkAlerts() {
+        try {
+            val (alert, armed) = Rules.batteryAlert(batteryPercent(), isCharging(), batteryAlertArmed)
+            batteryAlertArmed = armed
+            if (alert) {
+                diag("ALERT: S8 battery ${batteryPercent()}% — plug in the gateway")
+                broadcast(msg("alert", "kind" to "battery",
+                    "title" to "Gateway battery low",
+                    "body" to "S8 battery is ${batteryPercent()}% — plug in the gateway phone"))
+            }
+            val level = signalLevel()
+            if (level > 0) hadSignal = true
+            val (sAlert, streak, alerted) = Rules.signalAlert(level, hadSignal, signalBadStreak, signalAlerted)
+            signalBadStreak = streak; signalAlerted = alerted
+            if (sAlert) {
+                diag("ALERT: S8 signal lost (level $level)")
+                broadcast(msg("alert", "kind" to "signal",
+                    "title" to "Gateway signal lost",
+                    "body" to "The S8 has no mobile signal — calls/SMS on the SIM will not arrive"))
+            }
+        } catch (e: Exception) { }
+    }
+    /** Scheduled SMS due check (watchdog cadence, ~30s accuracy). */
+    fun checkScheduledSms() {
+        try {
+            val arr = Prefs.scheduledSms(this)
+            var changed = false
+            val now = System.currentTimeMillis()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                if (Rules.dueScheduled(o.optLong("at"), now, o.optBoolean("sent"))) {
+                    o.put("sent", true); changed = true
+                    diag("Scheduled SMS sending to ${o.optString("to")}")
+                    audit("Scheduled SMS sent to ${o.optString("to")}")
+                    sendSms(o.optString("to"), o.optString("body"), o.optString("id"))
+                }
+            }
+            if (changed) {
+                // Keep sent items visible briefly, cap the list.
+                val kept = JSONArray()
+                for (i in maxOf(0, arr.length() - 50) until arr.length()) kept.put(arr.get(i))
+                Prefs.setScheduledSms(this, kept)
+                broadcast(msg("scheduled_list", "items" to kept))
+                broadcastStatus()
+            }
+        } catch (e: Exception) { diag("Scheduled SMS check failed: ${e.message}") }
+    }
+    /** MMS poll: provider fetch if exposed, else nothing to show —
+     *  the reason is logged once so notify-only is explainable. */
+    @Volatile private var mmsBaselineSet = false
+    fun checkMms() {
+        try {
+            if (!mmsBaselineSet) {
+                mmsBaselineSet = true
+                if (Prefs.lastMmsId(this) < 0) {
+                    val maxId = DataProviders.maxMmsId(this)
+                    Prefs.setLastMmsId(this, maxId)
+                    diag("MMS baseline set at id=$maxId (old MMS not replayed); provider " +
+                        if (maxId > 0) "readable" else "empty/hidden — MMS will be notify-only if the carrier app hides it")
+                    return
+                }
+            }
+            var guard = 0
+            while (guard++ < 5) {
+                val mms = DataProviders.newestMms(this, Prefs.lastMmsId(this)) ?: break
+                Prefs.setLastMmsId(this, mms.optLong("mmsId"))
+                diag("MMS received from ${mms.optString("address")} " +
+                    "(text=${mms.optString("body").length} chars, image=${mms.optString("image").length} b64)")
+                broadcast(msg("mms_in", "address" to mms.optString("address"),
+                    "name" to mms.optString("name"), "subject" to mms.optString("subject"),
+                    "body" to mms.optString("body"), "date" to mms.optLong("date"),
+                    "image" to mms.optString("image")))
+            }
+        } catch (e: Exception) { diag("MMS check failed (ignored): ${e.message}") }
+    }
     private fun batteryIntent(): Intent? = try {
         registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     } catch (e: Exception) { null }
@@ -553,10 +784,13 @@ class GatewayService : Service() {
     } catch (e: Exception) { -1 }
     fun onCallWaiting(number: String) {
         diag("Call waiting: second call from $number")
+        waitingNumberGw = number
+        maybeAutoReply(number, inCall = true) // busy auto-reply (rules)
         broadcast(msg("call_waiting", "number" to number,
-            "name" to DataProviders.contactName(this, number)))
+            "name" to DataProviders.contactName(this, number),
+            "canSwap" to (CallService.instance?.canHold(CallService.currentCall) == true)))
     }
-    fun onCallWaitingEnded() = broadcast(msg("call_waiting_ended"))
+    fun onCallWaitingEnded() { waitingNumberGw = ""; broadcast(msg("call_waiting_ended")) }
     private fun simInfo(): String = try {
         val tm = getSystemService(TelephonyManager::class.java)
         "${tm.networkOperatorName ?: "?"} · ${if (tm.simState == TelephonyManager.SIM_STATE_READY) "SIM ready" else "SIM state ${tm.simState}"}"
@@ -595,7 +829,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.4.0"))
+                    "gwVersion" to "1.5.0"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -691,7 +925,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.4.0"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.5.0"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }
@@ -750,11 +984,152 @@ class GatewayService : Service() {
                 if (id.isNotBlank()) setDeviceRevoked(id, false, deviceName.ifBlank { "iPhone" })
             }
             "get_diagnostics" -> reply(msg("diagnostics", "text" to diagnosticsExport()))
+            // ---- v1.5.0 calling ----
+            "hold_call" -> {
+                if (CallService.instance?.hold() == true) {
+                    audit("Call put on HOLD from $deviceName")
+                } else reply(msg("error", "message" to
+                    "Hold not available on this call (carrier/call does not allow hold, or gateway is not default phone app)"))
+            }
+            "unhold_call" -> {
+                if (CallService.instance?.unhold() == true) {
+                    audit("Call RESUMED from hold by $deviceName")
+                } else reply(msg("error", "message" to "Resume failed — call is not on hold"))
+            }
+            "swap_call" -> {
+                val waiting = waitingNumberGw
+                val err = CallService.instance?.swap() ?: "gateway is not default phone app"
+                if (err.isEmpty()) {
+                    // Exchange live/held numbers for the UI.
+                    val oldLive = ringingNumber
+                    if (waiting.isNotBlank()) {
+                        heldNumber = oldLive; ringingNumber = waiting; waitingNumberGw = ""
+                        broadcast(msg("call_waiting_ended"))
+                    } else {
+                        ringingNumber = heldNumber; heldNumber = oldLive
+                    }
+                    audit("Call SWAPPED by $deviceName (now $ringingNumber, held $heldNumber)")
+                    lastEmittedState = "idle" // force fresh emit for swapped call
+                    emitCallState("active", "swap")
+                    broadcastStatus()
+                } else reply(msg("error", "message" to "Swap not possible: $err"))
+            }
+            "set_mute" -> setMute(o.optBoolean("muted"), deviceName)
+            // ---- v1.5.0 smart rules ----
+            "set_rules" -> {
+                val incoming = o.optJSONObject("rules") ?: JSONObject()
+                val merged = Prefs.rulesJson(this)
+                val keys = incoming.keys()
+                while (keys.hasNext()) { val k = keys.next(); merged.put(k, incoming.get(k)) }
+                // Caps: lists stay sane whatever a client sends.
+                for (listKey in listOf("vip", "spamKeywords")) {
+                    val a = merged.optJSONArray(listKey)
+                    if (a != null && a.length() > 100) {
+                        val capped = JSONArray()
+                        for (i in 0 until 100) capped.put(a.get(i))
+                        merged.put(listKey, capped)
+                    }
+                }
+                Prefs.setRulesJson(this, merged)
+                audit("Smart rules updated from $deviceName")
+                diag("Smart rules updated: silent=${Prefs.ruleBool(this, "silentEnabled")} " +
+                    "(${Prefs.ruleInt(this, "silentStartMin", 1320)}-${Prefs.ruleInt(this, "silentEndMin", 420)}) " +
+                    "vip=${Prefs.ruleList(this, "vip").size} spamKw=${Prefs.ruleList(this, "spamKeywords").size} " +
+                    "autoBusy=${Prefs.ruleBool(this, "autoReplyBusy")} autoSilent=${Prefs.ruleBool(this, "autoReplySilent")}")
+                reply(msg("rules", "rules" to merged, "silentNow" to silentNow()))
+                broadcastStatus()
+            }
+            "get_rules" -> reply(msg("rules", "rules" to Prefs.rulesJson(this),
+                "silentNow" to silentNow()))
+            // ---- v1.5.0 scheduled SMS ----
+            "schedule_sms" -> {
+                val to = o.optString("to").trim(); val body = o.optString("body")
+                val at = o.optLong("at")
+                if (to.isBlank() || body.isBlank() || at <= System.currentTimeMillis()) {
+                    reply(msg("error", "message" to "Scheduled SMS needs a number, text and a future time"))
+                } else {
+                    val arr = Prefs.scheduledSms(this)
+                    val id = o.optString("id").ifBlank { "sched-${System.currentTimeMillis()}" }
+                    arr.put(JSONObject().put("id", id).put("to", to)
+                        .put("body", body).put("at", at).put("sent", false))
+                    Prefs.setScheduledSms(this, arr)
+                    audit("SMS scheduled to $to at ${java.util.Date(at)} by $deviceName")
+                    broadcast(msg("scheduled_list", "items" to arr))
+                    broadcastStatus()
+                }
+            }
+            "cancel_scheduled" -> {
+                val id = o.optString("id")
+                val arr = Prefs.scheduledSms(this); val kept = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val e = arr.getJSONObject(i)
+                    if (e.optString("id") != id) kept.put(e)
+                }
+                Prefs.setScheduledSms(this, kept)
+                diag("Scheduled SMS cancelled: $id")
+                broadcast(msg("scheduled_list", "items" to kept))
+                broadcastStatus()
+            }
+            "get_scheduled" -> reply(msg("scheduled_list", "items" to Prefs.scheduledSms(this)))
+            // ---- v1.5.0 shop mode ----
+            "shop_done" -> {
+                val id = o.optString("id")
+                val q = Prefs.shopQueue(this).map {
+                    if (it.id == id) it.copy(done = true) else it }
+                Prefs.setShopQueue(this, q)
+                diag("Shop call-back marked done: $id")
+                broadcastShop(); broadcastStatus()
+            }
+            "shop_clear_done" -> {
+                Prefs.setShopQueue(this, Prefs.shopQueue(this).filter { !it.done })
+                broadcastShop(); broadcastStatus()
+            }
+            "get_shop" -> reply(msg("shop_queue", "items" to shopQueueJson()))
+            // ---- v1.5.0 recording + SIM slot ----
+            "set_recording" -> {
+                val on = o.optBoolean("enabled")
+                Prefs.setRecordingEnabled(this, on)
+                audit("Call recording turned ${if (on) "ON" else "OFF"} from $deviceName")
+                diag("Call recording ${if (on) "ON — next active call records to the S8 (consent note in both apps)" else "OFF"}")
+                broadcastStatus()
+            }
+            "get_recordings" -> reply(msg("recordings", "items" to recordingsJson()))
+            "set_sim_slot" -> {
+                val subId = o.optInt("subId", -1)
+                Prefs.setSelectedSubId(this, subId)
+                audit("SIM slot selection set to subId=$subId by $deviceName")
+                diag("Dial/SMS SIM selection: ${if (subId < 0) "default" else "subId $subId"}")
+                broadcastStatus()
+            }
         }
     }
-    fun onSmsReceived(address: String, body: String, date: Long) =
+    /** Gateway mute: telecom setMuted + drop iPhone uplink frames +
+     *  AudioManager mic mute. Any one path alone can miss on Samsung. */
+    fun setMute(on: Boolean, by: String) {
+        muted = on
+        audio?.uplinkMuted = on
+        CallService.instance?.setMuted(on)
+        try {
+            val am = getSystemService(AudioManager::class.java)
+            @Suppress("DEPRECATION") am.isMicrophoneMute = on
+        } catch (e: Exception) { }
+        audit("Call ${if (on) "MUTED" else "UNMUTED"} by $by")
+        diag("Mute=$on (telecom + uplink-drop + mic-mute)")
+        broadcast(msg("mute_state", "muted" to on))
+        broadcastStatus()
+    }
+    fun onSmsReceived(address: String, body: String, date: Long) {
+        val spam = Rules.spamMatch(body, Prefs.ruleList(this, "spamKeywords")) != null
+        if (spam) diag("SMS from $address filed to Spam folder (keyword match)")
         broadcast(msg("sms_in", "address" to address, "body" to body, "date" to date,
-            "name" to DataProviders.contactName(this, address)))
+            "name" to DataProviders.contactName(this, address), "spam" to spam))
+        // Busy auto-reply also answers SMS senders while in a call
+        // (never spam, never short codes — Rules.autoReply guards).
+        if (!spam && lastEmittedState in listOf("active", "holding"))
+            maybeAutoReply(address, inCall = true)
+        else if (!spam && silentNow())
+            maybeAutoReply(address, inCall = false)
+    }
     private fun sendSms(to: String, body: String, id: String) {
         try {
             val sent = PendingIntent.getBroadcast(this, id.hashCode(),
@@ -768,7 +1143,11 @@ class GatewayService : Service() {
                     try { unregisterReceiver(this) } catch (e: Exception) { }
                 }
             }, IntentFilter("com.simrelay.SMS_SENT"))
-            @Suppress("DEPRECATION") val sm = SmsManager.getDefault()
+            @Suppress("DEPRECATION") val sm = try {
+                val subId = Prefs.selectedSubId(this)
+                if (subId >= 0) SmsManager.getSmsManagerForSubscriptionId(subId)
+                else SmsManager.getDefault()
+            } catch (e: Exception) { SmsManager.getDefault() }
             val parts = sm.divideMessage(body)
             if (parts.size > 1) sm.sendMultipartTextMessage(to, null, parts, null, null)
             else sm.sendTextMessage(to, null, body, sent, delivered)
@@ -796,7 +1175,23 @@ class GatewayService : Service() {
         try {
             diag("Dial $number requested by ${deviceName.ifBlank { deviceId }}")
             ringingNumber = number; wasRinging = false; wasActive = false
-            startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val dialIntent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$number"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // Dual-SIM: attach the selected SIM's phone account when
+            // Android exposes a matching handle; else default SIM.
+            try {
+                val subId = Prefs.selectedSubId(this)
+                if (subId >= 0) {
+                    val tm = getSystemService(TelecomManager::class.java)
+                    val handle = tm.callCapablePhoneAccounts.firstOrNull {
+                        it.id.contains(subId.toString()) }
+                    if (handle != null) {
+                        dialIntent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+                        diag("Dialling via selected SIM subId=$subId (account ${handle.id})")
+                    } else diag("Selected SIM subId=$subId has no matching phone account — dialling on default SIM")
+                }
+            } catch (e: Exception) { diag("SIM selection ignored: ${e.message}") }
+            startActivity(dialIntent)
             emitCallState("dialing", "dial-command")
             Handler(Looper.getMainLooper()).postDelayed({ startAudio() }, 600)
         } catch (e: Exception) { broadcast(msg("error", "message" to "Dial failed: ${e.message}")) }
@@ -876,12 +1271,12 @@ class GatewayService : Service() {
     private fun endWatchdog(what: String) {
         Handler(Looper.getMainLooper()).postDelayed({
             val c = CallService.currentCall
-            if (lastEmittedState in listOf("ringing", "active", "dialing") &&
+            if (lastEmittedState in listOf("ringing", "active", "dialing", "holding") &&
                 (c == null || c.state == Call.STATE_DISCONNECTED ||
                     lastCallState == TelephonyManager.CALL_STATE_IDLE)) {
                 diag("$what watchdog: no terminal broadcast arrived, emitting ${terminalState()}")
                 emitCallState(terminalState(), "$what-watchdog")
-            } else if (lastEmittedState in listOf("ringing", "active", "dialing")) {
+            } else if (lastEmittedState in listOf("ringing", "active", "dialing", "holding")) {
                 diag("$what watchdog: call still live on S8 (state=${callStateName()})")
             }
         }, 4000)
@@ -931,6 +1326,8 @@ class GatewayService : Service() {
                 { text -> diag(text) })
             if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0 }
             audio?.callActive = lastEmittedState == "active"
+            audio?.uplinkMuted = muted
+            if (recorder?.recording == true) wireRecorderTaps()
             audio?.start(Prefs.audioMode(this))
             audio?.callActive = lastEmittedState == "active"
         } catch (e: Exception) {
@@ -954,7 +1351,9 @@ class GatewayService : Service() {
         }
         when (state) {
             TelephonyManager.EXTRA_STATE_RINGING -> { lastCallState = TelephonyManager.CALL_STATE_RINGING; emitCallState("ringing", "broadcast") }
-            TelephonyManager.EXTRA_STATE_OFFHOOK -> { lastCallState = TelephonyManager.CALL_STATE_OFFHOOK; emitCallState("active", "broadcast") }
+            TelephonyManager.EXTRA_STATE_OFFHOOK -> { lastCallState = TelephonyManager.CALL_STATE_OFFHOOK
+                if (CallService.currentCall?.state == Call.STATE_HOLDING) emitCallState("holding", "broadcast")
+                else emitCallState("active", "broadcast") }
             TelephonyManager.EXTRA_STATE_IDLE -> { lastCallState = TelephonyManager.CALL_STATE_IDLE; emitCallState(terminalState(), "broadcast") }
         }
     }
@@ -975,7 +1374,9 @@ class GatewayService : Service() {
                     TelephonyManager.CALL_STATE_RINGING ->
                         emitCallState("ringing", "phone-state")
                     TelephonyManager.CALL_STATE_OFFHOOK ->
-                        emitCallState("active", "phone-state")
+                        if (CallService.currentCall?.state == Call.STATE_HOLDING)
+                            emitCallState("holding", "phone-state")
+                        else emitCallState("active", "phone-state")
                     TelephonyManager.CALL_STATE_IDLE ->
                         emitCallState(terminalState(), "phone-state")
                 }

@@ -41,7 +41,8 @@ class MainActivity : Activity() {
     private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
         Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS,
-        Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALL_LOG, Manifest.permission.RECORD_AUDIO)
+        Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALL_LOG, Manifest.permission.RECORD_AUDIO,
+        Manifest.permission.RECEIVE_MMS, Manifest.permission.READ_PHONE_NUMBERS)
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
         requestPermissions(permsList, 1)
@@ -230,6 +231,40 @@ class MainActivity : Activity() {
                     Toast.makeText(this@MainActivity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
                 }
             } })
+        root.addView(tv("Call recording (v1.5.0)", 16f))
+        root.addView(tv("When ON, active calls record on THIS phone only (mixed both sides, WAV). " +
+            "Recording calls may need the other person's consent — check your local law and tell the caller. " +
+            "Files never leave the S8 unless you share them below.", 13f, "#8E8E93"))
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = "Call recording: ${if (Prefs.recordingEnabled(this@MainActivity)) "ON" else "OFF"} (tap to toggle)"
+            setOnClickListener {
+                val next = !Prefs.recordingEnabled(this@MainActivity)
+                Prefs.setRecordingEnabled(this@MainActivity, next)
+                text = "Call recording: ${if (next) "ON" else "OFF"} (tap to toggle)"
+                GatewayService.instance?.audit("Call recording turned ${if (next) "ON" else "OFF"} on S8")
+                GatewayService.instance?.broadcastStatus()
+            } })
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Share latest call recording"
+            setOnClickListener {
+                val dir = java.io.File(getExternalFilesDir(null), "recordings")
+                val latest = dir.listFiles()?.filter { it.name.endsWith(".wav") }
+                    ?.maxByOrNull { it.lastModified() }
+                if (latest == null) {
+                    Toast.makeText(this@MainActivity, "No recordings yet — turn recording ON and make a call", Toast.LENGTH_LONG).show()
+                } else {
+                    try {
+                        startActivity(Intent.createChooser(
+                            Intent(Intent.ACTION_SEND).setType("audio/wav")
+                                .putExtra(Intent.EXTRA_STREAM, RecordingProvider.uriFor(latest))
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                            "Share ${latest.name}"))
+                    } catch (e: Exception) {
+                        Toast.makeText(this@MainActivity, "Share failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } })
+        root.addView(tv("Smart rules, silent hours, VIP, shop call-backs and scheduled SMS are set from the iPhone app (Settings → Smart rules) and enforced here on the gateway, even while the iPhone is offline.", 13f, "#8E8E93"))
         root.addView(tv("Audit log (pair / revoke / lock / answer / end)", 16f))
         auditView = tv("No audit events yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
         root.addView(auditView)
