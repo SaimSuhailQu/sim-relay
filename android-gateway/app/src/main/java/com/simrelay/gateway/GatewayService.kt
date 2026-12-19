@@ -76,12 +76,74 @@ class GatewayService : Service() {
         lastCallState == TelephonyManager.CALL_STATE_OFFHOOK -> "active"
         else -> "idle"
     }
+    // ---- call-state machine: ONE emitter for every source ----
+    // Telecom (InCallService) is primary; PhoneStateListener is fallback.
+    // Before v1.3.4 only PhoneStateListener broadcast, so when it did
+    // not deliver, the iPhone never rang and the call screen stuck.
+    @Volatile private var lastEmittedState = "idle"
+    @Volatile private var wasRinging = false
+    @Volatile private var wasActive = false
+    fun emitCallState(state: String, source: String) {
+        val terminal = state == "ended" || state == "missed"
+        if (state == lastEmittedState && !terminal) return // dedupe sources
+        if (terminal && (lastEmittedState == "ended" || lastEmittedState == "missed" ||
+                lastEmittedState == "idle")) return
+        val prev = lastEmittedState
+        lastEmittedState = state
+        if (state == "ringing") { wasRinging = true; if (prev != "active") { callOwnerId = null; callOwnerName = "" } }
+        if (state == "active") wasActive = true
+        val name = DataProviders.contactName(this, ringingNumber)
+        diag("Call state $prev -> $state ($source)${if (ringingNumber.isNotBlank()) " $ringingNumber" else ""}")
+        broadcast(msg("call_state", "state" to state, "number" to ringingNumber, "name" to name,
+            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
+        when (state) {
+            "ringing" -> Handler(Looper.getMainLooper()).postDelayed({
+                if (lastEmittedState == "ringing") {
+                    diag("Re-broadcasting ringing (still ringing)")
+                    broadcast(msg("call_state", "state" to "ringing", "number" to ringingNumber,
+                        "name" to DataProviders.contactName(this, ringingNumber),
+                        "ownerId" to "", "ownerName" to ""))
+                }
+            }, 6000)
+            "active" -> startAudio()
+            "ended", "missed" -> {
+                audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
+                wasRinging = false; wasActive = false
+                if (ControlLock.isTemporarilyUnlocked(this)) {
+                    ControlLock.relock(); diag("Call controls re-locked (call ended)")
+                }
+                broadcastStatus()
+            }
+        }
+    }
+    private fun terminalState() = if (wasRinging && !wasActive) "missed" else "ended"
     fun onTelecomCallState(call: Call, state: Int) {
         val number = call.details?.handle?.schemeSpecificPart ?: ""
         if (number.isNotBlank()) ringingNumber = number
         diag("Telecom call ${CallService.stateName(state)}${if (number.isNotBlank()) " $number" else ""}")
-        // PhoneStateListener remains the broadcast source for ringing/
-        // active/ended; this just proves the InCallService holds the call.
+        if (ringingNumber.isNotBlank() && Prefs.isBlocked(this, ringingNumber)) return
+        when (state) {
+            Call.STATE_RINGING -> emitCallState("ringing", "telecom")
+            Call.STATE_ACTIVE, Call.STATE_HOLDING -> emitCallState("active", "telecom")
+            Call.STATE_DIALING -> emitCallState("dialing", "telecom")
+            Call.STATE_DISCONNECTING, Call.STATE_DISCONNECTED ->
+                emitCallState(terminalState(), "telecom")
+            // NEW/CONNECTING: direction unknown on API 28, wait for a
+            // definite state instead of guessing dialing vs ringing.
+        }
+    }
+    fun onTelecomCallRemoved() {
+        diag("Telecom call removed (last emitted: $lastEmittedState)")
+        emitCallState(terminalState(), "telecom-removed")
+    }
+    /** Current call snapshot for a (re)connecting client. */
+    fun sendCallSnapshot(reply: (String) -> Unit) {
+        if (lastEmittedState in listOf("ringing", "active", "dialing")) {
+            diag("Sending call snapshot ($lastEmittedState) to reconnecting client")
+            reply(msg("call_state", "state" to lastEmittedState, "number" to ringingNumber,
+                "name" to DataProviders.contactName(this, ringingNumber),
+                "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
+        }
     }
     // Local buttons on the gateway screen. Gated by the control lock:
     // while locked, an S8 tap can never answer/reject/end the call.
@@ -231,7 +293,8 @@ class GatewayService : Service() {
         // Gateway health for the iPhone Settings screen.
         "battery" to batteryPercent(), "charging" to isCharging(),
         "signalLevel" to signalLevel(),
-        "blocked" to JSONArray(Prefs.blockedNumbers(this))))
+        "blocked" to JSONArray(Prefs.blockedNumbers(this)),
+        "callState" to lastEmittedState, "callNumber" to ringingNumber))
     private fun batteryIntent(): Intent? = try {
         registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     } catch (e: Exception) { null }
@@ -272,20 +335,20 @@ class GatewayService : Service() {
             "auth" -> {
                 if (viaRelay) {
                     registerDevice(deviceId, deviceName, "internet", null)
-                    reply(msg("auth_ok")); broadcastStatus(); return
+                    reply(msg("auth_ok")); broadcastStatus(); sendCallSnapshot(reply); return
                 }
                 val nonce = conn?.let { nonces[it] } ?: ""
                 val expected = sha256(Prefs.pairingCode(this) + ":" + nonce)
                 if (o.optString("token") == expected && conn != null) {
                     authed[conn] = true
                     registerDevice(deviceId, deviceName, "local", conn)
-                    reply(msg("auth_ok")); broadcastStatus()
+                    reply(msg("auth_ok")); broadcastStatus(); sendCallSnapshot(reply)
                 } else reply(msg("auth_fail"))
             }
             "hello" -> {
                 if (!viaRelay && conn != null && authed[conn] != true) { reply(msg("auth_fail")); return }
                 registerDevice(deviceId, deviceName, if (viaRelay) "internet" else "local", conn)
-                reply(msg("auth_ok")); broadcastStatus()
+                reply(msg("auth_ok")); broadcastStatus(); sendCallSnapshot(reply)
             }
             else -> {
                 if (!viaRelay && conn != null && authed[conn] != true) { reply(msg("auth_fail")); return }
@@ -298,7 +361,7 @@ class GatewayService : Service() {
     private fun handleCommand(reply: (String) -> Unit, o: JSONObject, deviceId: String = "", deviceName: String = "") {
         when (o.optString("type")) {
             "ping" -> reply(msg("pong"))
-            "get_status" -> broadcastStatus()
+            "get_status" -> { broadcastStatus(); sendCallSnapshot(reply) }
             "get_contacts" -> reply(msg("contacts", "items" to DataProviders.contacts(this)))
             "get_call_log" -> reply(msg("call_log", "items" to DataProviders.callLog(this)))
             "get_sms" -> reply(msg("sms_list", "items" to DataProviders.smsThreads(this)))
@@ -372,10 +435,9 @@ class GatewayService : Service() {
         }
         try {
             diag("Dial $number requested by ${deviceName.ifBlank { deviceId }}")
+            ringingNumber = number; wasRinging = false; wasActive = false
             startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            broadcast(msg("call_state", "state" to "dialing", "number" to number,
-                "name" to DataProviders.contactName(this, number),
-                "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
+            emitCallState("dialing", "dial-command")
         } catch (e: Exception) { broadcast(msg("error", "message" to "Dial failed: ${e.message}")) }
     }
     private fun answer(deviceId: String, deviceName: String, reply: (String) -> Unit) {
@@ -413,16 +475,33 @@ class GatewayService : Service() {
     private fun reject(deviceId: String) {
         // Any ringing client may reject; first tap wins.
         diag("Reject requested (state=${callStateName()})")
-        if (CallService.instance?.reject() == true) { diag("Reject sent via InCallService"); return }
-        endCall("reject")
+        if (CallService.instance?.reject() == true) diag("Reject sent via InCallService")
+        else endCall("reject")
+        endWatchdog("reject")
+    }
+    /** If no terminal state arrives within 4s of end/reject, emit it
+     *  ourselves when Android shows no live call — screen never sticks. */
+    private fun endWatchdog(what: String) {
+        Handler(Looper.getMainLooper()).postDelayed({
+            val c = CallService.currentCall
+            if (lastEmittedState in listOf("ringing", "active", "dialing") &&
+                (c == null || c.state == Call.STATE_DISCONNECTED ||
+                    lastCallState == TelephonyManager.CALL_STATE_IDLE)) {
+                diag("$what watchdog: no terminal broadcast arrived, emitting ${terminalState()}")
+                emitCallState(terminalState(), "$what-watchdog")
+            } else if (lastEmittedState in listOf("ringing", "active", "dialing")) {
+                diag("$what watchdog: call still live on S8 (state=${callStateName()})")
+            }
+        }, 4000)
     }
     private fun hangup(deviceId: String, reply: (String) -> Unit) {
         if (callOwnerId != null && deviceId.isNotBlank() && callOwnerId != deviceId) {
             reply(msg("error", "message" to "Call is on $callOwnerName")); return
         }
         diag("Hangup requested by $deviceId (state=${callStateName()})")
-        if (CallService.instance?.disconnect() == true) { diag("End sent via InCallService"); return }
-        endCall("hangup")
+        if (CallService.instance?.disconnect() == true) diag("End sent via InCallService")
+        else endCall("hangup")
+        endWatchdog("hangup")
     }
     private fun endCall(what: String) {
         // TelecomManager.endCall() needs signature MODIFY_PHONE_STATE or
@@ -469,30 +548,13 @@ class GatewayService : Service() {
                     if (state == TelephonyManager.CALL_STATE_IDLE) ringingNumber = ""
                     lastCallState = state; return
                 }
-                val name = DataProviders.contactName(this@GatewayService, ringingNumber)
                 when (state) {
-                    TelephonyManager.CALL_STATE_RINGING -> {
-                        callOwnerId = null; callOwnerName = ""
-                        broadcast(msg("call_state", "state" to "ringing", "number" to ringingNumber, "name" to name,
-                            "ownerId" to "", "ownerName" to ""))
-                    }
-                    TelephonyManager.CALL_STATE_OFFHOOK -> {
-                        broadcast(msg("call_state", "state" to "active", "number" to ringingNumber, "name" to name,
-                            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
-                        startAudio()
-                    }
-                    TelephonyManager.CALL_STATE_IDLE -> {
-                        val missed = lastCallState == TelephonyManager.CALL_STATE_RINGING
-                        broadcast(msg("call_state", "state" to if (missed) "missed" else "ended",
-                            "number" to ringingNumber, "name" to name,
-                            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
-                        audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
-                        if (ControlLock.isTemporarilyUnlocked(this@GatewayService)) {
-                            ControlLock.relock()
-                            diag("Call controls re-locked (call ended)")
-                        }
-                        broadcastStatus()
-                    }
+                    TelephonyManager.CALL_STATE_RINGING ->
+                        emitCallState("ringing", "phone-state")
+                    TelephonyManager.CALL_STATE_OFFHOOK ->
+                        emitCallState("active", "phone-state")
+                    TelephonyManager.CALL_STATE_IDLE ->
+                        emitCallState(terminalState(), "phone-state")
                 }
                 lastCallState = state
             }

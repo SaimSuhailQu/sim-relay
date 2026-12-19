@@ -73,8 +73,12 @@ class CallService : InCallService() {
             waitingCall = null
             GatewayService.instance?.onCallWaitingEnded()
         }
-        if (currentCall == call) currentCall = null
-        GatewayService.instance?.diag("Telecom call removed")
+        val wasCurrent = currentCall == call
+        if (wasCurrent) currentCall = null
+        // Terminal broadcast: clients clear the call screen even if
+        // PhoneStateListener never delivers IDLE.
+        if (wasCurrent) GatewayService.instance?.onTelecomCallRemoved()
+        else GatewayService.instance?.diag("Telecom call removed (not current)")
     }
     fun rejectWaiting(): Boolean {
         val c = waitingCall ?: return false

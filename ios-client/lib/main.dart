@@ -126,7 +126,7 @@ class Relay {
   DateTime? lastAudioFrame;
   int audioFrames = 0;
   DateTime? _pingSent;
-  Timer? _pingTimer, _authTimer, _retryTimer;
+  Timer? _pingTimer, _authTimer, _retryTimer, _callWatchdog;
   int _connGen = 0;
   String callState = 'idle', callNumber = '', callName = '';
   DateTime? callStartedAt; // set when call goes active, for pill duration
@@ -356,6 +356,15 @@ class Relay {
         charging = o['charging'] == true;
         if (o['signalLevel'] is num) signalLevel = (o['signalLevel'] as num).toInt();
         if (o['blocked'] is List) blocked = o['blocked'] as List;
+        // Reconcile: gateway says no live call but UI still shows one
+        // (missed terminal broadcast) -> clear the stuck call screen.
+        final gwState = '${o['callState'] ?? ''}';
+        if (['idle', 'ended', 'missed'].contains(gwState) &&
+            ['ringing', 'active', 'dialing'].contains(callState)) {
+          diag('Status reconcile: gateway callState=$gwState, clearing stuck $callState screen');
+          callState = 'ended'; callStartedAt = null; stopAudio();
+          _callWatchdog?.cancel();
+        }
         break;
       case 'contacts': contacts = o['items'] ?? []; break;
       case 'call_log': callLog = o['items'] ?? []; break;
@@ -368,7 +377,9 @@ class Relay {
       case 'sms_status':
         smsStatus['${o['id']}'] = '${o['status']}'; break;
       case 'call_state':
+        diag('Call state $callState -> ${o['state']} ${o['number'] ?? ''}');
         callState = '${o['state']}';
+        _armCallWatchdog();
         if (callState == 'active') callStartedAt ??= DateTime.now();
         if (callState == 'ended' || callState == 'missed' ||
             callState == 'idle') callStartedAt = null; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
@@ -398,7 +409,40 @@ class Relay {
     onChange();
   }
 
+  /// Watchdog: call UI can never stick. Ringing/dialing time out,
+  /// and after end/reject the screen clears even if the gateway's
+  /// terminal broadcast is lost.
+  void _armCallWatchdog() {
+    _callWatchdog?.cancel();
+    final secs = callState == 'ringing' ? 75
+        : callState == 'dialing' ? 120 : 0;
+    if (secs == 0) return;
+    final armedFor = callState;
+    _callWatchdog = Timer(Duration(seconds: secs), () {
+      if (callState == armedFor) {
+        diag('Watchdog: $armedFor timed out after ${secs}s, clearing call screen');
+        callState = armedFor == 'ringing' ? 'missed' : 'ended';
+        callStartedAt = null; stopAudio(); onChange();
+      }
+    });
+  }
+  void _armEndWatchdog() {
+    _callWatchdog?.cancel();
+    _callWatchdog = Timer(const Duration(seconds: 6), () {
+      if (['ringing', 'active', 'dialing'].contains(callState)) {
+        diag('Watchdog: no ended broadcast 6s after end tap, clearing call screen');
+        callState = 'ended'; callStartedAt = null; stopAudio(); onChange();
+      }
+    });
+  }
   void send(Map<String, dynamic> o) {
+    if (o['type'] == 'dial') {
+      // Optimistic dialing screen; gateway broadcast confirms/clears.
+      callState = 'dialing'; callNumber = '${o['number'] ?? ''}';
+      callName = ''; callOwnerId = deviceId; callOwnerName = deviceName;
+      _armCallWatchdog(); onChange();
+    }
+    if (o['type'] == 'hangup' || o['type'] == 'reject') _armEndWatchdog();
     o['deviceId'] = deviceId; o['deviceName'] = deviceName;
     if (['answer', 'reject', 'hangup', 'dial', 'dtmf'].contains(o['type'])) {
       diag('Sent ${o['type']}${o['number'] != null ? ' ${o['number']}' : ''}');
