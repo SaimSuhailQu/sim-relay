@@ -35,3 +35,9 @@ gateway foreground service, boot restart, SIM/network status · iPhone local not
   not inject into every call.
 - Internet relay audio passes through your relay server — host it somewhere you trust.
 - Local mode is plain ws on your Wi-Fi with pairing-code authentication; internet mode should use wss.
+
+## Multi-device (v1.1.0)
+Pair as many iPhone clients as you like to one gateway (e.g. iPhone XS + iPhone 15 Pro) with the same pairing code — adding a device never unpairs existing ones, in same-Wi-Fi and internet relay modes. Incoming calls ring every connected client; first answer wins and the others show "answered on <device>". SMS/OTPs sync to all clients. Any client can dial out. Call audio goes only to the answering device. Settings on each client and the gateway home screen list devices with names and online status; set each phone's name in client Settings.
+
+## Does the iPhone app need to stay open?
+Not in the foreground. Background keepalive (Settings, default ON) holds the connection while the app is backgrounded so incoming calls/SMS alert with a notification; it uses some battery. Do not force-quit (swipe away) the app — iOS then stops it completely, and if iOS kills it under memory pressure, alerts resume when you reopen it. Sideloaded apps cannot use VoIP push, so this keepalive is the honest limit. The Android gateway runs as a foreground service and stays up on its own.

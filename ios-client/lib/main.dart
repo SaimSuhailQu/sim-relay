@@ -29,6 +29,9 @@ class Relay {
   bool connected = false, authed = false;
   String status = 'Not connected', sim = '';
   String callState = 'idle', callNumber = '', callName = '';
+  String deviceId = '', deviceName = 'iPhone', callOwnerId = '', callOwnerName = '';
+  List<dynamic> devices = <dynamic>[];
+  bool get isCallOwner => callOwnerId.isEmpty || callOwnerId == deviceId;
   List<dynamic> contacts = <dynamic>[], callLog = <dynamic>[], sms = <dynamic>[];
   final Map<String, String> smsStatus = {};
   void Function() onChange = () {};
@@ -71,6 +74,14 @@ class Relay {
     final host = (p.getString('host') ?? '').trim();
     final relayUrl = (p.getString('relayUrl') ?? '').trim();
     final mode = p.getString('mode') ?? 'local';
+    deviceId = p.getString('deviceId') ?? '';
+    if (deviceId.isEmpty) {
+      deviceId = 'dev-${DateTime.now().millisecondsSinceEpoch}-${DateTime.now().microsecond}';
+      await p.setString('deviceId', deviceId);
+    }
+    deviceName = (p.getString('deviceName') ?? 'iPhone').trim();
+    if (deviceName.isEmpty) deviceName = 'iPhone';
+    if (p.getBool('keepalive') ?? true) startKeepalive();
     if (code.isEmpty) { status = 'Enter pairing code in Settings'; onChange(); return; }
     final url = mode == 'internet'
         ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client'
@@ -92,8 +103,8 @@ class Relay {
       Timer(const Duration(seconds: 5), connect);
     });
     if (mode == 'internet') {
-      // Relay room is keyed by pairing code; gateway trusts relay-forwarded client.
-      authed = true; status = 'Connected via internet relay'; onChange(); refreshAll();
+      authed = true; status = 'Connected via internet relay'; onChange();
+      send({'type': 'hello'}); refreshAll();
     }
     diag('Connecting: $url');
    } catch (e) {
@@ -118,11 +129,13 @@ class Relay {
         send({'type': 'auth', 'token': token});
         break;
       case 'auth_ok':
-        authed = true; status = 'Connected to gateway'; refreshAll(); break;
+        authed = true; status = 'Connected to gateway'; diag('Connected as $deviceName'); refreshAll(); break;
       case 'auth_fail':
         status = 'Pairing failed — check code'; break;
       case 'status':
-        sim = '${o['sim'] ?? ''}'; break;
+        sim = '${o['sim'] ?? ''}';
+        if (o['devices'] is List) devices = o['devices'] as List;
+        break;
       case 'contacts': contacts = o['items'] ?? []; break;
       case 'call_log': callLog = o['items'] ?? []; break;
       case 'sms_list': sms = o['items'] ?? []; break;
@@ -134,9 +147,15 @@ class Relay {
         smsStatus['${o['id']}'] = '${o['status']}'; break;
       case 'call_state':
         callState = '${o['state']}'; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
+        callOwnerId = '${o['ownerId'] ?? ''}'; callOwnerName = '${o['ownerName'] ?? ''}';
         if (callState == 'ringing') notify('Incoming call', callName.isNotEmpty ? callName : callNumber);
-        if (callState == 'active') startAudio();
-        if (callState == 'ended' || callState == 'missed') stopAudio();
+        if (callState == 'active' && isCallOwner) startAudio();
+        if (callState == 'active' && !isCallOwner) {
+          callState = 'answered_elsewhere'; stopAudio();
+          diag('Call answered on $callOwnerName');
+        }
+        if (callState == 'answered_elsewhere') stopAudio();
+        if (callState == 'ended' || callState == 'missed') { stopAudio(); callOwnerId = ''; }
         if (callState == 'missed') notify('Missed call', callName.isNotEmpty ? callName : callNumber);
         break;
       case 'error':
@@ -145,7 +164,17 @@ class Relay {
     onChange();
   }
 
-  void send(Map<String, dynamic> o) { try { ch?.sink.add(jsonEncode(o)); } catch (_) {} }
+  void send(Map<String, dynamic> o) {
+    o['deviceId'] = deviceId; o['deviceName'] = deviceName;
+    try { ch?.sink.add(jsonEncode(o)); } catch (_) {}
+  }
+  Future<void> startKeepalive() async {
+    try { await audioChannel.invokeMethod('keepalive_start'); diag('Background keepalive on'); }
+    catch (e) { diag('Keepalive failed: $e'); }
+  }
+  Future<void> stopKeepalive() async {
+    try { await audioChannel.invokeMethod('keepalive_stop'); } catch (_) {}
+  }
   void refreshAll() {
     send({'type': 'get_status'}); send({'type': 'get_contacts'});
     send({'type': 'get_call_log'}); send({'type': 'get_sms'});
@@ -153,11 +182,12 @@ class Relay {
   Future<void> startAudio() async {
     try { await audioChannel.invokeMethod('start'); } catch (_) {}
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
-      if (data is Uint8List) { try { ch?.sink.add(data); } catch (_) {} }
+      if (data is Uint8List && isCallOwner) { try { ch?.sink.add(data); } catch (_) {} }
     });
   }
   Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
   void _playAudio(Uint8List frame) {
+    if (!isCallOwner) return; // audio only on the answering device
     audioChannel.invokeMethod('play', frame).catchError((_) => null);
   }
 }
@@ -167,7 +197,7 @@ class Home extends StatefulWidget {
   @override State<Home> createState() => _HomeState();
 }
 
-class _HomeState extends State<Home> {
+class _HomeState extends State<Home> with WidgetsBindingObserver {
   final relay = Relay();
   int tab = 0;
   String dial = '', search = '';
@@ -176,7 +206,14 @@ class _HomeState extends State<Home> {
     super.initState();
     relay.onChange = () { if (mounted) setState(() {}); };
     relay.diag('App started');
+    WidgetsBinding.instance.addObserver(this);
     relay.initNotif().whenComplete(() => relay.connect());
+  }
+  @override
+  void dispose() { WidgetsBinding.instance.removeObserver(this); super.dispose(); }
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !relay.connected) relay.connect();
   }
 
   @override
@@ -190,6 +227,10 @@ class _HomeState extends State<Home> {
           Container(width: double.infinity, color: card, padding: const EdgeInsets.all(12),
               child: Text('${relay.status}${relay.sim.isNotEmpty ? ' · ${relay.sim}' : ''}',
                   style: TextStyle(color: relay.authed ? green : dim))),
+          if (relay.callState == 'answered_elsewhere')
+            Container(width: double.infinity, color: card, padding: const EdgeInsets.all(12),
+                child: Text('Call answered on ${relay.callOwnerName.isEmpty ? 'another device' : relay.callOwnerName}',
+                    style: const TextStyle(color: teal))),
           Expanded(child: [dialer(), recents(), messages(), contactsTab(), settings()][tab]),
         ]),
         if (inCall) callOverlay(),
@@ -347,9 +388,13 @@ class _HomeState extends State<Home> {
         final code = TextEditingController(text: p.getString('code') ?? '');
         final host = TextEditingController(text: p.getString('host') ?? '');
         final relayUrl = TextEditingController(text: p.getString('relayUrl') ?? '');
+        final devName = TextEditingController(text: p.getString('deviceName') ?? 'iPhone');
         var mode = p.getString('mode') ?? 'local';
+        var keepalive = p.getBool('keepalive') ?? true;
         return StatefulBuilder(builder: (ctx, setSheet) => ListView(padding: const EdgeInsets.all(16), children: [
               const Text('Pairing', style: TextStyle(color: ink, fontSize: 20)),
+              TextField(controller: devName, style: const TextStyle(color: ink),
+                  decoration: const InputDecoration(labelText: 'This device name (e.g. iPhone XS)')),
               TextField(controller: code, style: const TextStyle(color: ink),
                   decoration: const InputDecoration(labelText: 'Pairing code (from S8 gateway)')),
               TextField(controller: host, style: const TextStyle(color: ink),
@@ -371,8 +416,38 @@ class _HomeState extends State<Home> {
                 await p.setString('host', host.text.trim());
                 await p.setString('relayUrl', relayUrl.text.trim());
                 await p.setString('mode', mode);
+                await p.setString('deviceName', devName.text.trim().isEmpty ? 'iPhone' : devName.text.trim());
+                await p.setBool('keepalive', keepalive);
+                if (keepalive) { relay.startKeepalive(); } else { relay.stopKeepalive(); }
                 relay.connect();
               }, child: const Text('Save + connect')),
+              const SizedBox(height: 24),
+              SwitchListTile(
+                title: const Text('Background keepalive', style: TextStyle(color: ink)),
+                subtitle: const Text('Stay connected for incoming calls/SMS while backgrounded. '
+                    'Uses some battery. Do not force-quit the app — if iOS kills it, alerts resume on reopen.',
+                    style: TextStyle(color: dim)),
+                value: keepalive,
+                onChanged: (v) => setSheet(() => keepalive = v),
+              ),
+              const SizedBox(height: 16),
+              const Text('Connected devices', style: TextStyle(color: ink, fontSize: 20)),
+              const SizedBox(height: 8),
+              if (relay.devices.isEmpty)
+                const Text('No devices reported yet — connect first.', style: TextStyle(color: dim)),
+              ...relay.devices.map((d) {
+                final m = d as Map;
+                final mine = '${m['id']}' == relay.deviceId;
+                return ListTile(
+                  dense: true,
+                  leading: Icon(Icons.circle, size: 12,
+                      color: m['online'] == true ? green : dim),
+                  title: Text('${m['name']}${mine ? ' (this device)' : ''}',
+                      style: const TextStyle(color: ink)),
+                  subtitle: Text('${m['transport']} · ${m['online'] == true ? 'online' : 'offline'}',
+                      style: const TextStyle(color: dim)),
+                );
+              }),
               const SizedBox(height: 24),
               const Text('Audio mode (gateway)', style: TextStyle(color: ink, fontSize: 20)),
               Row(children: [

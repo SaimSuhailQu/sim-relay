@@ -11,6 +11,8 @@ import AVFoundation
   // audio path disables itself instead of crashing the app at launch.
   private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
   private var channelsRegistered = false
+  private var keepaliveEngine: AVAudioEngine?
+  private var keepalivePlayer: AVAudioPlayerNode?
 
   override func application(_ application: UIApplication,
       didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
@@ -43,6 +45,8 @@ import AVFoundation
       switch call.method {
       case "start": self?.startAudio(); result(nil)
       case "stop": self?.stopAudio(); result(nil)
+      case "keepalive_start": self?.startKeepalive(); result(nil)
+      case "keepalive_stop": self?.stopKeepalive(); result(nil)
       case "play":
         if let data = call.arguments as? FlutterStandardTypedData { self?.play(data.data) }
         result(nil)
@@ -78,6 +82,27 @@ import AVFoundation
     }
     do { try engine.start() } catch { return }
     player.play()
+  }
+  // Background keepalive: silent looping playback keeps the app (and its
+  // WebSocket) alive in the background so incoming calls/SMS can alert.
+  // Costs some battery; user-toggleable in Settings, default ON.
+  private func startKeepalive() {
+    guard keepaliveEngine == nil, let format = format else { return }
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+    try? session.setActive(true)
+    let eng = AVAudioEngine(); let node = AVAudioPlayerNode()
+    eng.attach(node); eng.connect(node, to: eng.mainMixerNode, format: format)
+    guard let silent = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000) else { return }
+    silent.frameLength = 16000 // 1s of silence, looped
+    do { try eng.start() } catch { return }
+    node.scheduleBuffer(silent, at: nil, options: .loops, completionHandler: nil)
+    node.play()
+    keepaliveEngine = eng; keepalivePlayer = node
+  }
+  private func stopKeepalive() {
+    keepalivePlayer?.stop(); keepaliveEngine?.stop()
+    keepalivePlayer = nil; keepaliveEngine = nil
   }
   private func stopAudio() {
     engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()

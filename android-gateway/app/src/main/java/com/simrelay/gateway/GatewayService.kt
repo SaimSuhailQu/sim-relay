@@ -12,6 +12,7 @@ import org.java_websocket.client.WebSocketClient
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.handshake.ServerHandshake
 import org.java_websocket.server.WebSocketServer
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetSocketAddress
 import java.net.URI
@@ -24,6 +25,32 @@ class GatewayService : Service() {
         const val PORT = 8765
     }
     private val authed = ConcurrentHashMap<WebSocket, Boolean>()
+    // Multi-device: many clients paired at once (XS + 15 Pro + ...).
+    data class Device(val id: String, @Volatile var name: String, val transport: String,
+                      @Volatile var online: Boolean, @Volatile var lastSeen: Long, val conn: WebSocket?)
+    private val devices = ConcurrentHashMap<String, Device>()
+    private val connDevice = ConcurrentHashMap<WebSocket, String>()
+    @Volatile private var callOwnerId: String? = null
+    @Volatile private var callOwnerName: String = ""
+    fun deviceSummary(): String =
+        if (devices.isEmpty()) "No clients paired yet"
+        else devices.values.sortedBy { it.name }.joinToString("\n") {
+            "${if (it.online) "●" else "○"} ${it.name} (${it.transport})" }
+    private fun devicesJson(): JSONArray {
+        val arr = JSONArray()
+        devices.values.sortedBy { it.name }.forEach {
+            arr.put(JSONObject().put("id", it.id).put("name", it.name)
+                .put("transport", it.transport).put("online", it.online))
+        }
+        return arr
+    }
+    private fun registerDevice(id: String, name: String, transport: String, conn: WebSocket?) {
+        if (id.isBlank()) return
+        val cleanName = name.ifBlank { "iPhone" }
+        devices[id] = Device(id, cleanName, transport, true, System.currentTimeMillis(), conn)
+        if (conn != null) connDevice[conn] = id
+        broadcastStatus()
+    }
     private val nonces = ConcurrentHashMap<WebSocket, String>()
     private var server: WebSocketServer? = null
     private var relayClient: WebSocketClient? = null
@@ -56,9 +83,17 @@ class GatewayService : Service() {
                 val nonce = System.nanoTime().toString(); nonces[conn] = nonce
                 conn.send(msg("auth_challenge", "nonce" to nonce))
             }
-            override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) { authed.remove(conn); nonces.remove(conn) }
+            override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
+                authed.remove(conn); nonces.remove(conn)
+                connDevice.remove(conn)?.let { devices[it]?.online = false }
+                broadcastStatus()
+            }
             override fun onMessage(conn: WebSocket, message: String) = handleText({ conn.send(it) }, conn, message)
-            override fun onMessage(conn: WebSocket, message: ByteBuffer) { if (authed[conn] == true) audio?.play(message.array()) }
+            override fun onMessage(conn: WebSocket, message: ByteBuffer) {
+                // Uplink audio only from the call-owning device.
+                if (authed[conn] == true && (callOwnerId == null || connDevice[conn] == callOwnerId))
+                    audio?.play(message.array())
+            }
             override fun onError(conn: WebSocket?, ex: Exception) { }
             override fun onStart() { }
         }.apply { isReuseAddr = true; start() }
@@ -73,6 +108,7 @@ class GatewayService : Service() {
             override fun onMessage(message: ByteBuffer) { audio?.play(message.array()) }
             override fun onClose(code: Int, reason: String, remote: Boolean) {
                 relayAuthed = false
+                devices.values.filter { it.transport == "internet" }.forEach { it.online = false }
                 Handler(Looper.getMainLooper()).postDelayed({ if (instance != null) connectRelay() }, 5000)
             }
             override fun onError(ex: Exception) { }
@@ -83,11 +119,15 @@ class GatewayService : Service() {
         if (relayAuthed) try { relayClient?.send(text) } catch (e: Exception) { }
     }
     private fun broadcastAudio(frame: ByteArray) {
-        authed.keys.filter { authed[it] == true }.forEach { try { it.send(frame) } catch (e: Exception) { } }
+        // Downlink audio only to the call-owning device (local). Via internet
+        // relay every client receives the frame; non-owner clients ignore it.
+        authed.keys.filter { authed[it] == true && (callOwnerId == null || connDevice[it] == callOwnerId) }
+            .forEach { try { it.send(frame) } catch (e: Exception) { } }
         if (relayAuthed) try { relayClient?.send(frame) } catch (e: Exception) { }
     }
     fun broadcastStatus() = broadcast(msg("status", "sim" to simInfo(), "relay" to relayAuthed,
-        "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this)))
+        "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this),
+        "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName))
     private fun simInfo(): String = try {
         val tm = getSystemService(TelephonyManager::class.java)
         "${tm.networkOperatorName ?: "?"} · ${if (tm.simState == TelephonyManager.SIM_STATE_READY) "SIM ready" else "SIM state ${tm.simState}"}"
@@ -96,22 +136,36 @@ class GatewayService : Service() {
     // ---------- commands ----------
     private fun handleText(reply: (String) -> Unit, conn: WebSocket?, text: String, viaRelay: Boolean = false) {
         val o = try { JSONObject(text) } catch (e: Exception) { return }
+        val deviceId = o.optString("deviceId")
+        val deviceName = o.optString("deviceName")
         when (o.optString("type")) {
             "auth" -> {
-                if (viaRelay) { reply(msg("auth_ok")); broadcastStatus(); return }
+                if (viaRelay) {
+                    registerDevice(deviceId, deviceName, "internet", null)
+                    reply(msg("auth_ok")); broadcastStatus(); return
+                }
                 val nonce = conn?.let { nonces[it] } ?: ""
                 val expected = sha256(Prefs.pairingCode(this) + ":" + nonce)
                 if (o.optString("token") == expected && conn != null) {
-                    authed[conn] = true; reply(msg("auth_ok")); broadcastStatus()
+                    authed[conn] = true
+                    registerDevice(deviceId, deviceName, "local", conn)
+                    reply(msg("auth_ok")); broadcastStatus()
                 } else reply(msg("auth_fail"))
+            }
+            "hello" -> {
+                if (!viaRelay && conn != null && authed[conn] != true) { reply(msg("auth_fail")); return }
+                registerDevice(deviceId, deviceName, if (viaRelay) "internet" else "local", conn)
+                reply(msg("auth_ok")); broadcastStatus()
             }
             else -> {
                 if (!viaRelay && conn != null && authed[conn] != true) { reply(msg("auth_fail")); return }
-                handleCommand(reply, o)
+                if (deviceId.isNotBlank())
+                    registerDevice(deviceId, deviceName, if (viaRelay) "internet" else "local", conn)
+                handleCommand(reply, o, deviceId, deviceName)
             }
         }
     }
-    private fun handleCommand(reply: (String) -> Unit, o: JSONObject) {
+    private fun handleCommand(reply: (String) -> Unit, o: JSONObject, deviceId: String = "", deviceName: String = "") {
         when (o.optString("type")) {
             "ping" -> reply(msg("pong"))
             "get_status" -> broadcastStatus()
@@ -119,9 +173,10 @@ class GatewayService : Service() {
             "get_call_log" -> reply(msg("call_log", "items" to DataProviders.callLog(this)))
             "get_sms" -> reply(msg("sms_list", "items" to DataProviders.smsThreads(this)))
             "send_sms" -> sendSms(o.optString("to"), o.optString("body"), o.optString("id"))
-            "dial" -> dial(o.optString("number"))
-            "answer" -> answer()
-            "reject", "hangup" -> endCall()
+            "dial" -> dial(o.optString("number"), deviceId, deviceName, reply)
+            "answer" -> answer(deviceId, deviceName, reply)
+            "reject" -> reject(deviceId)
+            "hangup" -> hangup(deviceId, reply)
             "dtmf" -> dtmf(o.optString("digit"))
             "audio_start" -> startAudio()
             "audio_stop" -> { audio?.stop(); broadcastStatus() }
@@ -151,17 +206,46 @@ class GatewayService : Service() {
             broadcast(msg("sms_status", "id" to id, "status" to "queued"))
         } catch (e: Exception) { broadcast(msg("sms_status", "id" to id, "status" to "failed: ${e.message}")) }
     }
-    private fun dial(number: String) {
+    private fun claimCall(deviceId: String, deviceName: String): Boolean {
+        if (callOwnerId == null || callOwnerId == deviceId || deviceId.isBlank()) {
+            if (deviceId.isNotBlank()) { callOwnerId = deviceId; callOwnerName = deviceName.ifBlank { "iPhone" } }
+            return true
+        }
+        return false
+    }
+    private fun dial(number: String, deviceId: String, deviceName: String, reply: (String) -> Unit) {
         if (number.isBlank()) return
+        if (lastCallState != TelephonyManager.CALL_STATE_IDLE && !claimCall(deviceId, deviceName)) {
+            reply(msg("call_state", "state" to "answered_elsewhere", "number" to ringingNumber,
+                "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName)); return
+        }
+        claimCall(deviceId, deviceName)
         try {
             startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             broadcast(msg("call_state", "state" to "dialing", "number" to number,
-                "name" to DataProviders.contactName(this, number)))
+                "name" to DataProviders.contactName(this, number),
+                "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
         } catch (e: Exception) { broadcast(msg("error", "message" to "Dial failed: ${e.message}")) }
     }
-    private fun answer() {
+    private fun answer(deviceId: String, deviceName: String, reply: (String) -> Unit) {
+        // First answer wins; other clients are told it was answered elsewhere.
+        if (!claimCall(deviceId, deviceName)) {
+            reply(msg("call_state", "state" to "answered_elsewhere", "number" to ringingNumber,
+                "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
+            return
+        }
         try { getSystemService(TelecomManager::class.java).acceptRingingCall() }
         catch (e: Exception) { broadcast(msg("error", "message" to "Answer failed: ${e.message}")) }
+    }
+    private fun reject(deviceId: String) {
+        // Any ringing client may reject; first tap wins.
+        if (lastCallState == TelephonyManager.CALL_STATE_RINGING) endCall()
+    }
+    private fun hangup(deviceId: String, reply: (String) -> Unit) {
+        if (callOwnerId != null && deviceId.isNotBlank() && callOwnerId != deviceId) {
+            reply(msg("error", "message" to "Call is on $callOwnerName")); return
+        }
+        endCall()
     }
     private fun endCall() {
         try { @Suppress("DEPRECATION") getSystemService(TelecomManager::class.java).endCall() }
@@ -186,17 +270,23 @@ class GatewayService : Service() {
                 if (!number.isNullOrBlank()) ringingNumber = number
                 val name = DataProviders.contactName(this@GatewayService, ringingNumber)
                 when (state) {
-                    TelephonyManager.CALL_STATE_RINGING ->
-                        broadcast(msg("call_state", "state" to "ringing", "number" to ringingNumber, "name" to name))
+                    TelephonyManager.CALL_STATE_RINGING -> {
+                        callOwnerId = null; callOwnerName = ""
+                        broadcast(msg("call_state", "state" to "ringing", "number" to ringingNumber, "name" to name,
+                            "ownerId" to "", "ownerName" to ""))
+                    }
                     TelephonyManager.CALL_STATE_OFFHOOK -> {
-                        broadcast(msg("call_state", "state" to "active", "number" to ringingNumber, "name" to name))
+                        broadcast(msg("call_state", "state" to "active", "number" to ringingNumber, "name" to name,
+                            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
                         startAudio()
                     }
                     TelephonyManager.CALL_STATE_IDLE -> {
                         val missed = lastCallState == TelephonyManager.CALL_STATE_RINGING
                         broadcast(msg("call_state", "state" to if (missed) "missed" else "ended",
-                            "number" to ringingNumber, "name" to name))
-                        audio?.stop(); ringingNumber = ""
+                            "number" to ringingNumber, "name" to name,
+                            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
+                        audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
+                        broadcastStatus()
                     }
                 }
                 lastCallState = state

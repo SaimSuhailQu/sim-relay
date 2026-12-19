@@ -14,6 +14,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 
 class MainActivity : Activity() {
     private lateinit var status: TextView
+    private lateinit var devicesView: TextView
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
         val perms = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
@@ -34,6 +35,9 @@ class MainActivity : Activity() {
         qr.setImageBitmap(qrBitmap("simrelay://pair?code=$code&host=$ip&port=${GatewayService.PORT}", 560))
         root.addView(qr, LinearLayout.LayoutParams(560, 560).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
+        root.addView(tv("Connected devices", 16f))
+        devicesView = tv("No clients paired yet", 14f, "#9A9AA5"); root.addView(devicesView)
+        root.addView(Button(this).apply { text = "Refresh device list"; setOnClickListener { refreshDevices() } })
         val relayInput = EditText(this).apply { hint = "Internet relay URL (wss://…) — optional"
             setText(Prefs.relayUrl(this@MainActivity)); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
         root.addView(relayInput)
@@ -52,7 +56,10 @@ class MainActivity : Activity() {
         startGateway()
     }
     override fun onResume() { super.onResume()
-        status.text = if (GatewayService.instance != null) "Gateway running" else "Gateway starting…" }
+        status.text = if (GatewayService.instance != null) "Gateway running" else "Gateway starting…"
+        refreshDevices() }
+    private fun refreshDevices() {
+        devicesView.text = GatewayService.instance?.deviceSummary() ?: "Gateway starting…" }
     private fun startGateway() { startForegroundService(Intent(this, GatewayService::class.java)) }
     private fun localIp(): String = try {
         val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
