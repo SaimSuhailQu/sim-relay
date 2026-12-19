@@ -76,12 +76,23 @@ class GlassCard extends StatelessWidget {
 /// SSmart POS pill / floating bars.
 class Frosted extends StatelessWidget {
   final Widget child;
-  const Frosted({super.key, required this.child});
+  final BorderRadius borderRadius;
+  const Frosted({super.key, required this.child,
+      this.borderRadius = const BorderRadius.all(Radius.circular(14))});
   @override
-  Widget build(BuildContext context) => ClipRect(child: BackdropFilter(
-      filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-      child: Container(color: graphiteCard.withOpacity(floatingAlpha), child: child)));
+  Widget build(BuildContext context) => RepaintBoundary(child: ClipRRect(
+      borderRadius: borderRadius,
+      child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: Container(
+              color: graphiteCard.withOpacity(floatingAlpha), child: child))));
 }
+
+/// Clearance reserved under page content for the floating status pill:
+/// 48px pill + 10px top gap + 10px bottom gap. Content lives above
+/// this strip in layout flow (like SSmart POS dock clearance), so the
+/// pill can never cover the keypad, call buttons or a list's last row.
+const double kPillClearance = 68.0;
 
 
 void main() => runApp(const App());
@@ -118,6 +129,7 @@ class Relay {
   Timer? _pingTimer, _authTimer, _retryTimer;
   int _connGen = 0;
   String callState = 'idle', callNumber = '', callName = '';
+  DateTime? callStartedAt; // set when call goes active, for pill duration
   String deviceId = '', deviceName = 'iPhone', callOwnerId = '', callOwnerName = '';
   List<dynamic> devices = <dynamic>[];
   bool? defaultDialer;
@@ -356,7 +368,10 @@ class Relay {
       case 'sms_status':
         smsStatus['${o['id']}'] = '${o['status']}'; break;
       case 'call_state':
-        callState = '${o['state']}'; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
+        callState = '${o['state']}';
+        if (callState == 'active') callStartedAt ??= DateTime.now();
+        if (callState == 'ended' || callState == 'missed' ||
+            callState == 'idle') callStartedAt = null; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
         callOwnerId = '${o['ownerId'] ?? ''}'; callOwnerName = '${o['ownerName'] ?? ''}';
         if (callState == 'ringing') notify('Incoming call', callName.isNotEmpty ? callName : callNumber);
         if (callState == 'active' && isCallOwner) startAudio();
@@ -425,6 +440,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   int tab = 3; // Keypad, like iOS Phone (Favourites first)
   String dial = '', search = '', smsSearch = '';
   bool speaker = true;
+  bool callMinimized = false; // call screen tucked away, pill shows call
+  Timer? _tick;
   List<String> favourites = <String>[]; // 'name|number', persisted
   bool isFavourite(String number) =>
       favourites.any((f) => f.split('|').last == number);
@@ -442,7 +459,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    relay.onChange = () { if (mounted) setState(() {}); };
+    relay.onChange = () {
+      if (!['ringing', 'active', 'dialing'].contains(relay.callState)) {
+        callMinimized = false;
+      }
+      if (mounted) setState(() {});
+    };
+    // 1s tick so the floating pill call duration stays live.
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && relay.callState == 'active') setState(() {});
+    });
     relay.diag('App started');
     WidgetsBinding.instance.addObserver(this);
     SharedPreferences.getInstance().then((p) {
@@ -454,7 +480,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     });
   }
   @override
-  void dispose() { WidgetsBinding.instance.removeObserver(this); super.dispose(); }
+  void dispose() { _tick?.cancel(); WidgetsBinding.instance.removeObserver(this); super.dispose(); }
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && !relay.connected) relay.connect();
@@ -476,21 +502,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               IconButton(icon: const Icon(Icons.refresh, color: dim),
                   onPressed: () { relay.connect(); }),
             ])),
-          // Frosted status pill — blur + transparency over the waves.
-          Padding(padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: ClipRRect(borderRadius: BorderRadius.circular(20),
-              child: Frosted(child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: cardBorder)),
-                child: Row(mainAxisSize: MainAxisSize.min, children: [
-                  Icon(Icons.circle, size: 9, color: relay.authed ? green : red),
-                  const SizedBox(width: 8),
-                  Flexible(child: Text(
-                      '${relay.status}${relay.sim.isNotEmpty ? ' · ${relay.sim}' : ''}',
-                      style: const TextStyle(color: ink, fontSize: 13),
-                      overflow: TextOverflow.ellipsis)),
-                ]))))),
           if (relay.missedNumber.isNotEmpty && !inCall)
             Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: GlassCard(margin: EdgeInsets.zero,
@@ -528,34 +539,53 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   child: Text('Call answered on ${relay.callOwnerName.isEmpty ? 'another device' : relay.callOwnerName}',
                       style: const TextStyle(color: teal))))),
           Expanded(child: [favouritesTab(), recents(), contactsTab(), dialer(), messages(), settings()][tab]),
+          // Reserved strip: content ends here, pill floats over the
+          // waves in this space — nothing tappable hides behind it.
+          const SizedBox(height: kPillClearance),
         ])),
-        if (inCall) callOverlay(),
+        floatingPill(inCall),
+        if (inCall && (!callMinimized || relay.callState == 'ringing'))
+          callOverlay(),
       ]),
+      // Floating pill dock, SSmart POS geometry: transparent outer,
+      // 16pt side margins, 10 top / 14 bottom, capsule radius 999,
+      // frosted blur sigma 12 at floatingAlpha 0.50, hairline
+      // cardBorderHi, always visible, no collapse. In layout flow as
+      // bottomNavigationBar so content can never hide behind it.
       // iOS Phone tab order, Messages in place of Voicemail, Settings last.
-      bottomNavigationBar: Frosted(child: Container(
-        decoration: const BoxDecoration(border: Border(
-            top: BorderSide(color: cardBorder))),
-        child: SafeArea(top: false, child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceAround,
-          children: [
-            _tabItem(0, Icons.star_outline, 'Favourites'),
-            _tabItem(1, Icons.schedule, 'Recents'),
-            _tabItem(2, Icons.person_outline, 'Contacts'),
-            _tabItem(3, Icons.dialpad, 'Keypad'),
-            _tabItem(4, Icons.chat_bubble_outline, 'Messages',
-                badge: relay.unreadSms),
-            _tabItem(5, Icons.settings_outlined, 'Settings'),
-          ])))),
+      bottomNavigationBar: SafeArea(top: false, bottom: false,
+        child: Padding(padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+          child: Frosted(borderRadius: BorderRadius.circular(999),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              decoration: BoxDecoration(
+                  color: graphiteCard.withOpacity(floatingAlpha),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: cardBorderHi)),
+              child: Row(children: [
+                _tabItem(0, Icons.star_outline, 'Favourites'),
+                _tabItem(1, Icons.schedule, 'Recents'),
+                _tabItem(2, Icons.person_outline, 'Contacts'),
+                _tabItem(3, Icons.dialpad, 'Keypad'),
+                _tabItem(4, Icons.chat_bubble_outline, 'Messages',
+                    badge: relay.unreadSms),
+                _tabItem(5, Icons.settings_outlined, 'Settings'),
+              ]))))),
     );
   }
 
   Widget _tabItem(int i, IconData icon, String label, {int badge = 0}) {
     final sel = tab == i;
-    return InkWell(onTap: () => setState(() {
+    return Expanded(child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: () => setState(() {
           tab = i;
           if (i == 4) relay.unreadSms = 0; // opening Messages clears badge
         }),
-      child: Padding(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+      child: Container(height: 48, alignment: Alignment.center,
+        decoration: BoxDecoration(
+            color: sel ? platinum.withOpacity(0.20) : Colors.transparent,
+            borderRadius: BorderRadius.circular(999)),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Stack(clipBehavior: Clip.none, children: [
             Icon(icon, size: 25, color: sel ? platinum : dim2),
@@ -568,16 +598,89 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     fontSize: 10, fontWeight: FontWeight.w800)))),
           ]),
           const SizedBox(height: 2),
-          Text(label, style: TextStyle(fontSize: 10,
+          Text(label, style: TextStyle(fontSize: 9,
               color: sel ? platinum : dim2,
               fontWeight: sel ? FontWeight.w700 : FontWeight.w500)),
-        ])));
+        ]))));
+  }
+
+  String _callDuration() {
+    final t = relay.callStartedAt;
+    if (t == null) return '';
+    final d = DateTime.now().difference(t);
+    final m = d.inMinutes.toString().padLeft(2, '0');
+    final sec = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return d.inHours > 0 ? '${d.inHours}:$m:$sec' : '$m:$sec';
+  }
+
+  /// Floating status pill, SSmart POS style: capsule radius 999,
+  /// frosted blur sigma 12, floatingAlpha 0.50 graphite, hairline
+  /// cardBorderHi, 16pt side margins, always visible, no collapse.
+  /// Idle: connection state/path + S8 battery, tap opens Settings
+  /// (status/health). In call (screen minimised): caller + live
+  /// duration, tap returns to the call screen. It floats in the
+  /// reserved clearance strip above the tab dock, so it never
+  /// covers the keypad or call buttons.
+  Widget floatingPill(bool inCall) {
+    final who = relay.callName.isNotEmpty ? relay.callName : relay.callNumber;
+    final String text;
+    final IconData icon;
+    final Color dot;
+    if (inCall) {
+      final dur = _callDuration();
+      text = relay.callState == 'ringing'
+          ? 'Incoming · $who'
+          : '$who${dur.isNotEmpty ? ' · $dur' : ''} · tap to return';
+      icon = Icons.call;
+      dot = green;
+    } else if (relay.authed) {
+      text = '${relay.activePath}'
+          '${relay.battery >= 0 ? ' · S8 ${relay.battery}%${relay.charging ? ' charging' : ''}' : ''}'
+          '${relay.rttMs != null ? ' · ${relay.rttMs} ms' : ''}';
+      icon = relay.activePath == 'Internet relay' ? Icons.cloud_outlined : Icons.wifi;
+      dot = green;
+    } else {
+      text = relay.status;
+      icon = Icons.link_off;
+      dot = red;
+    }
+    return Positioned(left: 16, right: 16, bottom: 10,
+      child: Frosted(borderRadius: BorderRadius.circular(999),
+        child: Material(color: Colors.transparent,
+          child: InkWell(borderRadius: BorderRadius.circular(999),
+            onTap: () => setState(() {
+              if (inCall) { callMinimized = false; } else { tab = 5; }
+            }),
+            child: Container(height: 48,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              decoration: BoxDecoration(
+                  color: graphiteCard.withOpacity(floatingAlpha),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: inCall ? green.withOpacity(0.55) : cardBorderHi)),
+              child: Row(children: [
+                Icon(Icons.circle, size: 9, color: dot),
+                const SizedBox(width: 9),
+                Icon(icon, size: 17, color: inCall ? green : platinum),
+                const SizedBox(width: 8),
+                Expanded(child: Text(text,
+                    style: TextStyle(color: ink, fontSize: 13,
+                        fontWeight: inCall ? FontWeight.w700 : FontWeight.w600),
+                    overflow: TextOverflow.ellipsis)),
+                Icon(inCall ? Icons.keyboard_arrow_up : Icons.chevron_right,
+                    size: 18, color: dim),
+              ]))))));
   }
 
   Widget callOverlay() => Positioned.fill(child: Stack(children: [
         const Positioned.fill(child: AsciiWaves()),
         Container(color: bg.withOpacity(0.72),
-          child: SafeArea(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          child: SafeArea(child: Stack(children: [
+            if (relay.callState != 'ringing')
+              Positioned(top: 4, right: 12, child: IconButton(
+                tooltip: 'Minimise — call stays in the floating pill',
+                icon: const Icon(Icons.keyboard_arrow_down, color: platinum, size: 30),
+                onPressed: () => setState(() => callMinimized = true))),
+            Column(mainAxisAlignment: MainAxisAlignment.center, children: [
             Text(relay.callState == 'ringing' ? 'Incoming call' : relay.callState,
                 style: const TextStyle(color: dim, fontSize: 16)),
             const SizedBox(height: 12),
@@ -645,6 +748,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             const Padding(padding: EdgeInsets.only(top: 8),
                 child: Text('Earpiece reduces echo; Speaker is louder.',
                     style: TextStyle(color: dim2, fontSize: 12))),
+            ]),
           ]))),
       ]));
 

@@ -108,6 +108,14 @@ class GatewayService : Service() {
     private val connDevice = ConcurrentHashMap<WebSocket, String>()
     @Volatile private var callOwnerId: String? = null
     @Volatile private var callOwnerName: String = ""
+    // One-line summary for the floating status pill on the gateway screen.
+    fun pillSummary(): String {
+        val online = devices.values.count { it.online }
+        val call = callStatusLine()
+        return if (callStateName() != "idle") "● $call"
+            else "● Gateway running · $online client${if (online == 1) "" else "s"} online" +
+                if (relayAuthed) " · internet relay" else " · Wi-Fi"
+    }
     fun deviceSummary(): String =
         if (devices.isEmpty()) "No clients paired yet"
         else devices.values.sortedBy { it.name }.joinToString("\n") {

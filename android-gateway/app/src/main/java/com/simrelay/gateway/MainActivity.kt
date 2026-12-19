@@ -31,6 +31,8 @@ class MainActivity : Activity() {
     private lateinit var pinBtn: Button
     private lateinit var blockListView: TextView
     private lateinit var qrView: ImageView
+    private lateinit var pillView: TextView
+    private lateinit var scrollView: ScrollView
     private var lastQrPayload = ""
     private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
@@ -61,7 +63,7 @@ class MainActivity : Activity() {
             }
             return sb.toString()
         }
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 64, 48, 48) }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 64, 48, 300) } // bottom clearance: last row never hides behind floating pill
         fun tv(t: String, size: Float, color: String = "#F5F5F4") = TextView(this).apply {
             text = t; textSize = size; setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER }
         root.addView(tv("SIM Relay Gateway", 26f))
@@ -190,7 +192,34 @@ class MainActivity : Activity() {
             textSize = 9f; setLineSpacing(0f, 1.15f)
             setTextColor(Color.argb(46, 0xA0, 0xA0, 0xAF)) },
             FrameLayout.LayoutParams(-1, -1))
-        frame.addView(ScrollView(this).apply { addView(root) })
+        scrollView = ScrollView(this).apply { addView(root) }
+        frame.addView(scrollView)
+        // Floating status pill, SSmart POS style: capsule, translucent
+        // graphite (floatingAlpha 0.50), hairline border, always
+        // visible over the page. Android has no cheap backdrop blur
+        // for a plain View on API 28, so translucency carries the look;
+        // the waves show through. Tap scrolls to status/call section;
+        // it never answers/ends a call (control lock stays intact).
+        pillView = TextView(this).apply {
+            text = "● Gateway starting…"; textSize = 14f
+            setTextColor(Color.parseColor("#F5F5F4")); gravity = Gravity.CENTER
+            setPadding(56, 30, 56, 30); maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.argb(128, 0x17, 0x17, 0x1A),
+                           Color.argb(128, 0x10, 0x10, 0x12))).apply {
+                cornerRadius = 999f; setStroke(2, Color.argb(40, 255, 255, 255)) }
+            setOnClickListener {
+                val svc = GatewayService.instance
+                val target = if (svc != null && svc.callStateName() != "idle")
+                    callView.top else 0
+                scrollView.smoothScrollTo(0, target)
+                refreshCall()
+            }
+        }
+        frame.addView(pillView, FrameLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            setMargins(48, 0, 48, 42) })
         setContentView(frame)
         startGateway()
     }
@@ -326,6 +355,18 @@ class MainActivity : Activity() {
         }
         callView.text = GatewayService.instance?.callControlSummary()
             ?: "Gateway starting…"
+        if (::pillView.isInitialized) {
+            val batt = try {
+                val i = registerReceiver(null,
+                    IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                val lvl = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                if (lvl >= 0 && scale > 0) lvl * 100 / scale else -1
+            } catch (e: Exception) { -1 }
+            pillView.text = (GatewayService.instance?.pillSummary()
+                ?: "● Gateway starting…") +
+                if (batt >= 0) " · $batt%" else ""
+        }
         val log = synchronized(GatewayService.diagLog) { GatewayService.diagLog.take(12) }
         diagView.text = if (log.isEmpty()) "No call commands yet" else log.joinToString("\n")
     }

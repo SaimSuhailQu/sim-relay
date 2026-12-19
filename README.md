@@ -39,6 +39,16 @@ incoming call alert, answer/reject, outgoing dial, hangup, DTMF, call log, misse
 two-way call audio (16 kHz PCM) · contacts sync/search · same-Wi-Fi and internet relay modes ·
 gateway foreground service, boot restart, SIM/network status · iPhone local notifications.
 
+## Floating pill (v1.3.1)
+SSmart POS-style floating pill in the iPhone client: capsule, frosted blur, translucent
+Noir Graphite over the ASCII waves, always visible above the tab dock (also now a floating
+pill dock). Idle it shows connection path (Same Wi-Fi / Internet relay), S8 battery and
+latency — tap opens Settings/status. During a call, minimise the call screen with the
+chevron and the pill shows caller + live duration — tap it to return to the call screen.
+Content reserves clearance above the pill, so it never covers the keypad or call buttons.
+The S8 gateway has an equivalent in-app floating status pill (clients online, path, battery,
+call status; tap scrolls to status/call section — it never answers/ends, lock intact).
+
 ## Honest limits
 - Call-audio capture depends on the S8 audio HAL. If silent, switch gateway audio mode to
   Acoustic (speaker+mic) in iPhone Settings and keep the S8 nearby. Device test decides.
