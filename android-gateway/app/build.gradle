@@ -1,7 +1,21 @@
 plugins{id 'com.android.application'; id 'org.jetbrains.kotlin.android'}
 android{namespace 'com.simrelay.gateway'; compileSdk 34
- defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 5; versionName '1.1.1'}
- buildTypes{release{minifyEnabled false}}
+ defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 6; versionName '1.1.2'}
+ signingConfigs{release{
+   // Keystore comes from CI secrets (see .github/workflows/build.yml).
+   // v1+v2 signing: Android 9 (Galaxy S8) sideload must verify.
+   def ksPath = System.getenv('SIM_RELAY_KEYSTORE_PATH')
+   if (ksPath) {
+     storeFile file(ksPath)
+     storeType 'PKCS12'
+     storePassword System.getenv('SIM_RELAY_KEYSTORE_PASSWORD')
+     keyAlias System.getenv('SIM_RELAY_KEY_ALIAS') ?: 'simrelay'
+     keyPassword System.getenv('SIM_RELAY_KEYSTORE_PASSWORD')
+   }
+   enableV1Signing true
+   enableV2Signing true
+ }}
+ buildTypes{release{minifyEnabled false; signingConfig signingConfigs.release}}
  lint{abortOnError false; checkReleaseBuilds false}
  compileOptions{sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17}
  kotlinOptions{jvmTarget='17'}}
