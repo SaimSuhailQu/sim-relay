@@ -11,16 +11,25 @@
       "bundleIdentifier": "com.simrelay.simRelayClient",
       "developerName": "Saim Suhail",
       "subtitle": "Your SIM number on a non-PTA iPhone",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "SIM Relay v1.0.0 — first release. Pair with the Android gateway app on the SIM phone (Galaxy S8) by code: SMS both ways incl. OTPs, incoming call answer/reject, outgoing dial, DTMF, call log, contacts, two-way call audio, same-Wi-Fi and internet relay modes. Call-audio capture depends on the gateway phone; acoustic mode is the fallback if silent.",
-      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.0.0/sim-relay-client.ipa",
+      "versionDescription": "SIM Relay v1.1.0 \u2014 fixes the iOS launch crash and missing app icon. Multi-device: pair iPhone XS + 15 Pro to one gateway at once; incoming calls ring all, first answer wins, SMS/OTPs sync to all, audio only on the answering device, device list in Settings. Background keepalive (default ON) alerts incoming calls/SMS while backgrounded \u2014 do not force-quit the app.",
+      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.0/sim-relay-client.ipa",
       "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
       "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
       "tintColor": "3CDC78",
-      "size": 6841318,
+      "size": 6956168,
       "minOSVersion": "13.0",
       "versions": [
+        {
+          "version": "1.1.0",
+          "buildVersion": "4",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.0/sim-relay-client.ipa",
+          "size": 6956168,
+          "minOSVersion": "13.0",
+          "localizedDescription": "SIM Relay v1.1.0 \u2014 fixes the iOS launch crash and missing app icon. Multi-device: pair iPhone XS + 15 Pro to one gateway at once; incoming calls ring all, first answer wins, SMS/OTPs sync to all, audio only on the answering device, device list in Settings. Background keepalive (default ON) alerts incoming calls/SMS while backgrounded \u2014 do not force-quit the app."
+        },
         {
           "version": "1.0.0",
           "buildVersion": "1",
@@ -28,16 +37,25 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.0.0/sim-relay-client.ipa",
           "size": 6841318,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.0.0 — first release. Pair with the Android gateway app on the SIM phone (Galaxy S8) by code: SMS both ways incl. OTPs, incoming call answer/reject, outgoing dial, DTMF, call log, contacts, two-way call audio, same-Wi-Fi and internet relay modes."
+          "localizedDescription": "SIM Relay v1.0.0 \u2014 first release. Pair with the Android gateway app on the SIM phone (Galaxy S8) by code: SMS both ways incl. OTPs, incoming call answer/reject, outgoing dial, DTMF, call log, contacts, two-way call audio, same-Wi-Fi and internet relay modes."
         }
       ]
     }
   ],
   "news": [
     {
+      "title": "SIM Relay v1.1.0 Released!",
+      "identifier": "release-v1.1.0",
+      "caption": "Launch crash + icon fixed. Multi-device: XS and 15 Pro paired at once, ring all, first answer wins. Background keepalive for incoming alerts \u2014 do not force-quit the app.",
+      "date": "2026-12-19",
+      "tintColor": "3CDC78",
+      "appID": "com.simrelay.simRelayClient",
+      "notify": true
+    },
+    {
       "title": "SIM Relay v1.0.0 Released!",
       "identifier": "release-v1.0.0",
-      "caption": "SIM Relay v1.0.0 — use your SIM number on a non-PTA iPhone through the Galaxy S8 holding the SIM: calls, SMS incl. OTPs, contacts, call log, same-Wi-Fi and internet relay modes. Install the gateway APK on the S8 first, then pair by code.",
+      "caption": "SIM Relay v1.0.0 \u2014 use your SIM number on a non-PTA iPhone through the Galaxy S8 holding the SIM: calls, SMS incl. OTPs, contacts, call log, same-Wi-Fi and internet relay modes. Install the gateway APK on the S8 first, then pair by code.",
       "date": "2026-12-19",
       "tintColor": "3CDC78",
       "appID": "com.simrelay.simRelayClient",
