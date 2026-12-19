@@ -167,6 +167,14 @@ class MainActivity : Activity() {
             text = "Open app settings (permissions)"; setOnClickListener {
                 try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Send test ring to iPhones"
+            setOnClickListener {
+                val svc = GatewayService.instance
+                if (svc == null) { startGateway(); Toast.makeText(this@MainActivity, "Gateway starting — tap again in a few seconds", Toast.LENGTH_LONG).show() }
+                else { svc.sendTestRing(); Toast.makeText(this@MainActivity, "Test ring sent — iPhone should ring 'Test ring'", Toast.LENGTH_LONG).show() }
+                refreshCall() } })
+        root.addView(tv("Test ring isolates the fault: if the iPhone rings, transport is fine and only SIM-call detection/default-phone-app needs fixing; if it does not ring, the connection/path is the problem.", 13f, "#8E8E93"))
         root.addView(tv("Diagnostics (call commands)", 16f))
         diagView = tv("No call commands yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
         root.addView(diagView)
@@ -230,6 +238,14 @@ class MainActivity : Activity() {
         val h = Handler(Looper.getMainLooper())
         h.postDelayed(object : Runnable { override fun run() {
             if (!isFinishing) { refreshCall(); h.postDelayed(this, 1000) } } }, 1000) }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // Listener registered before READ_PHONE_STATE was granted may
+        // never deliver — re-register now that permissions settled.
+        GatewayService.instance?.refreshCallListener()
+        GatewayService.instance?.diag("Permissions settled — call listener re-registered")
+        refreshCall()
+    }
     override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); setIntent(intent); refreshCall() }
     private fun revertSwitch() {
         updatingSwitch = true

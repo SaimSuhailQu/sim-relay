@@ -29,6 +29,7 @@ class GatewayService : Service() {
         // Diagnostics: every call command + result, shown on the gateway
         // screen and broadcast to clients (Settings -> Diagnostics log).
         val diagLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+        @Volatile var pendingPhoneState: Pair<String,String>? = null
     }
     fun diag(text: String) {
         val line = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
@@ -69,6 +70,10 @@ class GatewayService : Service() {
         "${lockSummary()}\n" +
         "Default phone app: ${if (isDefaultDialer()) "YES — answer/end enabled" else "NO — tap the button below"}\n" +
         "Answer permission: ${if (hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)) "granted" else "NOT granted"}\n" +
+        "Phone-state permission: ${if (hasPerm(Manifest.permission.READ_PHONE_STATE)) "granted" else "NOT granted — incoming detection crippled"}\n" +
+        "Call-log permission: ${if (hasPerm(Manifest.permission.READ_CALL_LOG)) "granted" else "NOT granted"}\n" +
+        "Incoming detection: listener ${if (phoneListener != null) "registered" else "NOT registered"} · broadcast receiver on · telecom ${if (CallService.instance != null) "bound" else "not bound (needs default phone app)"}\n" +
+        "Clients online: ${devices.values.count { it.online }} · paths: Wi-Fi server on${if (relayAuthed) " + internet relay" else ""}\n" +
         "Call state: ${callStateName()}${if (ringingNumber.isNotBlank()) " · $ringingNumber" else ""}"
     fun callStateName(): String = when {
         CallService.currentCall != null -> CallService.stateName(CallService.currentCall!!.state)
@@ -83,16 +88,24 @@ class GatewayService : Service() {
     @Volatile private var lastEmittedState = "idle"
     @Volatile private var wasRinging = false
     @Volatile private var wasActive = false
+    @Volatile private var lastEmitAt = 0L
+    @Volatile var testCallActive = false
     fun emitCallState(state: String, source: String) {
         val terminal = state == "ended" || state == "missed"
-        if (state == lastEmittedState && !terminal) return // dedupe sources
+        // Dedupe duplicate sources, but never let a stuck state swallow a
+        // NEW ringing call: re-emit ringing if number changed or >90s old.
+        if (state == lastEmittedState && !terminal) {
+            val stale = System.currentTimeMillis() - lastEmitAt > 90_000
+            if (!(state == "ringing" && stale)) return
+            diag("Ringing re-emitted (previous ringing state was stale)")
+        }
         if (terminal && (lastEmittedState == "ended" || lastEmittedState == "missed" ||
                 lastEmittedState == "idle")) return
         val prev = lastEmittedState
-        lastEmittedState = state
+        lastEmittedState = state; lastEmitAt = System.currentTimeMillis()
         if (state == "ringing") { wasRinging = true; if (prev != "active") { callOwnerId = null; callOwnerName = "" } }
         if (state == "active") wasActive = true
-        val name = DataProviders.contactName(this, ringingNumber)
+        val name = if (ringingNumber == "TEST") "Test ring" else DataProviders.contactName(this, ringingNumber)
         diag("Call state $prev -> $state ($source)${if (ringingNumber.isNotBlank()) " $ringingNumber" else ""}")
         broadcast(msg("call_state", "state" to state, "number" to ringingNumber, "name" to name,
             "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
@@ -228,6 +241,8 @@ class GatewayService : Service() {
             }
         }, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         startLocalServer(); connectRelay(); listenCalls()
+        diag("Gateway started · defaultDialer=${isDefaultDialer()} readPhoneState=${hasPerm(Manifest.permission.READ_PHONE_STATE)} answer=${hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)}")
+        pendingPhoneState?.let { pendingPhoneState = null; onPhoneStateBroadcast(it.first, it.second) }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
     override fun onDestroy() { instance = null; try { server?.stop() } catch (e: Exception) {}; relayClient?.close(); wakeLock?.release(); super.onDestroy() }
@@ -360,7 +375,7 @@ class GatewayService : Service() {
     }
     private fun handleCommand(reply: (String) -> Unit, o: JSONObject, deviceId: String = "", deviceName: String = "") {
         when (o.optString("type")) {
-            "ping" -> reply(msg("pong"))
+            "ping" -> { reply(msg("pong")); broadcastStatus() }
             "get_status" -> { broadcastStatus(); sendCallSnapshot(reply) }
             "get_contacts" -> reply(msg("contacts", "items" to DataProviders.contacts(this)))
             "get_call_log" -> reply(msg("call_log", "items" to DataProviders.callLog(this)))
@@ -374,6 +389,7 @@ class GatewayService : Service() {
             "audio_start" -> startAudio()
             "audio_stop" -> { audio?.stop(); broadcastStatus() }
             "set_audio_mode" -> { Prefs.setAudioMode(this, o.optString("mode", "voicecall")); broadcastStatus() }
+            "test_ring" -> sendTestRing()
             "reject_waiting" -> {
                 if (CallService.instance?.rejectWaiting() == true) diag("Waiting call rejected from iPhone")
                 else diag("Reject waiting: no waiting call")
@@ -440,7 +456,27 @@ class GatewayService : Service() {
             emitCallState("dialing", "dial-command")
         } catch (e: Exception) { broadcast(msg("error", "message" to "Dial failed: ${e.message}")) }
     }
+    /** Self-test: fake incoming ring to every client, isolating
+     *  transport+client from SIM detection. Auto-missed after 20s. */
+    fun sendTestRing() {
+        if (lastEmittedState in listOf("ringing","active","dialing") && !testCallActive) {
+            diag("Test ring skipped: real call in progress ($lastEmittedState)"); return }
+        testCallActive = true; ringingNumber = "TEST"
+        lastEmittedState = "idle" // force emit even if a prior test stuck
+        diag("TEST RING sent to ${devices.values.count { it.online }} online client(s) — iPhone should ring 'Test ring'")
+        emitCallState("ringing", "test-ring")
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (testCallActive && lastEmittedState == "ringing") {
+                diag("Test ring timed out (no answer) — sending missed")
+                testCallActive = false; emitCallState("missed", "test-ring")
+            } }, 20000)
+    }
+    private fun endTestCall(how: String) {
+        diag("Test ring $how from iPhone — transport + client OK")
+        testCallActive = false; emitCallState("ended", "test-ring")
+    }
     private fun answer(deviceId: String, deviceName: String, reply: (String) -> Unit) {
+        if (testCallActive) { claimCall(deviceId, deviceName); endTestCall("answered"); return }
         // First answer wins; other clients are told it was answered elsewhere.
         if (!claimCall(deviceId, deviceName)) {
             reply(msg("call_state", "state" to "answered_elsewhere", "number" to ringingNumber,
@@ -473,6 +509,7 @@ class GatewayService : Service() {
         }
     }
     private fun reject(deviceId: String) {
+        if (testCallActive) { endTestCall("rejected"); return }
         // Any ringing client may reject; first tap wins.
         diag("Reject requested (state=${callStateName()})")
         if (CallService.instance?.reject() == true) diag("Reject sent via InCallService")
@@ -495,6 +532,7 @@ class GatewayService : Service() {
         }, 4000)
     }
     private fun hangup(deviceId: String, reply: (String) -> Unit) {
+        if (testCallActive) { endTestCall("ended"); return }
         if (callOwnerId != null && deviceId.isNotBlank() && callOwnerId != deviceId) {
             reply(msg("error", "message" to "Call is on $callOwnerName")); return
         }
@@ -534,14 +572,33 @@ class GatewayService : Service() {
         if (audio == null) audio = AudioBridge(this) { frame -> broadcastAudio(frame) }
         audio?.start(Prefs.audioMode(this)); broadcastStatus()
     }
-    private fun listenCalls() {
+    // CRITICAL: Android holds PhoneStateListener by WEAK reference.
+    // v1.3.4 passed an anonymous listener with no field reference, so
+    // GC collected it and incoming callbacks silently stopped — the
+    // main reason the iPhone never rang. Keep it in a field forever.
+    @Volatile private var phoneListener: PhoneStateListener? = null
+    fun refreshCallListener() { listenCalls(force = true) }
+    fun onPhoneStateBroadcast(state: String, number: String) {
+        diag("Raw PHONE_STATE broadcast: $state${if (number.isNotBlank()) " $number" else ""}")
+        if (number.isNotBlank()) ringingNumber = number
+        if (ringingNumber.isNotBlank() && Prefs.isBlocked(this, ringingNumber) &&
+            state != TelephonyManager.EXTRA_STATE_OFFHOOK) {
+            if (state == TelephonyManager.EXTRA_STATE_IDLE) ringingNumber = ""
+            return
+        }
+        when (state) {
+            TelephonyManager.EXTRA_STATE_RINGING -> { lastCallState = TelephonyManager.CALL_STATE_RINGING; emitCallState("ringing", "broadcast") }
+            TelephonyManager.EXTRA_STATE_OFFHOOK -> { lastCallState = TelephonyManager.CALL_STATE_OFFHOOK; emitCallState("active", "broadcast") }
+            TelephonyManager.EXTRA_STATE_IDLE -> { lastCallState = TelephonyManager.CALL_STATE_IDLE; emitCallState(terminalState(), "broadcast") }
+        }
+    }
+    private fun listenCalls(force: Boolean = false) {
+        if (phoneListener != null && !force) return
         val tm = getSystemService(TelephonyManager::class.java)
-        @Suppress("DEPRECATION")
-        tm.listen(object : PhoneStateListener() {
+        val listener = object : PhoneStateListener() {
             @Deprecated("deprecated") override fun onCallStateChanged(state: Int, number: String?) {
+                diag("Raw phone-state callback: state=$state${if (!number.isNullOrBlank()) " $number" else ""}")
                 if (!number.isNullOrBlank()) ringingNumber = number
-                // Blocked callers are auto-rejected in CallService; never
-                // ring the clients or report a missed call for them.
                 if (ringingNumber.isNotBlank() &&
                     Prefs.isBlocked(this@GatewayService, ringingNumber) &&
                     state != TelephonyManager.CALL_STATE_OFFHOOK) {
@@ -558,6 +615,14 @@ class GatewayService : Service() {
                 }
                 lastCallState = state
             }
-        }, PhoneStateListener.LISTEN_CALL_STATE)
+        }
+        phoneListener = listener // retained: never GC'd
+        try {
+            @Suppress("DEPRECATION")
+            tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+            diag("Phone-state listener registered (retained) · READ_PHONE_STATE=${hasPerm(Manifest.permission.READ_PHONE_STATE)}")
+        } catch (e: Exception) {
+            diag("Phone-state listener FAILED: ${e.javaClass.simpleName} ${e.message}")
+        }
     }
 }

@@ -36,6 +36,21 @@ class CallService : InCallService() {
     }
     override fun onCallAdded(call: Call) {
         instance = this
+        // Telecom may bind us in a fresh process where GatewayService is
+        // not running yet — start it so ringing is never dropped, and
+        // log raw even before it exists.
+        val rawNum = call.details?.handle?.schemeSpecificPart ?: ""
+        synchronized(GatewayService.diagLog) {
+            GatewayService.diagLog.add(0, java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date()) + " Raw telecom onCallAdded state=${stateName(call.state)} $rawNum")
+        }
+        if (GatewayService.instance == null) {
+            try { startForegroundService(Intent(this, GatewayService::class.java)) } catch (e: Exception) { }
+            // Replay once the service is up.
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                GatewayService.instance?.onTelecomCallState(call, call.state)
+            }, 1500)
+        }
         val number = call.details?.handle?.schemeSpecificPart ?: ""
         // Block list: auto-reject before any client rings.
         if (number.isNotBlank() && Prefs.isBlocked(this, number)) {

@@ -359,6 +359,19 @@ class Relay {
         // Reconcile: gateway says no live call but UI still shows one
         // (missed terminal broadcast) -> clear the stuck call screen.
         final gwState = '${o['callState'] ?? ''}';
+        // Adopt a live call from status too: if the call_state ringing
+        // broadcast was lost, the 5s status still makes the iPhone ring.
+        if (['ringing', 'active', 'dialing'].contains(gwState) &&
+            !['ringing', 'active', 'dialing'].contains(callState)) {
+          diag('Status adopt: gateway callState=$gwState, showing call screen');
+          callState = gwState;
+          callNumber = '${o['callNumber'] ?? ''}';
+          callName = callNumber == 'TEST' ? 'Test ring' : callName;
+          _armCallWatchdog();
+          if (callState == 'ringing') {
+            notify('Incoming call', callName.isNotEmpty ? callName : callNumber);
+          }
+        }
         if (['idle', 'ended', 'missed'].contains(gwState) &&
             ['ringing', 'active', 'dialing'].contains(callState)) {
           diag('Status reconcile: gateway callState=$gwState, clearing stuck $callState screen');
