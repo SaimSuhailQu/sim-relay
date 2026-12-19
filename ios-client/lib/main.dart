@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+import 'sim_protocol.dart';
 
 // Noir Graphite tokens — same values as SSmart POS GraphiteTheme.
 const bg = Color(0xFF070708); // screenBase
@@ -95,7 +96,15 @@ class Frosted extends StatelessWidget {
 const double kPillClearance = 68.0;
 
 
-void main() => runApp(const App());
+void main() {
+  // Crash guards: log framework/platform errors instead of dying silently.
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+    debugPrint('SIM Relay FlutterError: ${details.exception}');
+  };
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const App());
+}
 
 class App extends StatelessWidget {
   const App({super.key});
@@ -137,6 +146,20 @@ class Relay {
   bool answering = false; // answer tapped, telecom ACTIVE not yet broadcast
   DateTime? callStartedAt; // set when call goes active, for pill duration
   String deviceId = '', deviceName = 'iPhone', callOwnerId = '', callOwnerName = '';
+  // Protocol v2 encrypted session (v1.4.0).
+  SimSession? _session;
+  String _code = '', _secret = '';
+  bool strongPairing = false; // QR secret in use (vs code-only)
+  bool _terminalError = false; // revoked / old gateway: stop retry loop
+  int _retryAttempt = 0;
+  final List<Map<String, dynamic>> _sendQueue = [];
+  // Gateway health checklist fields (from status).
+  Map<String, dynamic> health = {};
+  List<dynamic> auditLog = <dynamic>[], revoked = <dynamic>[];
+  bool lockEnabled = true;
+  double jitterMs = 0;
+  String gatewayDiagnostics = ''; // EMA of downlink frame gap deviation
+  DateTime? _lastFrameAt;
   List<dynamic> devices = <dynamic>[];
   bool? defaultDialer;
   bool? callControlsLocked;
@@ -206,8 +229,11 @@ class Relay {
 
   Future<void> connect() async {
    try {
+    _terminalError = false; // manual connect always retries
     final p = await SharedPreferences.getInstance();
     final code = (p.getString('code') ?? '').trim().toUpperCase();
+    _code = code;
+    _secret = p.getString('pairSecret') ?? '';
     final host = (p.getString('host') ?? '').trim();
     // Prefilled relay so internet/auto mode works out of the box.
     final relayUrl = (p.getString('relayUrl') ?? defaultRelayUrl).trim();
@@ -253,8 +279,13 @@ class Relay {
         ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client'
         : 'ws://$host:8765';
     try { ch?.sink.close(); } catch (_) {}
-    connected = false; authed = false; activePath = '';
-    status = 'Connecting · $label…'; onChange();
+    connected = false; authed = false; activePath = ''; _session = null;
+    // Mid-call reconnect: the SIM call continues on the S8; keep the
+    // call screen and say so plainly instead of dropping to idle.
+    status = callState == 'active'
+        ? 'Reconnecting · $label… call continues on S8'
+        : 'Connecting · $label…';
+    onChange();
     diag('Connecting via $label: $url');
     WebSocketChannel channel;
     try {
@@ -265,15 +296,25 @@ class Relay {
     }
     ch = channel;
     _authTimer?.cancel();
-    _authTimer = Timer(const Duration(seconds: 4), () {
-      if (gen != _connGen || authed) return;
-      diag('$label did not answer in 4s');
+    _authTimer = Timer(const Duration(seconds: 5), () {
+      if (gen != _connGen || authed || _terminalError) return;
+      diag('$label encrypted handshake did not complete in 5s');
+      if (path == 'internet' && idx + 1 >= paths.length) {
+        status = 'Gateway did not answer encrypted handshake — '
+            'update the S8 gateway app to v1.4.0 (both sides must update)';
+        onChange();
+      }
       _attemptFailed(paths, idx, code, host, relayUrl, gen);
     });
     channel.stream.listen((data) {
       if (gen != _connGen) return;
       connected = true; _lastMsgAt = DateTime.now();
-      if (data is List<int>) { _playAudio(Uint8List.fromList(data)); return; }
+      if (data is List<int>) {
+        // Encrypted audio frame; decrypt, ignore other devices' copies.
+        final frame = _session?.decryptAudio(data);
+        if (frame != null) _playAudio(frame);
+        return;
+      }
       _onText(data as String, code, path);
     }, onDone: () {
       if (gen != _connGen) return;
@@ -283,18 +324,25 @@ class Relay {
       _attemptFailed(paths, idx, code, host, relayUrl, gen);
     });
     if (path == 'internet') {
-      // The relay room accepts immediately; hello registers this device.
-      connected = true; authed = true; activePath = label;
-      status = 'Connected · Internet relay'; onChange();
-      send({'type': 'hello'}); refreshAll(); _startPing();
+      // Handshake step 1 via relay (metadata only): our salt + device.
+      // Gateway replies hello2_ack with its salt; then auth2 encrypted.
+      _clientSalt = SimSession.randomBytes(16);
+      try {
+        channel.sink.add(jsonEncode({
+          'type': 'hello2', 'v': 2, 'd': deviceId,
+          'deviceName': deviceName,
+          'clientSalt': base64Encode(_clientSalt!),
+        }));
+      } catch (_) {}
     }
   }
+  Uint8List? _clientSalt;
 
   void _attemptFailed(List<String> paths, int idx, String code, String host,
       String relayUrl, int gen) {
-    if (gen != _connGen) return;
+    if (gen != _connGen || _terminalError) return;
     _authTimer?.cancel();
-    connected = false; authed = false; activePath = '';
+    connected = false; authed = false; activePath = ''; _session = null;
     try { ch?.sink.close(); } catch (_) {}
     if (idx + 1 < paths.length) {
       status = 'Same Wi-Fi unreachable — trying Internet relay…';
@@ -302,10 +350,19 @@ class Relay {
       onChange();
       _attempt(paths, idx + 1, code, host, relayUrl);
     } else {
-      status = 'Disconnected — retrying in 5s'; onChange();
+      // Exponential backoff + jitter: 1s,2s,4s,...30s cap. Fast first
+      // retries recover a mid-call drop; the cap stops battery burn.
+      final delayMs = Backoff.delayMs(_retryAttempt++, math.Random().nextDouble());
+      status = callState == 'active'
+          ? 'Connection lost — call continues on S8, reconnecting in ${(delayMs / 1000).toStringAsFixed(0)}s'
+          : 'Disconnected — reconnecting in ${(delayMs / 1000).toStringAsFixed(0)}s';
+      diag('Reconnect backoff attempt $_retryAttempt: ${delayMs}ms');
+      onChange();
       _retryTimer?.cancel();
       // Retry from the top so returning home switches back to Wi-Fi.
-      _retryTimer = Timer(const Duration(seconds: 5), connect);
+      _retryTimer = Timer(Duration(milliseconds: delayMs), () {
+        if (!_terminalError) connect();
+      });
     }
   }
 
@@ -317,8 +374,7 @@ class Relay {
       // or the network killed the connection silently — reconnect, the
       // gateway snapshot replays a still-ringing call on hello.
       final last = _lastMsgAt;
-      if (last != null && DateTime.now().difference(last).inSeconds > 16 &&
-          callState != 'active') {
+      if (last != null && DateTime.now().difference(last).inSeconds > 16) {
         diag('No gateway message for 16s — reconnecting');
         _lastMsgAt = DateTime.now();
         connect();
@@ -343,6 +399,8 @@ class Relay {
     });
   }
 
+  /// Plaintext wire entry: handshake + encrypted envelopes only.
+  /// Everything else from the gateway arrives inside 'enc'.
   void _onText(String text, String code, String mode) {
     Map<String, dynamic> o;
     try {
@@ -351,19 +409,112 @@ class Relay {
       diag('Bad message from gateway: $e');
       return;
     }
+    try {
+      switch (o['type']) {
+        case 'hello2': // local: gateway salt + nonce
+          _beginAuth(o, mode);
+          break;
+        case 'hello2_ack': // internet: addressed to one device
+          if ('${o['d']}' == deviceId) _beginAuth(o, mode);
+          break;
+        case 'enc':
+          if ('${o['d']}' != deviceId) return; // another device's copy
+          final plain = _session?.decryptText('${o['n']}', '${o['c']}');
+          if (plain == null) {
+            diag('Encrypted message failed verification — dropped');
+            return;
+          }
+          _onInner(jsonDecode(plain) as Map<String, dynamic>, mode);
+          break;
+        case 'auth_challenge':
+          // Old gateway (v1.3 plaintext). Fail plainly, never downgrade.
+          _authTimer?.cancel(); _terminalError = true;
+          status = 'Gateway app is an old version — update the S8 gateway '
+              'to v1.4.0, then tap refresh (both sides must update)';
+          diag('Old plaintext gateway refused — upgrade needed on S8');
+          try { ch?.sink.close(); } catch (_) {}
+          break;
+        case 'error':
+          // Plain errors are only for handshake failures (revoked,
+          // rotated, upgrade) addressed to us or broadcast pre-auth.
+          if (o['d'] != null && '${o['d']}' != deviceId) return;
+          final message = '${o['message'] ?? ''}';
+          if (!authed && _session != null &&
+              message.contains('encrypted protocol')) {
+            // Slow-handshake upgrade nudge meant for old clients; our
+            // v2 handshake is already in flight.
+            return;
+          }
+          if (!authed && message.isNotEmpty) {
+            _authTimer?.cancel();
+            status = message;
+            diag('Gateway: $message');
+            if (message.contains('revoked') || message.contains('rotated')) {
+              _terminalError = true;
+              _retryTimer?.cancel();
+            }
+          } else if (message.isNotEmpty) {
+            status = message; diag('Gateway error: $message');
+          }
+          break;
+        default:
+          // Plaintext control/SMS from an old gateway: never accept.
+          diag('Ignored plaintext message from gateway: ${o['type']}');
+      }
+    } catch (e) {
+      diag('Message handling error (ignored): $e');
+    }
+    onChange();
+  }
+
+  void _beginAuth(Map<String, dynamic> o, String mode) {
+    if (authed) return; // duplicate ack must not reset a live session
+    final gwSalt = base64Decode('${o['gwSalt']}');
+    final nonce = '${o['nonce']}';
+    _clientSalt ??= SimSession.randomBytes(16);
+    final keys = deriveKeys(_code, _secret, gwSalt, _clientSalt!);
+    _session = SimSession(deviceId, keys);
+    // Step 2 (metadata): client salt, then encrypted auth2 proof.
+    try {
+      ch?.sink.add(jsonEncode({
+        'type': 'auth2_hello', 'v': 2, 'd': deviceId,
+        'deviceName': deviceName,
+        'clientSalt': base64Encode(_clientSalt!),
+      }));
+    } catch (_) {}
+    final token =
+        sha256.convert(utf8.encode('$_code:$nonce')).toString();
+    _sendRaw({
+      'type': 'auth2', 'token': token,
+      'deviceId': deviceId, 'deviceName': deviceName, 'proto': 2,
+    });
+    diag('Encrypted handshake sent via $mode '
+        '(${_secret.isNotEmpty ? 'QR-secret' : 'code-only'} pairing)');
+  }
+
+  void _onInner(Map<String, dynamic> o, String mode) {
     switch (o['type']) {
-      case 'auth_challenge':
-        final token = sha256.convert(utf8.encode('$code:${o['nonce']}')).toString();
-        send({'type': 'auth', 'token': token});
-        break;
       case 'auth_ok':
-        authed = true; activePath = 'Same Wi-Fi';
-        status = 'Connected · Same Wi-Fi';
-        diag('Connected as $deviceName via Same Wi-Fi'); refreshAll(); _startPing(); break;
+        authed = true;
+        _retryAttempt = 0;
+        strongPairing = o['strongPairing'] == true;
+        activePath = mode == 'internet' ? 'Internet relay' : 'Same Wi-Fi';
+        status = 'Connected · $activePath · encrypted';
+        diag('Connected as $deviceName via $activePath (AES-GCM, '
+            '${strongPairing ? 'QR-secret' : 'CODE-ONLY — scan QR for strong encryption'})');
+        // Flush queued commands, refresh, resume mid-call audio.
+        final queued = List.of(_sendQueue); _sendQueue.clear();
+        for (final q in queued) { _sendRaw(q); }
+        refreshAll(); _startPing();
+        if (callState == 'active' && isCallOwner) {
+          diag('Mid-call reconnect: resuming audio');
+          startAudio();
+        }
+        break;
       case 'auth_fail':
-        // Wrong code: do not fall back to the relay room with a bad code.
-        _authTimer?.cancel();
-        status = 'Pairing failed — check code'; break;
+        _authTimer?.cancel(); _terminalError = true; _retryTimer?.cancel();
+        status = '${o['message'] ?? 'Pairing failed — check code / scan QR'}';
+        break;
       case 'pong':
         if (_pingSent != null) {
           rttMs = DateTime.now().difference(_pingSent!).inMilliseconds;
@@ -405,6 +556,10 @@ class Relay {
         if (o['audioSent'] is num) gwAudioSent = (o['audioSent'] as num).toInt();
         if (o['audioRecv'] is num) gwAudioRecv = (o['audioRecv'] as num).toInt();
         if (o['audioSource'] != null) gwAudioSource = '${o['audioSource']}';
+        health = o;
+        if (o['audit'] is List) auditLog = o['audit'] as List;
+        if (o['revoked'] is List) revoked = o['revoked'] as List;
+        if (o.containsKey('lockEnabled')) lockEnabled = o['lockEnabled'] == true;
         // Reconcile: gateway says no live call but UI still shows one
         // (missed terminal broadcast) -> clear the stuck call screen.
         final gwState = '${o['callState'] ?? ''}';
@@ -472,6 +627,10 @@ class Relay {
               callName.isNotEmpty ? callName : callNumber, payload: callNumber);
         }
         break;
+      case 'diagnostics':
+        diag('Gateway diagnostics received (Settings → Share)');
+        gatewayDiagnostics = '${o['text'] ?? ''}';
+        break;
       case 'diag':
         diag('Gateway: ${o['message']}');
         break;
@@ -522,7 +681,44 @@ class Relay {
     if (['answer', 'reject', 'hangup', 'dial', 'dtmf'].contains(o['type'])) {
       diag('Sent ${o['type']}${o['number'] != null ? ' ${o['number']}' : ''}');
     }
-    try { ch?.sink.add(jsonEncode(o)); } catch (_) {}
+    if (!authed || _session == null) {
+      // Queue until the encrypted session is up (cap: never grow forever).
+      if (_sendQueue.length < 20) _sendQueue.add(o);
+      diag('Queued ${o['type']} until connected');
+      return;
+    }
+    _sendRaw(o);
+  }
+  void _sendRaw(Map<String, dynamic> o) {
+    try {
+      final sess = _session;
+      if (sess == null) return;
+      ch?.sink.add(sess.encryptText(jsonEncode(o)));
+    } catch (e) {
+      diag('Send failed: $e');
+    }
+  }
+  String diagnosticsExport() {
+    final buf = StringBuffer()
+      ..writeln('SIM Relay iPhone diagnostics v1.4.0')
+      ..writeln('Status: $status')
+      ..writeln('Path: $activePath · RTT: ${rttMs ?? '-'}ms · jitter: ${jitterMs.toStringAsFixed(0)}ms')
+      ..writeln('Encryption: AES-GCM protocol v2 · '
+          '${strongPairing ? 'QR-secret pairing' : 'code-only pairing'}')
+      ..writeln('Call: $callState $callNumber owner=$callOwnerName')
+      ..writeln('Audio frames down=$audioFrames up=$audioTxFrames '
+          'gateway sent=$gwAudioSent recv=$gwAudioRecv source=$gwAudioSource')
+      ..writeln('Gateway health: ${jsonEncode(health)}')
+      ..writeln()
+      ..writeln('Audit log:')
+      ..writeln(auditLog.isEmpty ? '(empty)' : auditLog.join('\n'))
+      ..writeln()
+      ..writeln('Client log:')
+      ..writeln(log.join('\n'));
+    if (gatewayDiagnostics.isNotEmpty) {
+      buf..writeln()..writeln(gatewayDiagnostics);
+    }
+    return buf.toString();
   }
   Future<void> startKeepalive() async {
     try {
@@ -546,7 +742,10 @@ class Relay {
       // Mic uplink only while the call is actually active and ours.
       if (data is Uint8List && isCallOwner && (callState == 'active' || answering)) {
         audioTxFrames++;
-        try { ch?.sink.add(data); } catch (_) {}
+        try {
+          final sess = _session;
+          if (sess != null && authed) ch?.sink.add(sess.encryptAudio(data));
+        } catch (_) {}
       }
     });
   }
@@ -557,6 +756,13 @@ class Relay {
     // arrived, not frames dropped by state/owner gating.
     if (audioFrames == 0) diag('First downlink audio frame received (state=$callState answering=$answering owner=$isCallOwner)');
     audioFrames++; lastAudioFrame = DateTime.now();
+    final prevFrame = _lastFrameAt;
+    if (prevFrame != null) {
+      final gap = DateTime.now().difference(prevFrame).inMilliseconds;
+      final dev = (gap - 20).abs().toDouble(); // 20ms frame cadence
+      jitterMs = jitterMs == 0 ? dev : jitterMs * 0.9 + dev * 0.1;
+    }
+    _lastFrameAt = DateTime.now();
     // Only during an active call on the answering device. Idle frames
     // must never reach native play() (it used to auto-start the mic).
     if ((callState != 'active' && !answering) || !isCallOwner) {
@@ -866,7 +1072,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             if (relay.callState == 'active')
               Padding(padding: const EdgeInsets.only(top: 6),
                 child: Text(
-                    'audio ↓${relay.audioFrames} ↑${relay.audioTxFrames}'
+                    'audio ↓${relay.audioFrames} ↑${relay.audioTxFrames} · jitter ${relay.jitterMs.toStringAsFixed(0)}ms'
                     '${relay.gwAudioSent >= 0 ? ' · gateway ↓${relay.gwAudioSent} ↑${relay.gwAudioRecv}' : ''}'
                     '${relay.gwAudioSource.isNotEmpty ? ' · ${relay.gwAudioSource}' : ''}',
                     style: const TextStyle(color: dim2, fontSize: 11))),
@@ -1225,6 +1431,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         Expanded(child: Container(height: 1, color: platinum.withOpacity(0.1))),
       ]));
 
+  Widget _healthRow(String title, bool ok, String hint) => ListTile(
+        dense: true,
+        leading: Icon(ok ? Icons.check_circle : Icons.error_outline,
+            color: ok ? green : red, size: 20),
+        title: Text(title, style: const TextStyle(color: ink)),
+        subtitle: hint.isEmpty
+            ? null
+            : Text(hint, style: const TextStyle(color: dim)),
+      );
+
   Widget settings() => FutureBuilder<SharedPreferences>(
       future: SharedPreferences.getInstance(),
       builder: (ctx, snap) {
@@ -1317,6 +1533,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       await p.setString('host', host.text.trim());
                       await p.setString('relayUrl', relayUrl.text.trim());
                       await p.setString('mode', 'auto');
+                      // v2 QR carries the pairing secret (strong encryption).
+                      if ((q['s'] ?? '').isNotEmpty) {
+                        await p.setString('pairSecret', q['s']!);
+                      }
                       relay.diag('Paired by QR scan — connecting (auto)');
                       relay.connect();
                       if (!mounted) return;
@@ -1331,6 +1551,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14))),
                     onPressed: () async {
+                      if (code.text.trim().toUpperCase() !=
+                          (p.getString('code') ?? '')) {
+                        // New code typed manually: old QR secret no longer
+                        // matches — code-only pairing until QR re-scan.
+                        await p.remove('pairSecret');
+                      }
                       await p.setString('code', code.text.trim().toUpperCase());
                       await p.setString('host', host.text.trim());
                       await p.setString('relayUrl', relayUrl.text.trim());
@@ -1368,8 +1594,26 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         color: m['online'] == true ? green : dim2),
                     title: Text('${m['name']}${mine ? ' (this device)' : ''}',
                         style: const TextStyle(color: ink)),
-                    subtitle: Text('${m['transport']} · ${m['online'] == true ? 'online' : 'offline'}',
+                    subtitle: Text('${m['transport']} · ${m['online'] == true ? 'online' : 'offline'}'
+                        '${relay.revoked.contains('${m['id']}') ? ' · REVOKED' : ''}',
                         style: const TextStyle(color: dim)),
+                    trailing: mine
+                        ? null
+                        : TextButton(
+                            onPressed: () => relay.send({
+                              'type': relay.revoked.contains('${m['id']}')
+                                  ? 'unrevoke_device'
+                                  : 'revoke_device',
+                              'id': '${m['id']}',
+                            }),
+                            child: Text(
+                                relay.revoked.contains('${m['id']}')
+                                    ? 'Un-revoke'
+                                    : 'Revoke',
+                                style: TextStyle(
+                                    color: relay.revoked.contains('${m['id']}')
+                                        ? green
+                                        : red))),
                   );
                 }),
               ])),
@@ -1443,6 +1687,82 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                             style: TextStyle(color: dim))),
                   ]))),
               const SizedBox(height: 20),
+              _section('Health checklist'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                _healthRow('Encrypted connection (AES-GCM)',
+                    relay.authed,
+                    relay.strongPairing
+                        ? 'QR-secret pairing'
+                        : 'Code-only pairing — scan gateway QR for strong encryption'),
+                _healthRow('Path', relay.authed,
+                    relay.authed ? relay.activePath : relay.status),
+                _healthRow('Gateway is default phone app',
+                    relay.health['defaultDialer'] == true,
+                    'Needed on S8 for answer/end'),
+                _healthRow('Answer permission (S8)',
+                    relay.health['answerPermission'] == true, ''),
+                _healthRow('Phone-state permission (S8)',
+                    relay.health['permPhoneState'] == true,
+                    'Incoming-call detection'),
+                _healthRow('SMS / contacts / call-log / mic (S8)',
+                    relay.health['permSms'] == true &&
+                        relay.health['permContacts'] == true &&
+                        relay.health['permCallLog'] == true &&
+                        relay.health['permMic'] == true,
+                    ''),
+                _healthRow('Battery exemption (S8)',
+                    relay.health['batteryExempt'] == true,
+                    'Stops Samsung killing the gateway'),
+                _healthRow('Background keepalive (this iPhone)', keepalive,
+                    'Off = no incoming alerts while backgrounded'),
+                _healthRow('Incoming detection (listener + telecom)',
+                    relay.health['detectionListener'] == true &&
+                        relay.health['detectionTelecom'] == true,
+                    ''),
+                _healthRow('Internet relay (gateway side)',
+                    relay.health['relayConnected'] == true, ''),
+              ])),
+              const SizedBox(height: 20),
+              _section('Security'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                SwitchListTile(
+                  activeColor: green,
+                  title: const Text('Lock call controls on S8',
+                      style: TextStyle(color: ink)),
+                  subtitle: Text(
+                      relay.callControlsLocked == true
+                          ? 'Locked now — nobody at the S8 can answer/end. This iPhone keeps full control.'
+                          : 'Unlocked/off — Answer/End available on the S8.',
+                      style: const TextStyle(color: dim)),
+                  value: relay.lockEnabled,
+                  onChanged: relay.authed
+                      ? (v) => relay.send(
+                          {'type': 'set_lock', 'enabled': v})
+                      : null,
+                ),
+                const ListTile(
+                  dense: true,
+                  leading: Icon(Icons.lock_outline, color: teal),
+                  title: Text('Calls, SMS and audio are end-to-end encrypted',
+                      style: TextStyle(color: ink)),
+                  subtitle: Text(
+                      'The internet relay only forwards ciphertext. '
+                      'Rotate the pairing code on the S8 to cut off all phones; '
+                      'revoke a lost phone in Connected devices above.',
+                      style: TextStyle(color: dim)),
+                ),
+              ])),
+              const SizedBox(height: 20),
+              _section('Audit log'),
+              GlassCard(margin: EdgeInsets.zero, child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                    relay.auditLog.isEmpty
+                        ? 'No audit events yet — pair, revoke, lock, answer and end events appear here.'
+                        : relay.auditLog.join('\n'),
+                    style: const TextStyle(color: dim, fontSize: 12)),
+              )),
+              const SizedBox(height: 20),
               _section('Diagnostics log'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(
@@ -1452,6 +1772,47 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     ...relay.log.map((e) => Padding(
                         padding: const EdgeInsets.only(bottom: 4),
                         child: Text(e, style: const TextStyle(color: dim, fontSize: 12)))),
+                    const SizedBox(height: 12),
+                    Row(children: [
+                      OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(foregroundColor: platinum,
+                              side: const BorderSide(color: cardBorderHi)),
+                          icon: const Icon(Icons.share, size: 18),
+                          label: const Text('Share diagnostics'),
+                          onPressed: () async {
+                            relay.send({'type': 'get_diagnostics'});
+                            await Future<void>.delayed(
+                                const Duration(milliseconds: 600));
+                            final text = relay.diagnosticsExport();
+                            try {
+                              await Relay.audioChannel
+                                  .invokeMethod('share_text', text);
+                            } catch (_) {
+                              await Clipboard.setData(
+                                  ClipboardData(text: text));
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(content: Text(
+                                        'Diagnostics copied to clipboard')));
+                              }
+                            }
+                          }),
+                      const SizedBox(width: 12),
+                      OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(foregroundColor: platinum,
+                              side: const BorderSide(color: cardBorderHi)),
+                          icon: const Icon(Icons.copy, size: 18),
+                          label: const Text('Copy'),
+                          onPressed: () async {
+                            await Clipboard.setData(ClipboardData(
+                                text: relay.diagnosticsExport()));
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(content: Text(
+                                      'Diagnostics copied')));
+                            }
+                          }),
+                    ]),
                   ]))),
             ]));
       });

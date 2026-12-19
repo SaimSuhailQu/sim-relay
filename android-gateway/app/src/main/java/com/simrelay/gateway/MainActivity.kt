@@ -34,6 +34,10 @@ class MainActivity : Activity() {
     private lateinit var pillView: TextView
     private lateinit var scrollView: ScrollView
     private var lastQrPayload = ""
+    private lateinit var revokeBox: LinearLayout
+    private lateinit var auditView: TextView
+    private lateinit var codeView: TextView
+    private var lastRevokeSig = ""
     private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
         Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS,
@@ -68,7 +72,7 @@ class MainActivity : Activity() {
             text = t; textSize = size; setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER }
         root.addView(tv("SIM Relay Gateway", 26f))
         root.addView(tv("Pairing code", 14f, "#8E8E93"))
-        root.addView(tv(code, 40f))
+        codeView = tv(code, 40f); root.addView(codeView)
         root.addView(tv("Local address: $ip:${GatewayService.PORT}", 15f, "#8E8E93"))
         root.addView(tv("Scan with iPhone: Settings → Scan to pair", 14f, "#3CDC78"))
         qrView = ImageView(this)
@@ -101,7 +105,7 @@ class MainActivity : Activity() {
                 if (updatingSwitch) return@setOnCheckedChangeListener
                 if (checked) {
                     Prefs.setLockEnabled(this@MainActivity, true); ControlLock.relock()
-                    GatewayService.instance?.diag("Call-control lock turned ON in settings")
+                    GatewayService.instance?.audit("Call-control lock turned ON on S8")
                     GatewayService.instance?.broadcastStatus(); refreshCall()
                 } else {
                     // Turning the lock OFF always needs the PIN. No PIN yet?
@@ -115,7 +119,7 @@ class MainActivity : Activity() {
                         setPinFlow { }
                     } else promptPin("Enter PIN to turn the lock OFF") {
                         Prefs.setLockEnabled(this@MainActivity, false)
-                        GatewayService.instance?.diag("Call-control lock turned OFF in settings (PIN verified)")
+                        GatewayService.instance?.audit("Call-control lock turned OFF on S8 (PIN verified)")
                         GatewayService.instance?.broadcastStatus(); refreshCall()
                     }
                 }
@@ -132,6 +136,34 @@ class MainActivity : Activity() {
         root.addView(tv("While locked, this phone only shows call status — nobody can " +
             "answer, reject or end the call from the S8. Your iPhone keeps full control. " +
             "Unlocking lasts until the call ends or 2 minutes, then it re-locks itself.", 13f, "#8E8E93"))
+        root.addView(tv("Pairing security (encrypted protocol v2)", 16f))
+        root.addView(tv("Scan the QR above to pair with strong encryption. " +
+            "Typing the code only also works, but is weaker — the relay can see the code. " +
+            "Rotating generates a new code + secret and cuts off every paired phone until it re-scans.",
+            13f, "#8E8E93"))
+        root.addView(Button(this).apply { background = cardBg()
+            setTextColor(Color.parseColor("#FF5A5A"))
+            text = "Rotate pairing code (cut off all phones)"
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Rotate pairing code?")
+                    .setMessage("Old code stops working immediately. Every iPhone must scan the new QR to reconnect.")
+                    .setPositiveButton("Rotate") { _, _ ->
+                        gatedBlockEdit {
+                            GatewayService.instance?.rotatePairing()
+                                ?: run { Prefs.rotatePairing(this@MainActivity)
+                                    Prefs.audit(this@MainActivity, "Pairing code ROTATED (service was stopped)") }
+                            lastQrPayload = ""; refreshQr(); refreshCall()
+                            Toast.makeText(this@MainActivity,
+                                "New pairing code: ${Prefs.pairingCode(this@MainActivity)} — re-scan QR on iPhones",
+                                Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    .setNegativeButton("Cancel", null).show()
+            } })
+        root.addView(tv("Paired devices (revoke a lost phone)", 16f))
+        revokeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(revokeBox)
         root.addView(tv("Blocked numbers (auto-rejected)", 16f))
         blockListView = tv("No blocked numbers", 14f, "#8E8E93"); root.addView(blockListView)
         val blockInput = EditText(this).apply { hint = "Number to block"
@@ -178,6 +210,29 @@ class MainActivity : Activity() {
         root.addView(tv("Diagnostics (call commands)", 16f))
         diagView = tv("No call commands yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
         root.addView(diagView)
+        root.addView(Button(this).apply { background = cardBg()
+            setTextColor(Color.parseColor("#EDEDEA"))
+            text = "Share / copy diagnostics + audit log"
+            setOnClickListener {
+                val text = GatewayService.instance?.diagnosticsExport()
+                    ?: "Gateway starting…"
+                try {
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("SIM Relay diagnostics", text))
+                } catch (e: Exception) { }
+                try {
+                    startActivity(Intent.createChooser(
+                        Intent(Intent.ACTION_SEND).setType("text/plain")
+                            .putExtra(Intent.EXTRA_SUBJECT, "SIM Relay diagnostics")
+                            .putExtra(Intent.EXTRA_TEXT, text),
+                        "Share diagnostics"))
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                }
+            } })
+        root.addView(tv("Audit log (pair / revoke / lock / answer / end)", 16f))
+        auditView = tv("No audit events yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
+        root.addView(auditView)
         root.addView(tv("Connected devices", 16f))
         devicesView = tv("No clients paired yet", 14f, "#8E8E93"); root.addView(devicesView)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Refresh device list"; setOnClickListener { refreshDevices() } })
@@ -266,11 +321,18 @@ class MainActivity : Activity() {
     }
     /** Ask for the existing PIN; [onOk] runs only if it verifies. */
     private fun promptPin(title: String, onOk: () -> Unit) {
+        val lockedMs = Prefs.pinLockedForMs(this)
+        if (lockedMs > 0) {
+            Toast.makeText(this, "Too many wrong PINs — wait ${(lockedMs + 999) / 1000}s",
+                Toast.LENGTH_LONG).show(); return
+        }
         pinDialog(title, pinInput("PIN")) { pin ->
-            if (Prefs.verifyPin(this, pin)) onOk()
+            val refusal = Prefs.verifyPinGuarded(this, pin)
+            if (refusal == null) onOk()
             else {
-                GatewayService.instance?.diag("LOCKED: wrong PIN entered on S8 — refused")
-                Toast.makeText(this, "Wrong PIN", Toast.LENGTH_SHORT).show()
+                GatewayService.instance?.diag("LOCKED: $refusal")
+                Prefs.audit(this, "Wrong PIN on S8 — $refusal")
+                Toast.makeText(this, refusal, Toast.LENGTH_LONG).show()
                 refreshCall()
             }
         }
@@ -318,8 +380,8 @@ class MainActivity : Activity() {
         }
         promptPin("Enter PIN to unlock call controls") {
             ControlLock.unlock()
-            GatewayService.instance?.diag(
-                "Call controls unlocked on S8 with PIN (re-locks when call ends or after 2 minutes)")
+            GatewayService.instance?.audit(
+                "Call controls UNLOCKED on S8 with PIN (re-locks when call ends or after 2 minutes)")
             GatewayService.instance?.broadcastStatus()
             refreshCall()
         }
@@ -342,9 +404,12 @@ class MainActivity : Activity() {
     // of this screen, and the lock only guards call controls.
     private fun refreshQr() {
         if (!::qrView.isInitialized) return
-        val payload = "simrelay://pair?v=1&code=${Prefs.pairingCode(this)}" +
+        // v2 QR also carries the pairing secret (strong encryption).
+        // The secret never leaves this screen except inside the QR.
+        val payload = "simrelay://pair?v=2&code=${Prefs.pairingCode(this)}" +
             "&host=${localIp()}&port=${GatewayService.PORT}" +
-            "&relay=${Uri.encode(Prefs.relayUrl(this))}"
+            "&relay=${Uri.encode(Prefs.relayUrl(this))}" +
+            "&s=${Prefs.pairingSecret(this)}"
         if (payload != lastQrPayload) {
             lastQrPayload = payload
             qrView.setImageBitmap(qrBitmap(payload, 560))
@@ -385,6 +450,46 @@ class MainActivity : Activity() {
         }
         val log = synchronized(GatewayService.diagLog) { GatewayService.diagLog.take(12) }
         diagView.text = if (log.isEmpty()) "No call commands yet" else log.joinToString("\n")
+        if (::codeView.isInitialized) codeView.text = Prefs.pairingCode(this)
+        if (::auditView.isInitialized) {
+            val audit = Prefs.auditLog(this, 15)
+            auditView.text = if (audit.isEmpty()) "No audit events yet"
+                else audit.joinToString("\n")
+        }
+        refreshRevokeBox()
+    }
+    private fun refreshRevokeBox() {
+        if (!::revokeBox.isInitialized) return
+        val known = Prefs.knownDevices(this)
+        val revoked = Prefs.revokedDevices(this)
+        val sig = known.joinToString(",") { it.first + it.second } + revoked.sorted().joinToString(",")
+        if (sig == lastRevokeSig) return
+        lastRevokeSig = sig
+        revokeBox.removeAllViews()
+        if (known.isEmpty()) {
+            revokeBox.addView(TextView(this).apply {
+                text = "No paired devices yet"; textSize = 14f
+                setTextColor(Color.parseColor("#8E8E93")); gravity = Gravity.CENTER })
+            return
+        }
+        for ((id, name, _) in known) {
+            val isRevoked = revoked.contains(id)
+            revokeBox.addView(Button(this).apply {
+                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.argb(107, 0x17, 0x17, 0x1A),
+                               Color.argb(107, 0x10, 0x10, 0x12))).apply {
+                    cornerRadius = 48f; setStroke(2, Color.argb(20, 255, 255, 255)) }
+                setTextColor(Color.parseColor(if (isRevoked) "#3CDC78" else "#FF5A5A"))
+                text = if (isRevoked) "Un-revoke $name" else "Revoke $name"
+                setOnClickListener {
+                    gatedBlockEdit {
+                        GatewayService.instance?.setDeviceRevoked(id, !isRevoked, "S8")
+                            ?: Prefs.setRevoked(this@MainActivity, id, !isRevoked)
+                        lastRevokeSig = ""; refreshCall()
+                    }
+                }
+            })
+        }
     }
     private fun requestDefaultDialer() {
         val tm = getSystemService(TelecomManager::class.java)

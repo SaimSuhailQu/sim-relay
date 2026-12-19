@@ -4,7 +4,16 @@ on:
   workflow_dispatch:
 permissions: {contents: write}
 jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '20'}
+      - name: Protocol v2 crypto/backoff vectors (Node reference)
+        run: node tests/protocol.test.mjs
   android:
+    needs: [protocol]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +35,7 @@ jobs:
           SIM_RELAY_KEY_ALIAS: ${{ secrets.SIM_RELAY_KEY_ALIAS }}
         run: |
           export SIM_RELAY_KEYSTORE_PATH="$RUNNER_TEMP/sim-relay-release.p12"
+          gradle testReleaseUnitTest --stacktrace
           gradle assembleRelease --stacktrace
       - name: Verify signature + rename + measure
         run: |
@@ -41,6 +51,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: {name: gateway-apk, path: sim-relay-gateway.apk}
   ios:
+    needs: [protocol]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +61,9 @@ jobs:
         run: |
           flutter create --platforms=ios --project-name sim_relay_client --org com.simrelay scaffold
           cp ios-client/lib/main.dart scaffold/lib/main.dart
+          cp ios-client/lib/sim_protocol.dart scaffold/lib/sim_protocol.dart
+          mkdir -p scaffold/test
+          cp ios-client/test/sim_protocol_test.dart scaffold/test/sim_protocol_test.dart
           cp ios-client/pubspec.yaml scaffold/pubspec.yaml
           cp ios-client/ios-overlay/AppDelegate.swift scaffold/ios/Runner/AppDelegate.swift
           rm -rf scaffold/ios/Runner/Assets.xcassets/AppIcon.appiconset
@@ -73,6 +87,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" ios/Runner/Info.plist
           sed -i '' "s/platform :ios.*/platform :ios, '13.0'/" ios/Podfile || true
           flutter pub get
+          flutter test test/sim_protocol_test.dart
           flutter analyze --no-fatal-infos --no-fatal-warnings || true
       - name: Build unsigned IPA
         working-directory: scaffold

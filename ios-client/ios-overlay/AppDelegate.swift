@@ -24,6 +24,7 @@ import BackgroundTasks
   private var callAudioActive = false
   private var scheduledFrames = 0 // playback backlog, for jitter control
   private var observersRegistered = false
+  private var privacyBlur: UIVisualEffectView?
 
   override func application(_ application: UIApplication,
       didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
@@ -35,6 +36,7 @@ import BackgroundTasks
     registerAudioChannels()
     registerAudioObservers()
     registerBackgroundRefresh()
+    registerPrivacyBlur()
     return launched
   }
 
@@ -73,6 +75,8 @@ import BackgroundTasks
         result(nil)
       case "scan_qr":
         self?.startScan(result: result)
+      case "share_text":
+        self?.shareText((call.arguments as? String) ?? "", result: result)
       default: result(FlutterMethodNotImplemented)
       }
     }
@@ -323,6 +327,65 @@ import BackgroundTasks
       top.present(scanner, animated: true, completion: nil)
     }
   }
+  // Privacy blur (v1.4.0): cover the UI in the app switcher / when
+  // resigning active so SMS/OTPs and call numbers are not readable
+  // from the switcher snapshot. Removed on becoming active.
+  private func registerPrivacyBlur() {
+    let nc = NotificationCenter.default
+    nc.addObserver(forName: UIApplication.willResignActiveNotification,
+                   object: nil, queue: .main) { [weak self] _ in
+      self?.showPrivacyBlur()
+    }
+    nc.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                   object: nil, queue: .main) { [weak self] _ in
+      self?.privacyBlur?.removeFromSuperview()
+      self?.privacyBlur = nil
+    }
+  }
+  private func showPrivacyBlur() {
+    guard privacyBlur == nil else { return }
+    let scenes = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+    var target: UIWindow?
+    for scene in scenes {
+      if let w = scene.windows.first(where: { $0.isKeyWindow }) {
+        target = w; break
+      }
+      if target == nil { target = scene.windows.first }
+    }
+    guard let window = target ?? self.window else { return }
+    let blur = UIVisualEffectView(
+      effect: UIBlurEffect(style: .systemMaterialDark))
+    blur.frame = window.bounds
+    blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    let label = UILabel()
+    label.text = "SIM Relay"
+    label.textColor = .white
+    label.font = UIFont.boldSystemFont(ofSize: 22)
+    label.textAlignment = .center
+    label.frame = blur.bounds
+    label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    blur.contentView.addSubview(label)
+    window.addSubview(blur)
+    privacyBlur = blur
+  }
+  private func shareText(_ text: String, result: @escaping FlutterResult) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, let top = self.topViewController() else {
+        result(FlutterError(code: "NO_UI", message: "No view controller",
+                            details: nil))
+        return
+      }
+      let sheet = UIActivityViewController(activityItems: [text],
+                                           applicationActivities: nil)
+      if let pop = sheet.popoverPresentationController {
+        pop.sourceView = top.view
+        pop.sourceRect = CGRect(x: top.view.bounds.midX,
+                                y: top.view.bounds.midY, width: 1, height: 1)
+      }
+      top.present(sheet, animated: true) { result(nil) }
+    }
+  }
   private func play(_ data: Data) {
     guard let graphFormat = graphFormat else { return }
     let frames = AVAudioFrameCount(data.count / 2)
@@ -340,7 +403,7 @@ import BackgroundTasks
     guard callAudioActive, engine.isRunning else { return }
     // Jitter control: if playback backlog exceeds ~240ms, drop this frame
     // to catch up instead of letting delay grow without bound.
-    if scheduledFrames > 3840 { return }
+    if scheduledFrames > 2560 { return } // ~160ms cap: lower latency
     scheduledFrames += Int(frames)
     player.scheduleBuffer(buffer) { [weak self] in
       DispatchQueue.main.async { self?.scheduledFrames = max(0, (self?.scheduledFrames ?? 0) - Int(frames)) }

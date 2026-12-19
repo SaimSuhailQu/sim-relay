@@ -44,7 +44,7 @@ class AudioBridge(private val ctx: Context,
     @Volatile private var mode = "voicecall"
     @Volatile private var firstFrameLogged = false
     @Volatile private var firstSoundLogged = false
-    private val playQueue = ArrayBlockingQueue<ByteArray>(12) // ~240 ms max
+    private val playQueue = ArrayBlockingQueue<ByteArray>(8) // ~160 ms max: lower latency, drop-oldest bounds jitter
 
     private fun sourcesFor(mode: String): List<Int> =
         if (mode == "acoustic") listOf(MediaRecorder.AudioSource.MIC,

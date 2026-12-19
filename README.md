@@ -55,11 +55,39 @@ call status; tap scrolls to status/call section — it never answers/ends, lock 
 - Sideloaded iPhone app cannot use VoIP push: incoming alerts need the app recently opened/alive.
 - USSD codes and emergency calls do not relay. DTMF tones are generated on the gateway and may
   not inject into every call.
-- Internet relay audio passes through your relay server — host it somewhere you trust.
-- Local mode is plain ws on your Wi-Fi with pairing-code authentication; internet mode should use wss.
+- Internet relay audio passes through your relay server as ciphertext (v1.4.0) — see Security below.
 
 ## Multi-device (v1.1.0)
 Pair as many iPhone clients as you like to one gateway (e.g. iPhone XS + iPhone 15 Pro) with the same pairing code — adding a device never unpairs existing ones, in same-Wi-Fi and internet relay modes. Incoming calls ring every connected client; first answer wins and the others show "answered on <device>". SMS/OTPs sync to all clients. Any client can dial out. Call audio goes only to the answering device. Settings on each client and the gateway home screen list devices with names and online status; set each phone's name in client Settings.
 
 ## Does the iPhone app need to stay open?
 Backgrounded (home screen / other app): incoming calls ring with a repeating time-sensitive notification and SMS alert, as long as Background keepalive (Settings, default ON) is on — it holds the connection with silent audio, restarts itself after interruptions (real call, Siri, alarm), and the app reconnects + replays a still-ringing call if the socket died. It uses some battery. **Force-quit (swipe away in the app switcher) is different: iOS then stops the app completely and nothing sideloaded can receive calls — no VoIP push without a paid Apple developer account. Leave it in the app switcher.** If iOS kills it under memory pressure, alerts resume on reopen. The Android gateway runs as a foreground service and stays up on its own.
+
+## Security + reliability (v1.4.0, protocol v2)
+**Update BOTH sides together** — v1.4.0 speaks an encrypted protocol and
+refuses plaintext v1.3 clients/gateways with a plain upgrade message
+instead of failing silently. After updating, **re-scan the gateway QR**
+on each iPhone: the QR now also carries a high-entropy pairing secret.
+
+- End-to-end AES-256-GCM encryption for control, SMS and audio frames.
+  Session keys are HKDF-SHA256 derived from the pairing code + QR
+  pairing secret, with per-session salts from both sides, separate
+  keys per direction, counter nonces and replay rejection. The
+  internet relay only forwards ciphertext envelopes. Manual code-only
+  pairing still works but is weaker (the relay room name is the code,
+  so code-only keys are relay-derivable) — the apps label it
+  "code-only" until you scan the QR.
+- Pairing rotation on the S8 (PIN-gated): new code + secret, old code
+  invalidated immediately, every phone must re-scan. Per-device revoke
+  list on the S8 and from a paired iPhone (a lost phone is cut off at
+  once). PIN lockout with doubling backoff after wrong tries. Audit
+  log (pair/revoke/lock/unlock/answer/end/rotate) on gateway + iPhone.
+  Remote S8 call-control lock toggle from the iPhone. Privacy blur in
+  the iOS app switcher.
+- Reconnect with exponential backoff + jitter on both sides, gateway
+  watchdog (relay/local server/listener/wake-lock self-heal), boot +
+  app-update restart, health checklist on both apps, diagnostics
+  export/share, crash guards, tighter jitter buffers (~160 ms), and
+  mid-call reconnect recovery (call continues on the S8, snapshot +
+  audio resume on re-auth).
+- Not in this batch: certificate pinning and biometric unlock.

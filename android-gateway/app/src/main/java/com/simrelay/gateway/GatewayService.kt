@@ -31,6 +31,9 @@ class GatewayService : Service() {
         val diagLog = java.util.Collections.synchronizedList(mutableListOf<String>())
         @Volatile var pendingPhoneState: Pair<String,String>? = null
     }
+    /** Audit event: persisted (Prefs) + diagnostics. Pair/revoke/lock/
+     *  unlock/answer/end/rotate all land here. */
+    fun audit(event: String) { Prefs.audit(this, event); diag("AUDIT $event") }
     fun diag(text: String) {
         val line = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
             .format(java.util.Date()) + " " + text
@@ -74,7 +77,10 @@ class GatewayService : Service() {
         "Call-log permission: ${if (hasPerm(Manifest.permission.READ_CALL_LOG)) "granted" else "NOT granted"}\n" +
         "Incoming detection: listener ${if (phoneListener != null) "registered" else "NOT registered"} · broadcast receiver on · telecom ${if (CallService.instance != null) "bound" else "not bound (needs default phone app)"}\n" +
         "Clients online: ${devices.values.count { it.online }} · paths: Wi-Fi server on${if (relayAuthed) " + internet relay" else ""}\n" +
-        "Call state: ${callStateName()}${if (ringingNumber.isNotBlank()) " · $ringingNumber" else ""}"
+        "Call state: ${callStateName()}${if (ringingNumber.isNotBlank()) " · $ringingNumber" else ""}\n" +
+        "Health: battery ${batteryPercent()}%${if (isCharging()) " charging" else ""} · battery exemption ${if (batteryExempt()) "YES" else "NO — tap Allow background"} · signal ${signalLevel()}/4\n" +
+        "Encryption: protocol v2 AES-GCM · ${allSessions().count { it.authed }} encrypted session(s) · revoked devices ${Prefs.revokedDevices(this).size}\n" +
+        "Permissions: SMS ${if (hasPerm(Manifest.permission.RECEIVE_SMS)) "yes" else "NO"} · contacts ${if (hasPerm(Manifest.permission.READ_CONTACTS)) "yes" else "NO"} · mic ${if (hasPerm(Manifest.permission.RECORD_AUDIO)) "yes" else "NO"} · call ${if (hasPerm(Manifest.permission.CALL_PHONE)) "yes" else "NO"}"
     fun callStateName(): String = when {
         CallService.currentCall != null -> CallService.stateName(CallService.currentCall!!.state)
         lastCallState == TelephonyManager.CALL_STATE_RINGING -> "ringing"
@@ -118,8 +124,9 @@ class GatewayService : Service() {
                         "ownerId" to "", "ownerName" to ""))
                 }
             }, 6000)
-            "active" -> { val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}") }
+            "active" -> { audit("Call active (answered) owner=${callOwnerName.ifBlank { "S8/unknown" }} number=$ringingNumber"); val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}") }
             "ended", "missed" -> {
+                audit("Call $state number=$ringingNumber${if (reason.isNotBlank()) " $reason" else ""}")
                 audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
                 wasRinging = false; wasActive = false
                 if (ControlLock.isTemporarilyUnlocked(this)) {
@@ -160,6 +167,10 @@ class GatewayService : Service() {
     }
     /** Current call snapshot for a (re)connecting client. */
     fun sendCallSnapshot(reply: (String) -> Unit) {
+        // Mid-call reconnect recovery: capture keeps running on the S8
+        // while a client is away; on re-auth the snapshot + fresh audio
+        // frames resume the call on the iPhone without redialling.
+        if (lastEmittedState == "active" && audio?.running != true) startAudio()
         if (lastEmittedState in listOf("ringing", "active", "dialing")) {
             diag("Sending call snapshot ($lastEmittedState) to reconnecting client")
             reply(msg("call_state", "state" to lastEmittedState, "number" to ringingNumber,
@@ -184,7 +195,25 @@ class GatewayService : Service() {
         }
         hangup("") { }
     }
-    private val authed = ConcurrentHashMap<WebSocket, Boolean>()
+    // v2 encrypted sessions. Local: one per socket. Internet: one per
+    // device id (relay forwards addressed ciphertext envelopes).
+    private val sessionsByConn = ConcurrentHashMap<WebSocket, SimSession>()
+    private val sessionsByDevice = ConcurrentHashMap<String, SimSession>()
+    private data class Pending(val gwSalt: ByteArray, val nonce: String, val at: Long)
+    private val pendingLocal = ConcurrentHashMap<WebSocket, Pending>()
+    private val pendingRelay = ConcurrentHashMap<String, Pending>()
+    fun allSessions(): List<SimSession> =
+        (sessionsByConn.values + sessionsByDevice.values).distinct()
+    private fun sessionReply(session: SimSession): (String) -> Unit = { text ->
+        synchronized(session.sendLock) {
+            try {
+                val env = session.encryptText(text)
+                if (session.transport == "local")
+                    sessionsByConn.entries.firstOrNull { it.value === session }?.key?.send(env)
+                else if (relayAuthed) relayClient?.send(env)
+            } catch (e: Exception) { }
+        }
+    }
     // Multi-device: many clients paired at once (XS + 15 Pro + ...).
     data class Device(val id: String, @Volatile var name: String, val transport: String,
                       @Volatile var online: Boolean, @Volatile var lastSeen: Long, val conn: WebSocket?)
@@ -216,10 +245,10 @@ class GatewayService : Service() {
         if (id.isBlank()) return
         val cleanName = name.ifBlank { "iPhone" }
         devices[id] = Device(id, cleanName, transport, true, System.currentTimeMillis(), conn)
+        Prefs.rememberDevice(this, id, cleanName)
         if (conn != null) connDevice[conn] = id
         broadcastStatus()
     }
-    private val nonces = ConcurrentHashMap<WebSocket, String>()
     private var server: WebSocketServer? = null
     private var relayClient: WebSocketClient? = null
     @Volatile var relayAuthed = false
@@ -231,10 +260,26 @@ class GatewayService : Service() {
     override fun onBind(intent: Intent?) = null
     override fun onCreate() {
         super.onCreate(); instance = this
+        // Crash guard: record (never swallow silently) then delegate.
+        try {
+            val prev = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                try { Prefs.get(this).edit().putString("lastCrash",
+                    "${java.util.Date()} ${t.name}: ${e.javaClass.simpleName} ${e.message}").apply()
+                    Prefs.audit(this, "Crash recorded: ${e.javaClass.simpleName} ${e.message}")
+                } catch (_: Exception) { }
+                prev?.uncaughtException(t, e)
+            }
+            Prefs.get(this).getString("lastCrash", null)?.let {
+                Prefs.get(this).edit().remove("lastCrash").apply()
+                Handler(Looper.getMainLooper()).postDelayed(
+                    { diag("Previous crash recorded: $it") }, 3000)
+            }
+        } catch (e: Exception) { }
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("gw", "SIM Relay Gateway", NotificationManager.IMPORTANCE_LOW))
         val notif = Notification.Builder(this, "gw").setContentTitle("SIM Relay Gateway running")
-            .setContentText("Pairing code: ${Prefs.pairingCode(this)}")
+            .setContentText("Tap to open — pairing code is on the gateway screen")
             .setSmallIcon(android.R.drawable.stat_sys_phone_call).build()
         startForeground(1, notif)
         val pm = getSystemService(PowerManager::class.java)
@@ -249,65 +294,205 @@ class GatewayService : Service() {
                 }
             }
         }, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        startLocalServer(); connectRelay(); listenCalls()
+        try { startLocalServer() } catch (e: Exception) { diag("Local server start failed: ${e.message}") }
+        try { connectRelay() } catch (e: Exception) { diag("Relay connect failed: ${e.message}") }
+        try { listenCalls() } catch (e: Exception) { diag("Call listener failed: ${e.message}") }
+        startWatchdog()
         diag("Gateway started · defaultDialer=${isDefaultDialer()} readPhoneState=${hasPerm(Manifest.permission.READ_PHONE_STATE)} answer=${hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)}")
         pendingPhoneState?.let { pendingPhoneState = null; onPhoneStateBroadcast(it.first, it.second) }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
-    override fun onDestroy() { instance = null; try { server?.stop() } catch (e: Exception) {}; relayClient?.close(); wakeLock?.release(); super.onDestroy() }
+    override fun onDestroy() { instance = null; watchdogOn = false
+        try { server?.stop() } catch (e: Exception) {}
+        try { relayClient?.close() } catch (e: Exception) {}
+        try { wakeLock?.release() } catch (e: Exception) {}
+        super.onDestroy() }
+    // ---- watchdog: relay/local/listener/wakelock self-heal ----
+    @Volatile private var watchdogOn = false
+    @Volatile private var localServerUp = false
+    private fun startWatchdog() {
+        if (watchdogOn) return; watchdogOn = true
+        val h = Handler(Looper.getMainLooper())
+        h.postDelayed(object : Runnable { override fun run() {
+            if (!watchdogOn || instance == null) return
+            try {
+                if (!localServerUp) { diag("Watchdog: local server down — restarting"); startLocalServer() }
+                val rc = relayClient
+                if (Prefs.relayUrl(this@GatewayService).isNotBlank() &&
+                    (rc == null || (!rc.isOpen && !rc.isClosing))) {
+                    diag("Watchdog: internet relay socket dead — reconnecting")
+                    connectRelay()
+                }
+                if (phoneListener == null) { diag("Watchdog: call listener missing — re-registering"); listenCalls() }
+                if (wakeLock?.isHeld != true) {
+                    wakeLock = getSystemService(PowerManager::class.java)
+                        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "simrelay:gw")
+                        .apply { acquire() }
+                    diag("Watchdog: wake lock re-acquired")
+                }
+            } catch (e: Exception) { diag("Watchdog error (ignored): ${e.message}") }
+            h.postDelayed(this, 30_000)
+        } }, 30_000)
+    }
+    fun batteryExempt(): Boolean = try {
+        getSystemService(PowerManager::class.java)
+            .isIgnoringBatteryOptimizations(packageName)
+    } catch (e: Exception) { false }
 
-    // ---------- transport ----------
+    // ---------- transport (protocol v2, encrypted) ----------
+    private fun upgradeErrorText() =
+        "Gateway updated to SIM Relay v1.4.0 (encrypted protocol). " +
+        "Update this iPhone app too — both sides must update, then re-pair by QR if asked."
     private fun startLocalServer() {
+        try { server?.stop() } catch (e: Exception) { }
         server = object : WebSocketServer(InetSocketAddress(PORT)) {
             override fun onOpen(conn: WebSocket, hs: ClientHandshake) {
-                val nonce = System.nanoTime().toString(); nonces[conn] = nonce
-                conn.send(msg("auth_challenge", "nonce" to nonce))
+                val gwSalt = SimCrypto.randomBytes(16)
+                val nonce = SimCrypto.b64(SimCrypto.randomBytes(16))
+                pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
+                try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
+                    "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
+                    "gwVersion" to "1.4.0")) } catch (e: Exception) { }
+                // Old (v1.3) client never answers hello2: tell it plainly
+                // in a message type it already displays, never silently.
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (sessionsByConn[conn]?.authed != true && conn.isOpen) {
+                        try { conn.send(msg("error", "message" to upgradeErrorText())) }
+                        catch (e: Exception) { }
+                    }
+                }, 2500)
             }
             override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
-                authed.remove(conn); nonces.remove(conn)
-                connDevice.remove(conn)?.let { devices[it]?.online = false }
+                pendingLocal.remove(conn)
+                sessionsByConn.remove(conn)?.let { sess ->
+                    connDevice.remove(conn)?.let { devices[it]?.online = false }
+                    diag("Client disconnected (${sess.deviceName}, local)")
+                }
                 broadcastStatus()
             }
-            override fun onMessage(conn: WebSocket, message: String) = handleText({ conn.send(it) }, conn, message)
+            override fun onMessage(conn: WebSocket, message: String) =
+                handleText(conn, message, viaRelay = false)
             override fun onMessage(conn: WebSocket, message: ByteBuffer) {
-                // Uplink audio only from the call-owning device.
-                if (authed[conn] == true && (callOwnerId == null || connDevice[conn] == callOwnerId)) {
-                    audioFramesRecv++; audio?.play(message.array())
+                val sess = sessionsByConn[conn] ?: return
+                if (!sess.authed) return
+                val parsed = SimSession.parseAudio(message.array()) ?: return
+                if (parsed.first != sess.deviceId) return
+                val frame = sess.decryptAudio(parsed.second, parsed.third) ?: return
+                if (callOwnerId == null || sess.deviceId == callOwnerId) {
+                    audioFramesRecv++; audio?.play(frame)
                 }
             }
-            override fun onError(conn: WebSocket?, ex: Exception) { }
-            override fun onStart() { }
+            override fun onError(conn: WebSocket?, ex: Exception) {
+                diag("Local server error: ${ex.message}")
+                if (conn == null) localServerUp = false
+            }
+            override fun onStart() { localServerUp = true }
         }.apply { isReuseAddr = true; setTcpNoDelay(true); start() }
     }
+    @Volatile private var relayAttempt = 0
+    @Volatile private var relayGen = 0
     fun connectRelay() {
         val base = Prefs.relayUrl(this); if (base.isBlank()) return
         val url = base.trimEnd('/') + "/?room=" + Prefs.pairingCode(this) + "&role=gateway"
+        val gen = ++relayGen
         try { relayClient?.close() } catch (e: Exception) { }
         relayClient = object : WebSocketClient(URI(url)) {
-            override fun onOpen(hs: ServerHandshake) { relayAuthed = true; broadcastStatus() }
-            override fun onMessage(message: String) = handleText({ send(it) }, null, message, viaRelay = true)
-            override fun onMessage(message: ByteBuffer) { audioFramesRecv++; audio?.play(message.array()) }
-            override fun onClose(code: Int, reason: String, remote: Boolean) {
-                relayAuthed = false
-                devices.values.filter { it.transport == "internet" }.forEach { it.online = false }
-                Handler(Looper.getMainLooper()).postDelayed({ if (instance != null) connectRelay() }, 5000)
+            override fun onOpen(hs: ServerHandshake) {
+                relayAuthed = true; relayAttempt = 0
+                diag("Internet relay connected (encrypted protocol v2)")
+                broadcastStatus()
             }
-            override fun onError(ex: Exception) { }
+            override fun onMessage(message: String) =
+                handleText(null, message, viaRelay = true)
+            override fun onMessage(message: ByteBuffer) {
+                val parsed = SimSession.parseAudio(message.array()) ?: return
+                val sess = sessionsByDevice[parsed.first] ?: return
+                if (!sess.authed) return
+                val frame = sess.decryptAudio(parsed.second, parsed.third) ?: return
+                if (callOwnerId == null || sess.deviceId == callOwnerId) {
+                    audioFramesRecv++; audio?.play(frame)
+                }
+            }
+            override fun onClose(code: Int, reason: String, remote: Boolean) {
+                if (gen != relayGen) return
+                relayAuthed = false
+                devices.values.filter { it.transport == "internet" }
+                    .forEach { it.online = false }
+                // Exponential backoff + jitter (1s -> 30s cap). Mid-call
+                // the SIM call itself is unaffected; audio resumes on
+                // re-auth via the call snapshot.
+                val delay = Backoff.delayMs(relayAttempt++, Math.random())
+                diag("Internet relay closed ($code) — reconnecting in ${delay / 1000}s (attempt $relayAttempt)")
+                Handler(Looper.getMainLooper()).postDelayed(
+                    { if (instance != null && gen == relayGen) connectRelay() }, delay)
+            }
+            override fun onError(ex: Exception) {
+                diag("Internet relay error: ${ex.message}")
+            }
         }.apply { setTcpNoDelay(true); connect() }
     }
+    /** Broadcast plaintext JSON, encrypted per authed session. */
     fun broadcast(text: String) {
-        authed.keys.filter { authed[it] == true }.forEach { try { it.send(text) } catch (e: Exception) { } }
-        if (relayAuthed) try { relayClient?.send(text) } catch (e: Exception) { }
+        for (sess in allSessions()) {
+            if (!sess.authed) continue
+            try { sessionReply(sess)(text) } catch (e: Exception) { }
+        }
     }
     @Volatile private var audioFramesSent = 0L
     @Volatile private var audioFramesRecv = 0L
     private fun broadcastAudio(frame: ByteArray) {
         audioFramesSent++
-        // Downlink audio only to the call-owning device (local). Via internet
-        // relay every client receives the frame; non-owner clients ignore it.
-        authed.keys.filter { authed[it] == true && (callOwnerId == null || connDevice[it] == callOwnerId) }
-            .forEach { try { it.send(frame) } catch (e: Exception) { } }
-        if (relayAuthed) try { relayClient?.send(frame) } catch (e: Exception) { }
+        // Downlink only to the call-owning device; each copy encrypted
+        // with that device's session key and addressed to it, so other
+        // clients (and the relay) see only ciphertext.
+        for (sess in allSessions()) {
+            if (!sess.authed) continue
+            if (callOwnerId != null && sess.deviceId != callOwnerId) continue
+            synchronized(sess.sendLock) {
+                try {
+                    val env = sess.encryptAudio(frame)
+                    if (sess.transport == "local")
+                        sessionsByConn.entries.firstOrNull { it.value === sess }
+                            ?.key?.send(env)
+                    else if (relayAuthed) relayClient?.send(env)
+                } catch (e: Exception) { }
+            }
+        }
+    }
+    /** Rotate pairing code+secret: every session dies, clients must
+     *  re-pair (QR). Relay room changes with the new code. */
+    fun rotatePairing() {
+        val plain = msg("error", "message" to
+            "Pairing was rotated on the gateway. Scan the new QR code on the S8 to re-pair.")
+        for (conn in sessionsByConn.keys) try { conn.send(plain); conn.close() } catch (e: Exception) { }
+        if (relayAuthed) try { relayClient?.send(plain) } catch (e: Exception) { }
+        sessionsByConn.clear(); sessionsByDevice.clear()
+        pendingLocal.clear(); pendingRelay.clear()
+        devices.values.forEach { it.online = false }
+        Prefs.rotatePairing(this)
+        audit("Pairing code ROTATED — old code invalidated, all clients must re-pair")
+        relayAttempt = 0; connectRelay()
+    }
+    /** Revoke (or un-revoke) one device; live session is cut at once. */
+    fun setDeviceRevoked(id: String, revoked: Boolean, by: String) {
+        Prefs.setRevoked(this, id, revoked)
+        if (revoked) {
+            sessionsByDevice.remove(id)
+            sessionsByConn.entries.filter { it.value.deviceId == id }
+                .forEach { try { it.key.close() } catch (e: Exception) { }
+                    sessionsByConn.remove(it.key) }
+            devices[id]?.online = false
+        }
+        audit("Device $id ${if (revoked) "REVOKED" else "un-revoked"} by $by")
+        broadcastStatus()
+    }
+    /** Diagnostics export text (no pairing code/secret inside). */
+    fun diagnosticsExport(): String {
+        val log = synchronized(diagLog) { diagLog.toList() }
+        return "SIM Relay gateway diagnostics v1.4.0\n" +
+            callControlSummary() + "\n\nAudit log:\n" +
+            Prefs.auditLog(this, 50).joinToString("\n").ifBlank { "(empty)" } +
+            "\n\nDiagnostics:\n" + log.joinToString("\n").ifBlank { "(empty)" }
     }
     fun broadcastStatus() = broadcast(msg("status", "sim" to simInfo(), "relay" to relayAuthed,
         "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this),
@@ -323,7 +508,21 @@ class GatewayService : Service() {
         "battery" to batteryPercent(), "charging" to isCharging(),
         "signalLevel" to signalLevel(),
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
-        "callState" to lastEmittedState, "callNumber" to ringingNumber))
+        "callState" to lastEmittedState, "callNumber" to ringingNumber,
+        // v1.4.0 health checklist + security state for the iPhone.
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.4.0",
+        "batteryExempt" to batteryExempt(),
+        "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
+        "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
+        "permCallLog" to hasPerm(Manifest.permission.READ_CALL_LOG),
+        "permMic" to hasPerm(Manifest.permission.RECORD_AUDIO),
+        "permCall" to hasPerm(Manifest.permission.CALL_PHONE),
+        "permPhoneState" to hasPerm(Manifest.permission.READ_PHONE_STATE),
+        "detectionListener" to (phoneListener != null),
+        "detectionTelecom" to (CallService.instance != null),
+        "relayConnected" to relayAuthed,
+        "revoked" to JSONArray(Prefs.revokedDevices(this).toList()),
+        "audit" to JSONArray(Prefs.auditLog(this, 30))))
     private fun batteryIntent(): Intent? = try {
         registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     } catch (e: Exception) { null }
@@ -356,36 +555,139 @@ class GatewayService : Service() {
     } catch (e: Exception) { "unknown" }
 
     // ---------- commands ----------
-    private fun handleText(reply: (String) -> Unit, conn: WebSocket?, text: String, viaRelay: Boolean = false) {
+    private fun handleText(conn: WebSocket?, text: String, viaRelay: Boolean) {
+        try { handleTextInner(conn, text, viaRelay) }
+        catch (e: Exception) { diag("Message handling error (ignored): ${e.javaClass.simpleName} ${e.message}") }
+    }
+    private fun plainReply(conn: WebSocket?, viaRelay: Boolean, text: String) {
+        try { if (viaRelay) relayClient?.send(text) else conn?.send(text) }
+        catch (e: Exception) { }
+    }
+    private fun handleTextInner(conn: WebSocket?, text: String, viaRelay: Boolean) {
         val o = try { JSONObject(text) } catch (e: Exception) { return }
-        val deviceId = o.optString("deviceId")
-        val deviceName = o.optString("deviceName")
         when (o.optString("type")) {
-            "auth" -> {
-                if (viaRelay) {
-                    registerDevice(deviceId, deviceName, "internet", null)
-                    reply(msg("auth_ok")); broadcastStatus(); sendCallSnapshot(reply); return
+            // Relay handshake step 1 (metadata only, no secrets): client
+            // salt + device id. Gateway answers with its salt + nonce.
+            "hello2" -> {
+                if (!viaRelay) return
+                val id = o.optString("d").ifBlank { o.optString("deviceId") }
+                val name = o.optString("deviceName")
+                if (id.isBlank()) return
+                if (Prefs.isRevoked(this, id)) {
+                    audit("Revoked device $id ($name) refused at handshake (internet)")
+                    plainReply(conn, true, msg("error", "d" to id, "message" to
+                        "This device was revoked on the gateway. Ask the gateway owner to un-revoke it, or re-pair."))
+                    return
                 }
-                val nonce = conn?.let { nonces[it] } ?: ""
-                val expected = sha256(Prefs.pairingCode(this) + ":" + nonce)
-                if (o.optString("token") == expected && conn != null) {
-                    authed[conn] = true
-                    registerDevice(deviceId, deviceName, "local", conn)
-                    reply(msg("auth_ok")); broadcastStatus(); sendCallSnapshot(reply)
-                } else reply(msg("auth_fail"))
+                val clientSalt = try { SimCrypto.unb64(o.optString("clientSalt")) }
+                    catch (e: Exception) { return }
+                if (clientSalt.size != 16) return
+                val gwSalt = SimCrypto.randomBytes(16)
+                val nonce = SimCrypto.b64(SimCrypto.randomBytes(16))
+                pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
+                plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
+                    "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
+                    "gwVersion" to "1.4.0"))
             }
-            "hello" -> {
-                if (!viaRelay && conn != null && authed[conn] != true) { reply(msg("auth_fail")); return }
-                registerDevice(deviceId, deviceName, if (viaRelay) "internet" else "local", conn)
-                reply(msg("auth_ok")); broadcastStatus(); sendCallSnapshot(reply)
+            // Local handshake step 2: client salt + device id, then the
+            // first encrypted message (auth2) proves code+secret.
+            "auth2_hello" -> {
+                val id = o.optString("d").ifBlank { o.optString("deviceId") }
+                val name = o.optString("deviceName")
+                if (id.isBlank()) return
+                if (Prefs.isRevoked(this, id)) {
+                    audit("Revoked device $id ($name) refused at handshake (${if (viaRelay) "internet" else "local"})")
+                    plainReply(conn, viaRelay, msg("error", "d" to id, "message" to
+                        "This device was revoked on the gateway. Ask the gateway owner to un-revoke it, or re-pair."))
+                    return
+                }
+                val clientSalt = try { SimCrypto.unb64(o.optString("clientSalt")) }
+                    catch (e: Exception) { return }
+                if (clientSalt.size != 16) return
+                val pending = if (viaRelay) pendingRelay[id]
+                    else conn?.let { pendingLocal[it] } ?: return
+                if (pending == null) {
+                    plainReply(conn, viaRelay, msg("error", "d" to id, "message" to
+                        "Handshake expired — reconnecting."))
+                    return
+                }
+                // Try strong (code+QR secret) first; if the client paired
+                // manually with code only, its auth2 will not decrypt
+                // under the strong key and we retry code-only, flagged.
+                val strong = SimCrypto.deriveKeys(Prefs.pairingCode(this),
+                    Prefs.pairingSecret(this), pending.gwSalt, clientSalt)
+                val sess = SimSession(id, name.ifBlank { "iPhone" },
+                    if (viaRelay) "internet" else "local", strong, pending.nonce)
+                sess.strongPairing = true
+                pendingFallback[id] = SimCrypto.deriveKeys(Prefs.pairingCode(this),
+                    "", pending.gwSalt, clientSalt)
+                if (viaRelay) sessionsByDevice[id] = sess
+                else if (conn != null) sessionsByConn[conn] = sess
             }
-            else -> {
-                if (!viaRelay && conn != null && authed[conn] != true) { reply(msg("auth_fail")); return }
-                if (deviceId.isNotBlank())
-                    registerDevice(deviceId, deviceName, if (viaRelay) "internet" else "local", conn)
-                handleCommand(reply, o, deviceId, deviceName)
+            "enc" -> {
+                val id = o.optString("d")
+                val sess = if (viaRelay) sessionsByDevice[id]
+                    else conn?.let { sessionsByConn[it] }
+                if (sess == null || sess.deviceId != id) return
+                var plain = sess.decryptText(o.optString("n"), o.optString("c"))
+                if (plain == null && !sess.authed) {
+                    // Maybe code-only pairing: swap in fallback keys once.
+                    val fb = pendingFallback.remove(id)
+                    if (fb != null) {
+                        val retry = SimSession(id, sess.deviceName, sess.transport,
+                            fb, sess.authNonce)
+                        retry.strongPairing = false
+                        if (viaRelay) sessionsByDevice[id] = retry
+                        else if (conn != null) sessionsByConn[conn] = retry
+                        plain = retry.decryptText(o.optString("n"), o.optString("c"))
+                        if (plain != null) { handleEncrypted(retry, plain); return }
+                    }
+                }
+                if (plain == null) {
+                    diag("Encrypted message failed verification from ${sess.deviceName} — dropped")
+                    return
+                }
+                handleEncrypted(sess, plain)
             }
+            // Legacy plaintext protocol (v1.3 client): fail PLAINLY in a
+            // message type the old app displays. Never silently ignore,
+            // never execute plaintext commands.
+            "auth", "hello", "dial", "answer", "reject", "hangup", "ping",
+            "get_status", "send_sms", "dtmf" -> {
+                diag("Old plaintext client refused (${o.optString("type")}) — upgrade message sent")
+                plainReply(conn, viaRelay, msg("error", "message" to upgradeErrorText()))
+            }
+            else -> diag("Unknown plaintext message ignored: ${o.optString("type")}")
         }
+    }
+    private val pendingFallback = ConcurrentHashMap<String, SimCrypto.SessionKeys>()
+    private fun handleEncrypted(sess: SimSession, plain: String) {
+        val o = try { JSONObject(plain) } catch (e: Exception) { return }
+        val reply = sessionReply(sess)
+        if (!sess.authed) {
+            if (o.optString("type") != "auth2") {
+                reply(msg("error", "message" to "Not authenticated — reconnecting."))
+                return
+            }
+            val expected = sha256(Prefs.pairingCode(this) + ":" + sess.authNonce)
+            if (o.optString("token") != expected) {
+                audit("Pairing FAILED for ${sess.deviceName} (${sess.transport}) — wrong code")
+                reply(msg("auth_fail", "message" to
+                    "Pairing failed — wrong code. Scan the QR on the S8 gateway."))
+                return
+            }
+            sess.authed = true
+            sess.deviceName = o.optString("deviceName").ifBlank { sess.deviceName }
+            registerDevice(sess.deviceId, sess.deviceName, sess.transport,
+                sessionsByConn.entries.firstOrNull { it.value === sess }?.key)
+            audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
+                if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
+            reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.4.0"))
+            broadcastStatus(); sendCallSnapshot(reply)
+            return
+        }
+        handleCommand(reply, o, sess.deviceId, sess.deviceName)
     }
     private fun handleCommand(reply: (String) -> Unit, o: JSONObject, deviceId: String = "", deviceName: String = "") {
         when (o.optString("type")) {
@@ -420,6 +722,26 @@ class GatewayService : Service() {
                 Prefs.removeBlocked(this, n); diag("Blocked number removed: $n")
                 broadcastStatus()
             }
+            // Remote gateway lock toggle from the owner's iPhone.
+            "set_lock" -> {
+                val on = o.optBoolean("enabled", true)
+                Prefs.setLockEnabled(this, on)
+                if (on) ControlLock.relock()
+                audit("Call-control lock turned ${if (on) "ON" else "OFF"} from iPhone ($deviceName)")
+                broadcastStatus()
+            }
+            "revoke_device" -> {
+                val id = o.optString("id")
+                if (id.isNotBlank() && id != deviceId)
+                    setDeviceRevoked(id, true, deviceName.ifBlank { "iPhone" })
+                else if (id == deviceId)
+                    reply(msg("error", "message" to "You cannot revoke this device from itself — revoke it on the S8 or another paired phone."))
+            }
+            "unrevoke_device" -> {
+                val id = o.optString("id")
+                if (id.isNotBlank()) setDeviceRevoked(id, false, deviceName.ifBlank { "iPhone" })
+            }
+            "get_diagnostics" -> reply(msg("diagnostics", "text" to diagnosticsExport()))
         }
     }
     fun onSmsReceived(address: String, body: String, date: Long) =
@@ -498,6 +820,7 @@ class GatewayService : Service() {
                 "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
             return
         }
+        audit("Answer tapped by ${deviceName.ifBlank { deviceId }}")
         diag("Answer requested by ${deviceName.ifBlank { deviceId }} at ${System.currentTimeMillis()} (state=${callStateName()}, defaultDialer=${isDefaultDialer()}, owner=${callOwnerId ?: "none"})")
         // Preferred: real Call object via InCallService (default phone app).
         // Audio capture starts AFTER the answer is issued: opening
@@ -534,6 +857,7 @@ class GatewayService : Service() {
     private fun reject(deviceId: String) {
         if (testCallActive) { endTestCall("rejected"); return }
         // Any ringing client may reject; first tap wins.
+        audit("Reject tapped (state=${callStateName()})")
         diag("Reject requested (state=${callStateName()})")
         if (CallService.instance?.reject() == true) diag("Reject sent via InCallService")
         else endCall("reject")
@@ -559,6 +883,7 @@ class GatewayService : Service() {
         if (callOwnerId != null && deviceId.isNotBlank() && callOwnerId != deviceId) {
             reply(msg("error", "message" to "Call is on $callOwnerName")); return
         }
+        audit("End tapped by $deviceId (state=${callStateName()})")
         diag("Hangup requested by $deviceId (state=${callStateName()})")
         if (CallService.instance?.disconnect() == true) diag("End sent via InCallService")
         else endCall("hangup")
