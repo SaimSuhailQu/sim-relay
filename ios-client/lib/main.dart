@@ -29,7 +29,7 @@ class Relay {
   bool connected = false, authed = false;
   String status = 'Not connected', sim = '';
   String callState = 'idle', callNumber = '', callName = '';
-  List<dynamic> contacts = [], callLog = [], sms = [];
+  List<dynamic> contacts = <dynamic>[], callLog = <dynamic>[], sms = <dynamic>[];
   final Map<String, String> smsStatus = {};
   void Function() onChange = () {};
   static const audioChannel = MethodChannel('simrelay/audio');
