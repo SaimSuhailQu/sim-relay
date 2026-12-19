@@ -11,16 +11,25 @@
    "bundleIdentifier": "com.simrelay.simRelayClient",
    "developerName": "Saim Suhail",
    "subtitle": "Your SIM number on a non-PTA iPhone",
-   "version": "1.3.6",
+   "version": "1.3.7",
    "versionDate": "2026-12-19",
-   "versionDescription": "SIM Relay v1.3.6 — background incoming calls + silent audio fix. Backgrounded app now rings with a repeating time-sensitive notification: keepalive restarts itself after interruptions (real call/Siri/alarm), background refresh wakes it, dead socket auto-reconnects and replays a still-ringing call. Honest limit: if you force-quit (swipe away) the app, iOS stops it completely and no sideloaded app can receive calls (no VoIP push) — leave it in the app switcher. Call audio: keepalive engine no longer fights the call session, ending a call hands the session back to keepalive (before, background survival died after every call), gateway capture auto-falls-back if VOICE_CALL feeds silence, audio starts on dial/answer, frame counters shown in-call. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
-   "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.6/sim-relay-client.ipa",
+   "versionDescription": "SIM Relay v1.3.7 — incoming 'number is powered off' fix. Every reject/disconnect path is now guarded and logged: the block list only auto-rejects a strict full-number match on a ringing incoming call (before, a 7-digit suffix could false-match and non-ringing/outgoing calls to a blocked number were disconnected); reject can no longer disconnect an active call; a stale previous call can no longer swallow a fresh incoming call as call-waiting; gateway audio capture starts after the answer is issued and can never crash the call. Disconnect cause (LOCAL/REMOTE/MISSED/REJECTED/ERROR...) is logged on the gateway and shown in the iPhone diagnostics log, so any future dropped call names itself. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
+   "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.7/sim-relay-client.ipa",
    "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
    "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
    "tintColor": "3CDC78",
-   "size": 7040200,
+   "size": 7040292,
    "minOSVersion": "13.0",
    "versions": [
+    {
+     "version": "1.3.7",
+     "buildVersion": "18",
+     "date": "2026-12-19T17:07:40Z",
+     "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.7/sim-relay-client.ipa",
+     "size": 7040292,
+     "minOSVersion": "13.0",
+     "localizedDescription": "SIM Relay v1.3.7 — incoming 'number is powered off' fix. Every reject/disconnect path is now guarded and logged: the block list only auto-rejects a strict full-number match on a ringing incoming call (before, a 7-digit suffix could false-match and non-ringing/outgoing calls to a blocked number were disconnected); reject can no longer disconnect an active call; a stale previous call can no longer swallow a fresh incoming call as call-waiting; gateway audio capture starts after the answer is issued and can never crash the call. Disconnect cause (LOCAL/REMOTE/MISSED/REJECTED/ERROR...) is logged on the gateway and shown in the iPhone diagnostics log, so any future dropped call names itself. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+    },
     {
      "version": "1.3.6",
      "buildVersion": "17",
@@ -142,6 +151,16 @@
   }
  ],
  "news": [
+  {
+   "title": "SIM Relay v1.3.7 — incoming powered-off fix",
+   "identifier": "release-v1.3.7",
+   "caption": "Every reject/disconnect path guarded and logged; block list only strict-matches a ringing incoming call; disconnect cause shown in diagnostics. Update BOTH sides.",
+   "date": "2026-12-19",
+   "tintColor": "3CDC78",
+   "notify": true,
+   "url": "https://github.com/SaimSuhailQu/sim-relay-source/releases/tag/v1.3.7",
+   "appID": "com.simrelay.simRelayClient"
+  },
   {
    "title": "SIM Relay v1.3.6",
    "identifier": "v1.3.6",
