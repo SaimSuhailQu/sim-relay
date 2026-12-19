@@ -11,16 +11,25 @@
       "bundleIdentifier": "com.simrelay.simRelayClient",
       "developerName": "Saim Suhail",
       "subtitle": "Your SIM number on a non-PTA iPhone",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "versionDate": "2026-12-19",
-      "versionDescription": "SIM Relay v1.1.1 \u2014 fixes crash after notification permission prompt (audio keepalive format) and on every launch after. Startup hardened: first frame renders before notifications/connection/keepalive. Multi-device + background keepalive from v1.1.0 included.",
-      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.1/sim-relay-client.ipa",
+      "versionDescription": "SIM Relay v1.1.2 \u2014 gateway APK now properly signed; fixes 'App not installed' on the Galaxy S8. iPhone client unchanged from v1.1.1 apart from version.",
+      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.2/sim-relay-client.ipa",
       "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
       "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
       "tintColor": "3CDC78",
-      "size": 6956748,
+      "size": 6956745,
       "minOSVersion": "13.0",
       "versions": [
+        {
+          "version": "1.1.2",
+          "buildVersion": "6",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.2/sim-relay-client.ipa",
+          "size": 6956745,
+          "minOSVersion": "13.0",
+          "localizedDescription": "SIM Relay v1.1.2 \u2014 gateway APK now properly signed; fixes 'App not installed' on the Galaxy S8. iPhone client unchanged from v1.1.1 apart from version."
+        },
         {
           "version": "1.1.1",
           "buildVersion": "5",
@@ -52,6 +61,16 @@
     }
   ],
   "news": [
+    {
+      "title": "SIM Relay v1.1.2 Released!",
+      "identifier": "release-v1.1.2",
+      "caption": "Signed gateway APK \u2014 S8 install fixed.",
+      "date": "2026-12-19",
+      "tintColor": "3CDC78",
+      "notify": true,
+      "url": "https://github.com/SaimSuhailQu/sim-relay-source/releases/tag/v1.1.2",
+      "appID": "com.simrelay.simRelayClient"
+    },
     {
       "title": "SIM Relay v1.1.1 Released!",
       "identifier": "release-v1.1.1",
