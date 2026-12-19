@@ -548,11 +548,20 @@ class Relay {
     });
   }
   Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
+  bool _droppedAudioLogged = false;
   void _playAudio(Uint8List frame) {
+    // Count reception BEFORE the play gate: ↓0 must mean no frames
+    // arrived, not frames dropped by state/owner gating.
+    audioFrames++; lastAudioFrame = DateTime.now();
     // Only during an active call on the answering device. Idle frames
     // must never reach native play() (it used to auto-start the mic).
-    if (callState != 'active' || !isCallOwner) return;
-    lastAudioFrame = DateTime.now(); audioFrames++;
+    if (callState != 'active' || !isCallOwner) {
+      if (!_droppedAudioLogged) {
+        _droppedAudioLogged = true;
+        diag('Audio frame received but not played: state=$callState owner=$isCallOwner');
+      }
+      return;
+    }
     audioChannel.invokeMethod('play', frame).catchError((_) => null);
   }
 }

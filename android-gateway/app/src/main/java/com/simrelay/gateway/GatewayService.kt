@@ -118,7 +118,7 @@ class GatewayService : Service() {
                         "ownerId" to "", "ownerName" to ""))
                 }
             }, 6000)
-            "active" -> startAudio()
+            "active" -> { audio?.callActive = true; startAudio(); audio?.callActive = true }
             "ended", "missed" -> {
                 audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
                 wasRinging = false; wasActive = false
@@ -389,7 +389,7 @@ class GatewayService : Service() {
     }
     private fun handleCommand(reply: (String) -> Unit, o: JSONObject, deviceId: String = "", deviceName: String = "") {
         when (o.optString("type")) {
-            "ping" -> { reply(msg("pong")); broadcastStatus() }
+            "ping" -> { reply(msg("pong")); Handler(Looper.getMainLooper()).post { broadcastStatus() } }
             "get_status" -> { broadcastStatus(); sendCallSnapshot(reply) }
             "get_contacts" -> reply(msg("contacts", "items" to DataProviders.contacts(this)))
             "get_call_log" -> reply(msg("call_log", "items" to DataProviders.callLog(this)))
@@ -597,7 +597,9 @@ class GatewayService : Service() {
             if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
                 { text -> diag(text) })
             if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0 }
+            audio?.callActive = lastEmittedState == "active"
             audio?.start(Prefs.audioMode(this))
+            audio?.callActive = lastEmittedState == "active"
         } catch (e: Exception) {
             diag("Audio start failed (call unaffected): ${e.javaClass.simpleName} ${e.message}")
         }

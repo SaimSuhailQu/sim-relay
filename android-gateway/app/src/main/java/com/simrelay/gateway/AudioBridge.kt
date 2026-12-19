@@ -2,30 +2,50 @@ package com.simrelay.gateway
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.*
+import java.util.concurrent.ArrayBlockingQueue
 import kotlin.concurrent.thread
 
 /** Streams call audio as 16 kHz mono PCM16, 20 ms frames (640 bytes).
- *  Capture tries VOICE_CALL then VOICE_DOWNLINK then MIC (acoustic fallback).
- *  A source that initialises but returns pure silence (Samsung HAL does
- *  this for VOICE_CALL in some states) is detected within ~2s and the
- *  next source is tried automatically — that was a silent-call cause.
- *  Playback uses STREAM_VOICE_CALL; whether the far end hears it depends on
- *  the device audio HAL — acoustic mode (speaker+mic) is the fallback. */
+ *
+ *  v1.3.9 capture supervisor. The v1.3.6 silence fallback burned through
+ *  VOICE_CALL -> VOICE_DOWNLINK -> MIC during ringing/dialing silence
+ *  (capture started ~600 ms after dial/answer, far end not talking yet),
+ *  landing on MIC — which Samsung mutes/errors during a telecom call —
+ *  and then never recovered: read() errors looped forever, zero frames
+ *  sent, iPhone "waiting for audio" (screenshot 2026-12-19 23:12,
+ *  gateway sent 0, source MIC). v1.2.0 worked because it stayed on the
+ *  first initialised source (VOICE_CALL).
+ *
+ *  Rules now:
+ *  - Silence only counts toward fallback while the call is ACTIVE.
+ *  - Read errors (n <= 0) are logged and count toward switching source;
+ *    a dead source can never loop forever sending nothing.
+ *  - Sources CYCLE (VOICE_CALL -> DOWNLINK -> MIC -> VOICE_CALL ...)
+ *    until one actually hears sound, then it locks for the call.
+ *  - Every frame read is sent, silent or not, so counters always climb
+ *    while capture is alive.
+ *  - MIC source = acoustic: speakerphone on so the mic can hear.
+ *  - Playback is a bounded queue + writer thread: AudioTrack.write()
+ *    blocking used to stall the WebSocket reader thread (748 ms ping). */
 class AudioBridge(private val ctx: Context,
                   private val send: (ByteArray) -> Unit,
                   private val diag: (String) -> Unit = {}) {
     @Volatile var running = false; private set
-    var captureSourceUsed = "none"; private set
+    @Volatile var captureSourceUsed = "none"; private set
     @Volatile var framesCaptured = 0L; private set
     @Volatile var framesPlayed = 0L; private set
     @Volatile var silentFrames = 0L; private set
+    @Volatile var callActive = false
     private var record: AudioRecord? = null
     private var track: AudioTrack? = null
     private val rate = 16000
     @Volatile private var generation = 0
+    private val playQueue = ArrayBlockingQueue<ByteArray>(12) // ~240 ms max
 
     private fun sourcesFor(mode: String): List<Int> =
-        if (mode == "acoustic") listOf(MediaRecorder.AudioSource.MIC)
+        if (mode == "acoustic") listOf(MediaRecorder.AudioSource.MIC,
+                    MediaRecorder.AudioSource.VOICE_CALL,
+                    MediaRecorder.AudioSource.VOICE_DOWNLINK)
         else listOf(MediaRecorder.AudioSource.VOICE_CALL,
                     MediaRecorder.AudioSource.VOICE_DOWNLINK,
                     MediaRecorder.AudioSource.MIC)
@@ -47,23 +67,32 @@ class AudioBridge(private val ctx: Context,
     private fun startInner(mode: String) {
         running = true
         framesCaptured = 0; framesPlayed = 0; silentFrames = 0
+        playQueue.clear()
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (mode == "acoustic") { am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true }
         track = AudioTrack(AudioManager.STREAM_VOICE_CALL, rate, AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT, maxOf(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 1280),
             AudioTrack.MODE_STREAM)
         track?.play()
-        startCapture(mode, 0)
+        val gen = generation
+        thread(isDaemon = true) { // playback writer, never blocks WS thread
+            while (running && gen == generation) {
+                val frame = try { playQueue.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                    catch (e: Exception) { null } ?: continue
+                try {
+                    val written = track?.write(frame, 0, frame.size) ?: -1
+                    if (written > 0) framesPlayed++
+                } catch (e: Exception) { }
+            }
+        }
+        startCapture(mode, 0, cycle = 0)
     }
 
     @SuppressLint("MissingPermission")
-    private fun startCapture(mode: String, index: Int) {
+    private fun startCapture(mode: String, index: Int, cycle: Int) {
+        if (!running) return
         val sources = sourcesFor(mode)
-        if (index >= sources.size) {
-            diag("Audio capture: ALL sources silent/failed — switch to Acoustic in iPhone Settings")
-            captureSourceUsed = "none"; return
-        }
-        val src = sources[index]
+        val src = sources[index % sources.size]
         val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val r = try {
             AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 1280))
@@ -71,24 +100,33 @@ class AudioBridge(private val ctx: Context,
         if (r == null || r.state != AudioRecord.STATE_INITIALIZED) {
             diag("Audio capture ${nameOf(src)} failed to initialise, trying next")
             try { r?.release() } catch (e: Exception) {}
-            startCapture(mode, index + 1); return
+            rotate(mode, index, cycle, delayMs = 300); return
         }
         record = r; captureSourceUsed = nameOf(src)
         val gen = ++generation
-        diag("Audio capture started: ${nameOf(src)}")
+        if (src == MediaRecorder.AudioSource.MIC) {
+            // Acoustic: far-end voice must come out of the S8 speaker.
+            try {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true
+            } catch (e: Exception) { }
+        }
+        diag("Audio capture started: ${nameOf(src)} (cycle $cycle, callActive=$callActive)")
         try { r.startRecording() } catch (e: Exception) {
             diag("Audio capture ${nameOf(src)} start failed: ${e.message}, trying next")
-            startCapture(mode, index + 1); return
+            try { r.release() } catch (e2: Exception) {}
+            rotate(mode, index, cycle, delayMs = 300); return
         }
         thread(isDaemon = true) {
             val buf = ByteArray(640)
-            var framesThisSource = 0L
+            var activeSilentFrames = 0L
+            var errorStreak = 0
             var heardSound = false
             while (running && gen == generation) {
-                val n = try { record?.read(buf, 0, buf.size) ?: -1 } catch (e: Exception) { -1 }
+                val n = try { r.read(buf, 0, buf.size) } catch (e: Exception) { -99 }
                 if (n > 0) {
-                    framesCaptured++; framesThisSource++
-                    // Peak amplitude of this frame (PCM16 LE).
+                    errorStreak = 0
+                    framesCaptured++
                     var peak = 0
                     var i = 0
                     while (i + 1 < n) {
@@ -97,30 +135,59 @@ class AudioBridge(private val ctx: Context,
                         if (a > peak) peak = a
                         i += 2
                     }
-                    if (peak > 64) heardSound = true else silentFrames++
-                    send(buf.copyOf(n))
-                    // ~2.5s of exact silence from a call source = HAL is
-                    // feeding zeros; fall through to the next source.
-                    if (!heardSound && framesThisSource >= 125 && index + 1 < sources.size) {
-                        diag("Audio capture ${nameOf(src)} silent for 2.5s — falling back to ${nameOf(sources[index + 1])}")
+                    if (peak > 64) {
+                        if (!heardSound) diag("Audio capture ${nameOf(src)} HEARD SOUND (peak $peak) — locked for this call")
+                        heardSound = true; activeSilentFrames = 0
+                    } else {
+                        silentFrames++
+                        if (callActive && !heardSound) activeSilentFrames++
+                    }
+                    send(buf.copyOf(n)) // silent frames sent too: counters climb
+                    // 4 s of silence WHILE ACTIVE and never heard sound:
+                    // HAL is feeding zeros on this source; rotate.
+                    if (!heardSound && activeSilentFrames >= 200) {
+                        diag("Audio capture ${nameOf(src)} silent 4s while call active — rotating to ${nameOf(sources[(index + 1) % sources.size])}")
                         try { r.stop(); r.release() } catch (e: Exception) {}
-                        if (running && gen == generation) startCapture(mode, index + 1)
+                        if (running && gen == generation) rotate(mode, index, cycle, delayMs = 0)
                         break
                     }
-                } else Thread.sleep(5)
+                } else {
+                    // Read error / muted source: the old code looped here
+                    // forever sending nothing. Log and rotate.
+                    errorStreak++
+                    if (errorStreak == 1 || errorStreak % 100 == 0)
+                        diag("Audio capture ${nameOf(src)} read returned $n (streak $errorStreak)")
+                    if (errorStreak >= 50) { // ~0.5-1 s of errors
+                        diag("Audio capture ${nameOf(src)} dead (read errors) — rotating to ${nameOf(sources[(index + 1) % sources.size])}")
+                        try { r.stop(); r.release() } catch (e: Exception) {}
+                        if (running && gen == generation) rotate(mode, index, cycle, delayMs = 300)
+                        break
+                    }
+                    Thread.sleep(10)
+                }
             }
         }
     }
 
+    private fun rotate(mode: String, index: Int, cycle: Int, delayMs: Long) {
+        if (!running) return
+        val sources = sourcesFor(mode)
+        val next = index + 1
+        val nextCycle = if (next % sources.size == 0) cycle + 1 else cycle
+        if (delayMs > 0) thread(isDaemon = true) {
+            Thread.sleep(delayMs)
+            if (running) startCapture(mode, next, nextCycle)
+        } else startCapture(mode, next, nextCycle)
+    }
+
     fun play(frame: ByteArray) {
-        try {
-            val written = track?.write(frame, 0, frame.size) ?: -1
-            if (written > 0) framesPlayed++
-        } catch (e: Exception) { }
+        if (!running) return
+        if (!playQueue.offer(frame)) { playQueue.poll(); playQueue.offer(frame) } // drop oldest
     }
     fun stop() {
         if (running) diag("Audio stopped: captured=$framesCaptured played=$framesPlayed silent=$silentFrames source=$captureSourceUsed")
-        running = false; generation++
+        running = false; generation++; callActive = false
+        playQueue.clear()
         try { record?.stop(); record?.release() } catch (e: Exception) { }
         try { track?.stop(); track?.release() } catch (e: Exception) { }
         record = null; track = null; captureSourceUsed = "none"
