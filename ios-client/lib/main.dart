@@ -81,13 +81,16 @@ class Relay {
     }
     deviceName = (p.getString('deviceName') ?? 'iPhone').trim();
     if (deviceName.isEmpty) deviceName = 'iPhone';
-    if (p.getBool('keepalive') ?? true) startKeepalive();
     if (code.isEmpty) { status = 'Enter pairing code in Settings'; onChange(); return; }
     final url = mode == 'internet'
         ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client'
         : 'ws://$host:8765';
     if (mode == 'internet' && relayUrl.isEmpty) { status = 'Enter relay URL in Settings'; onChange(); return; }
     if (mode == 'local' && host.isEmpty) { status = 'Enter S8 local IP in Settings'; onChange(); return; }
+    if (p.getBool('keepalive') ?? true) {
+      // Deferred + guarded: keepalive audio must never block/crash launch.
+      Future<void>.delayed(const Duration(seconds: 2), startKeepalive);
+    }
     try { await ch?.sink.close(); } catch (_) {}
     status = 'Connecting…'; authed = false; onChange();
     ch = WebSocketChannel.connect(Uri.parse(url));
@@ -207,7 +210,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     relay.onChange = () { if (mounted) setState(() {}); };
     relay.diag('App started');
     WidgetsBinding.instance.addObserver(this);
-    relay.initNotif().whenComplete(() => relay.connect());
+    // First frame renders before ANY optional startup. Notification
+    // permission and connection run independently, neither chained off
+    // the other, so a failure in one cannot take down launch.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      relay.connect();
+      Future<void>.delayed(const Duration(seconds: 1), relay.initNotif);
+    });
   }
   @override
   void dispose() { WidgetsBinding.instance.removeObserver(this); super.dispose(); }

@@ -9,7 +9,13 @@ import AVFoundation
   private var audioSink: FlutterEventSink?
   // Optional, never force-unwrapped: if the format cannot be created the
   // audio path disables itself instead of crashing the app at launch.
+  // Wire format to/from the gateway: 16 kHz Int16 mono PCM.
   private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
+  // AVAudioEngine graph format MUST be Float32: connecting/scheduling an
+  // Int16 player raises an uncatchable NSException (the v1.1.0 launch crash:
+  // keepalive started right after the notification prompt on first open,
+  // then on every tap once permission was persisted).
+  private let graphFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
   private var channelsRegistered = false
   private var keepaliveEngine: AVAudioEngine?
   private var keepalivePlayer: AVAudioPlayerNode?
@@ -58,13 +64,13 @@ import AVFoundation
   }
 
   private func startAudio() {
-    guard let format = format else { return }
+    guard let format = format, let graphFormat = graphFormat else { return }
     let session = AVAudioSession.sharedInstance()
     try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
     try? session.setActive(true)
     engine = AVAudioEngine(); player = AVAudioPlayerNode()
     engine.attach(player)
-    engine.connect(player, to: engine.mainMixerNode, format: format)
+    engine.connect(player, to: engine.mainMixerNode, format: graphFormat)
     let input = engine.inputNode
     let inFormat = input.outputFormat(forBus: 0)
     guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
@@ -87,7 +93,7 @@ import AVFoundation
   // WebSocket) alive in the background so incoming calls/SMS can alert.
   // Costs some battery; user-toggleable in Settings, default ON.
   private func startKeepalive() {
-    guard keepaliveEngine == nil, let format = format else { return }
+    guard keepaliveEngine == nil, let format = graphFormat else { return }
     let session = AVAudioSession.sharedInstance()
     try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
     try? session.setActive(true)
@@ -109,14 +115,14 @@ import AVFoundation
     try? AVAudioSession.sharedInstance().setActive(false)
   }
   private func play(_ data: Data) {
-    guard let format = format else { return }
+    guard let graphFormat = graphFormat else { return }
     let frames = AVAudioFrameCount(data.count / 2)
-    guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+    guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: graphFormat, frameCapacity: frames),
+          let out = buffer.floatChannelData else { return }
     buffer.frameLength = frames
     data.withUnsafeBytes { raw in
-      if let base = raw.baseAddress, let ch = buffer.int16ChannelData {
-        memcpy(ch[0], base, data.count)
-      }
+      let src = raw.bindMemory(to: Int16.self)
+      for i in 0..<Int(frames) { out[0][i] = Float(src[i]) / 32768.0 }
     }
     if !engine.isRunning { startAudio() }
     guard engine.isRunning else { return }
