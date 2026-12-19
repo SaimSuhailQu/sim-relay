@@ -67,6 +67,7 @@ import BackgroundTasks
       case "set_speaker":
         // Echo-safe toggle: earpiece (override off) vs loudspeaker.
         let speaker = (call.arguments as? Bool) ?? true
+        guard self?.callAudioActive == true else { result(nil); return }
         try? AVAudioSession.sharedInstance()
           .overrideOutputAudioPort(speaker ? .speaker : .none)
         result(nil)
@@ -197,7 +198,17 @@ import BackgroundTasks
   private func startKeepalive() -> String {
     keepaliveWanted = true
     if callAudioActive { return "deferred: call audio active" }
-    if keepaliveEngine?.isRunning == true { return "already running" }
+    // Idle = playback ONLY. Defensively tear down any call-audio state
+    // (input tap + engine) so the mic can never stay live while idle,
+    // and if a previous call left the session in playAndRecord, restart
+    // keepalive to force the category back to .playback (no mic input,
+    // no orange mic indicator). Background audio survival needs only
+    // playback — record is not required.
+    engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
+    if keepaliveEngine?.isRunning == true,
+       AVAudioSession.sharedInstance().category == .playback {
+      return "already running (playback-only, mic off)"
+    }
     stopKeepaliveEngine()
     guard let format = graphFormat else { return "no audio format" }
     let session = AVAudioSession.sharedInstance()
@@ -232,7 +243,11 @@ import BackgroundTasks
     // setActive(false) here used to kill background survival after
     // every call, so the next incoming call never arrived.
     if keepaliveWanted { _ = startKeepalive() }
-    else { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+    else {
+      // Leave no playAndRecord session behind: mic indicator must go off.
+      try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
   }
 
   // Native QR scanner (AVFoundation) — no plugin, no extra entitlements,
@@ -318,8 +333,11 @@ import BackgroundTasks
       let src = raw.bindMemory(to: Int16.self)
       for i in 0..<Int(frames) { out[0][i] = Float(src[i]) / 32768.0 }
     }
-    if !engine.isRunning { _ = startAudio() }
-    guard engine.isRunning else { return }
+    // NEVER auto-start call audio here: a stray/late audio frame while
+    // idle used to switch the microphone on (playAndRecord + input tap)
+    // with nothing ever turning it off — the always-on mic indicator.
+    // Mic runs only when Dart explicitly starts it for an active call.
+    guard callAudioActive, engine.isRunning else { return }
     // Jitter control: if playback backlog exceeds ~240ms, drop this frame
     // to catch up instead of letting delay grow without bound.
     if scheduledFrames > 3840 { return }

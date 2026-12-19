@@ -423,7 +423,7 @@ class Relay {
         if (['idle', 'ended', 'missed'].contains(gwState) &&
             ['ringing', 'active', 'dialing'].contains(callState)) {
           diag('Status reconcile: gateway callState=$gwState, clearing stuck $callState screen');
-          callState = 'ended'; callStartedAt = null; stopAudio();
+          callState = 'ended'; callStartedAt = null; callOwnerId = ''; stopAudio();
           _stopRingAlerts();
           _callWatchdog?.cancel();
         }
@@ -449,11 +449,10 @@ class Relay {
         if (callState == 'ringing') {
           audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
           _startRingAlerts();
-          // Warm the audio engine during ringing so answer has no
-          // start-up gap (mic uplink stays gated until active).
-          startAudio();
+          // NO audio warm-up while ringing: starting the engine here
+          // switched the microphone on before answer (and on every
+          // paired iPhone). Mic starts only on answer/active owner.
         }
-        if (callState == 'dialing') startAudio();
         if (callState != 'ringing') _stopRingAlerts();
         if (callState == 'active' && isCallOwner) startAudio();
         if (callState == 'active' && !isCallOwner) {
@@ -512,7 +511,7 @@ class Relay {
       callName = ''; callOwnerId = deviceId; callOwnerName = deviceName;
       audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
       _armCallWatchdog(); onChange();
-      startAudio(); // capture/playback ready before the far end answers
+      // Mic stays off while dialing; it starts when the call is active.
     }
     if (o['type'] == 'answer') { _stopRingAlerts(); startAudio(); }
     if (o['type'] == 'hangup' || o['type'] == 'reject') _armEndWatchdog();
@@ -550,7 +549,9 @@ class Relay {
   }
   Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
   void _playAudio(Uint8List frame) {
-    if (!isCallOwner) return; // audio only on the answering device
+    // Only during an active call on the answering device. Idle frames
+    // must never reach native play() (it used to auto-start the mic).
+    if (callState != 'active' || !isCallOwner) return;
     lastAudioFrame = DateTime.now(); audioFrames++;
     audioChannel.invokeMethod('play', frame).catchError((_) => null);
   }
