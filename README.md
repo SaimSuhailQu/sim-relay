@@ -5,7 +5,8 @@ SIM stays in the S8 — lawful relay, no IMEI tricks, iPhone never registers on 
 ## Pieces
 - `android-gateway/` — Kotlin app for the S8: holds SIM, relays calls/SMS/contacts/call log, streams call audio.
 - `ios-client/` — Flutter iPhone app (Noir Graphite): dialer, recents, messages, contacts, settings.
-- `relay/` — optional internet relay server for away-from-home use.
+- `relay/` — optional internet relay server for away-from-home use (Node).
+- `relay-cloudflare/` — same relay on Cloudflare Workers (free, always-on, TLS included).
 
 ## Install
 1. S8: install `sim-relay-gateway.apk`, open it, grant ALL permissions (SMS, phone, contacts,
@@ -25,8 +26,12 @@ SIM stays in the S8 — lawful relay, no IMEI tricks, iPhone never registers on 
    public `SaimSuhailQu/sim-relay-source` repo (code stays private). On each new release,
    copy the IPA + APK + updated `sidestore_source.json` there. Manual IPA install also works. Settings → enter pairing
    code + S8 local IP (same Wi-Fi mode) → Save + connect. Allow microphone + notifications.
-3. Internet mode: deploy `relay/` (see relay/README.md), enter the same `wss://` URL in both apps,
-   iPhone Settings → Internet relay.
+3. Internet mode: deploy `relay-cloudflare/` to Cloudflare Workers free plan
+   (see relay-cloudflare/README.md; Node version in `relay/` also works). Enter the same
+   URL in both apps — format `wss://sim-relay.<your-subdomain>.workers.dev` (no path;
+   apps append `/?room=<pairing code>&role=...` themselves): S8 gateway "Internet relay
+   URL" field → Save + restart service; iPhone Settings → Internet relay URL → mode
+   Internet → Save + connect. No app update needed, current versions speak this protocol.
 
 ## Features
 QR/manual pairing with authenticated channel · SMS in/out incl. OTPs, threads, delivery status ·

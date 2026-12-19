@@ -1,0 +1,14 @@
+name = "sim-relay"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+# One Durable Object per pairing-code room.
+# SQLite-backed Durable Objects are available on the Workers FREE plan.
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "RelayRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayRoom"]
