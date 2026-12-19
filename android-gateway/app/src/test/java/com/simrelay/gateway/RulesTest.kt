@@ -41,7 +41,7 @@ class RulesTest {
         assertFalse(decide("03009998888", inCall = false).send) // no trigger
         assertTrue(decide("03009998888", inCall = false, silent = true).send)
         assertFalse(decide("03009998888", last = 900_000).send) // cooldown
-        assertTrue(decide("03009998888", last = 100_000).send)  // cooldown over
+        assertTrue(decide("03009998888", last = 100_000, now = 100_000 + 31 * 60_000).send) // cooldown over
     }
     @Test fun spamKeywords() {
         val kw = listOf("win prize", "lottery", " ")

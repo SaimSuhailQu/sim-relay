@@ -1660,8 +1660,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         if (list.isEmpty)
           Padding(padding: const EdgeInsets.all(24),
               child: Text(recentsSearch.isEmpty
-                  ? 'No recent calls yet.
-Connect to the gateway to sync.'
+                  ? 'No recent calls yet.\nConnect to the gateway to sync.'
                   : 'No recents match "$recentsSearch".',
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: dim))),
@@ -1678,8 +1677,7 @@ Connect to the gateway to sync.'
                   style: TextStyle(color: e['kind'] == 3 ? red : ink,
                       fontWeight: FontWeight.w600)),
               subtitle: Text('$kind · ${dt.day}/${dt.month} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}'
-                  '${note != null ? '
-Note: $note' : ''}',
+                  '${note != null ? '\nNote: $note' : ''}',
                   style: const TextStyle(color: dim)),
               isThreeLine: note != null,
               trailing: Row(mainAxisSize: MainAxisSize.min, children: [
