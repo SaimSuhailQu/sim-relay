@@ -11,16 +11,25 @@
       "bundleIdentifier": "com.simrelay.simRelayClient",
       "developerName": "Saim Suhail",
       "subtitle": "Your SIM number on a non-PTA iPhone",
-      "version": "1.1.3",
+      "version": "1.1.5",
       "versionDate": "2026-12-19",
-      "versionDescription": "SIM Relay v1.1.3 \u2014 iOS Phone-style keypad dialer (large circular keys, letters, green call button, Recents/Contacts/Keypad/Messages/Settings tabs) and full SSmart POS theme: ASCII waves background, Noir Graphite translucent cards with pattern showing through, frosted blur tab bar and status pill. Gateway APK signed (S8 'App not installed' fixed in v1.1.2) with the same theme.",
-      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.3/sim-relay-client.ipa",
+      "versionDescription": "SIM Relay v1.1.5 \u2014 gateway Android launcher icon fixed (adaptive + legacy icon, same artwork as iPhone). iPhone client unchanged apart from version. Install v1.1.5 only; v1.1.4 never install (CI icon check false-failed).",
+      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.5/sim-relay-client.ipa",
       "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
       "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
       "tintColor": "3CDC78",
       "size": 6937254,
       "minOSVersion": "13.0",
       "versions": [
+        {
+          "version": "1.1.5",
+          "buildVersion": "9",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.5/sim-relay-client.ipa",
+          "size": 6937254,
+          "minOSVersion": "13.0",
+          "localizedDescription": "SIM Relay v1.1.5 \u2014 gateway Android launcher icon fixed (adaptive + legacy icon, same artwork as iPhone). iPhone client unchanged apart from version. Install v1.1.5 only; v1.1.4 never install (CI icon check false-failed)."
+        },
         {
           "version": "1.1.3",
           "buildVersion": "7",
@@ -70,6 +79,16 @@
     }
   ],
   "news": [
+    {
+      "title": "SIM Relay v1.1.5 Released!",
+      "identifier": "release-v1.1.5",
+      "caption": "Gateway app icon fixed on Android.",
+      "date": "2026-12-19",
+      "tintColor": "3CDC78",
+      "notify": true,
+      "url": "https://github.com/SaimSuhailQu/sim-relay-source/releases/tag/v1.1.5",
+      "appID": "com.simrelay.simRelayClient"
+    },
     {
       "title": "SIM Relay v1.1.3 Released!",
       "identifier": "release-v1.1.3",
