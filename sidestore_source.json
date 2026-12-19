@@ -11,16 +11,25 @@
       "bundleIdentifier": "com.simrelay.simRelayClient",
       "developerName": "Saim Suhail",
       "subtitle": "Your SIM number on a non-PTA iPhone",
-      "version": "1.1.5",
+      "version": "1.2.0",
       "versionDate": "2026-12-19",
-      "versionDescription": "SIM Relay v1.1.5 \u2014 gateway Android launcher icon fixed (adaptive + legacy icon, same artwork as iPhone). iPhone client unchanged apart from version. Install v1.1.5 only; v1.1.4 never install (CI icon check false-failed).",
-      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.5/sim-relay-client.ipa",
+      "versionDescription": "SIM Relay v1.2.0 \u2014 call receiving + cut call fixed. Gateway now uses InCallService: on the S8 open SIM Relay Gateway and tap 'Set as default phone app' (Android only lets the default phone app answer/reject/end calls; before, end-call was silently refused). Answer/End buttons + diagnostics log on the gateway screen; every call command result also appears in iPhone Settings diagnostics. Update gateway APK and iPhone client both.",
+      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.2.0/sim-relay-client.ipa",
       "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
       "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
       "tintColor": "3CDC78",
-      "size": 6937254,
+      "size": 6937691,
       "minOSVersion": "13.0",
       "versions": [
+        {
+          "version": "1.2.0",
+          "buildVersion": "10",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.2.0/sim-relay-client.ipa",
+          "size": 6937691,
+          "minOSVersion": "13.0",
+          "localizedDescription": "SIM Relay v1.2.0 \u2014 call receiving + cut call fixed. Gateway now uses InCallService: on the S8 open SIM Relay Gateway and tap 'Set as default phone app' (Android only lets the default phone app answer/reject/end calls; before, end-call was silently refused). Answer/End buttons + diagnostics log on the gateway screen; every call command result also appears in iPhone Settings diagnostics. Update gateway APK and iPhone client both."
+        },
         {
           "version": "1.1.5",
           "buildVersion": "9",
@@ -79,6 +88,15 @@
     }
   ],
   "news": [
+    {
+      "title": "SIM Relay v1.2.0 \u2014 answer/end call fix",
+      "identifier": "release-v1.2.0",
+      "date": "2026-12-19",
+      "tintColor": "3CDC78",
+      "notify": true,
+      "url": "https://github.com/SaimSuhailQu/sim-relay-source/releases/tag/v1.2.0",
+      "appID": "com.simrelay.simRelayClient"
+    },
     {
       "title": "SIM Relay v1.1.5 Released!",
       "identifier": "release-v1.1.5",
