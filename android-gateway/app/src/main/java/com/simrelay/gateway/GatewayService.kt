@@ -3,7 +3,10 @@ import android.app.*
 import android.content.*
 import android.net.Uri
 import android.os.*
+import android.telecom.Call
 import android.telecom.TelecomManager
+import android.content.pm.PackageManager
+import android.Manifest
 import android.telephony.*
 import android.media.ToneGenerator
 import android.media.AudioManager
@@ -23,7 +26,41 @@ class GatewayService : Service() {
     companion object {
         @Volatile var instance: GatewayService? = null
         const val PORT = 8765
+        // Diagnostics: every call command + result, shown on the gateway
+        // screen and broadcast to clients (Settings -> Diagnostics log).
+        val diagLog = java.util.Collections.synchronizedList(mutableListOf<String>())
     }
+    fun diag(text: String) {
+        val line = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date()) + " " + text
+        synchronized(diagLog) { diagLog.add(0, line); while (diagLog.size > 80) diagLog.removeAt(diagLog.size - 1) }
+        broadcast(msg("diag", "message" to text))
+    }
+    fun isDefaultDialer(): Boolean = try {
+        getSystemService(TelecomManager::class.java).defaultDialerPackage == packageName
+    } catch (e: Exception) { false }
+    private fun hasPerm(perm: String) =
+        checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    fun callControlSummary(): String =
+        "Default phone app: ${if (isDefaultDialer()) "YES — answer/end enabled" else "NO — tap the button below"}\n" +
+        "Answer permission: ${if (hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)) "granted" else "NOT granted"}\n" +
+        "Call state: ${callStateName()}${if (ringingNumber.isNotBlank()) " · $ringingNumber" else ""}"
+    fun callStateName(): String = when {
+        CallService.currentCall != null -> CallService.stateName(CallService.currentCall!!.state)
+        lastCallState == TelephonyManager.CALL_STATE_RINGING -> "ringing"
+        lastCallState == TelephonyManager.CALL_STATE_OFFHOOK -> "active"
+        else -> "idle"
+    }
+    fun onTelecomCallState(call: Call, state: Int) {
+        val number = call.details?.handle?.schemeSpecificPart ?: ""
+        if (number.isNotBlank()) ringingNumber = number
+        diag("Telecom call ${CallService.stateName(state)}${if (number.isNotBlank()) " $number" else ""}")
+        // PhoneStateListener remains the broadcast source for ringing/
+        // active/ended; this just proves the InCallService holds the call.
+    }
+    // Local buttons on the gateway screen (same paths as client commands).
+    fun localAnswer() = answer("", "S8 gateway") { }
+    fun localHangup() = hangup("") { }
     private val authed = ConcurrentHashMap<WebSocket, Boolean>()
     // Multi-device: many clients paired at once (XS + 15 Pro + ...).
     data class Device(val id: String, @Volatile var name: String, val transport: String,
@@ -127,7 +164,9 @@ class GatewayService : Service() {
     }
     fun broadcastStatus() = broadcast(msg("status", "sim" to simInfo(), "relay" to relayAuthed,
         "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this),
-        "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName))
+        "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName,
+        "defaultDialer" to isDefaultDialer(),
+        "answerPermission" to hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)))
     private fun simInfo(): String = try {
         val tm = getSystemService(TelephonyManager::class.java)
         "${tm.networkOperatorName ?: "?"} · ${if (tm.simState == TelephonyManager.SIM_STATE_READY) "SIM ready" else "SIM state ${tm.simState}"}"
@@ -220,7 +259,12 @@ class GatewayService : Service() {
                 "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName)); return
         }
         claimCall(deviceId, deviceName)
+        if (!hasPerm(Manifest.permission.CALL_PHONE)) {
+            diag("Dial $number FAILED: CALL_PHONE permission not granted on S8")
+            broadcast(msg("error", "message" to "Dial failed: phone permission not granted on S8 gateway")); return
+        }
         try {
+            diag("Dial $number requested by ${deviceName.ifBlank { deviceId }}")
             startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             broadcast(msg("call_state", "state" to "dialing", "number" to number,
                 "name" to DataProviders.contactName(this, number),
@@ -234,24 +278,66 @@ class GatewayService : Service() {
                 "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
             return
         }
-        try { getSystemService(TelecomManager::class.java).acceptRingingCall() }
-        catch (e: Exception) { broadcast(msg("error", "message" to "Answer failed: ${e.message}")) }
+        diag("Answer requested by ${deviceName.ifBlank { deviceId }} (state=${callStateName()}, defaultDialer=${isDefaultDialer()})")
+        // Preferred: real Call object via InCallService (default phone app).
+        if (CallService.instance?.answer() == true) { diag("Answer sent via InCallService"); return }
+        // Fallback: acceptRingingCall needs ANSWER_PHONE_CALLS granted.
+        if (!hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)) {
+            diag("Answer FAILED: ANSWER_PHONE_CALLS not granted and gateway is not default phone app")
+            broadcast(msg("error", "message" to
+                "Answer failed: on the S8, set SIM Relay Gateway as default phone app (button in gateway app) and grant phone permissions"))
+            return
+        }
+        try {
+            getSystemService(TelecomManager::class.java).acceptRingingCall()
+            diag("Answer sent via acceptRingingCall — verifying…")
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (lastCallState == TelephonyManager.CALL_STATE_RINGING) {
+                    diag("Answer did NOT take effect (still ringing) — set gateway as default phone app on S8")
+                    broadcast(msg("error", "message" to
+                        "Answer did not take effect. On the S8 open SIM Relay Gateway and tap 'Set as default phone app', then retry."))
+                } else diag("Answer verified: call state ${callStateName()}")
+            }, 2000)
+        } catch (e: Exception) {
+            diag("Answer FAILED: ${e.javaClass.simpleName} ${e.message}")
+            broadcast(msg("error", "message" to "Answer failed: ${e.message}. Set gateway as default phone app on the S8."))
+        }
     }
     private fun reject(deviceId: String) {
         // Any ringing client may reject; first tap wins.
-        if (lastCallState == TelephonyManager.CALL_STATE_RINGING) endCall()
+        diag("Reject requested (state=${callStateName()})")
+        if (CallService.instance?.reject() == true) { diag("Reject sent via InCallService"); return }
+        endCall("reject")
     }
     private fun hangup(deviceId: String, reply: (String) -> Unit) {
         if (callOwnerId != null && deviceId.isNotBlank() && callOwnerId != deviceId) {
             reply(msg("error", "message" to "Call is on $callOwnerName")); return
         }
-        endCall()
+        diag("Hangup requested by $deviceId (state=${callStateName()})")
+        if (CallService.instance?.disconnect() == true) { diag("End sent via InCallService"); return }
+        endCall("hangup")
     }
-    private fun endCall() {
-        try { @Suppress("DEPRECATION") getSystemService(TelecomManager::class.java).endCall() }
-        catch (e: Exception) { broadcast(msg("error", "message" to "End call failed: ${e.message}")) }
+    private fun endCall(what: String) {
+        // TelecomManager.endCall() needs signature MODIFY_PHONE_STATE or
+        // the default-dialer role; without them it returns FALSE silently
+        // (no exception) — v1.1.5 ignored the result, so cut did nothing.
+        try {
+            @Suppress("DEPRECATION")
+            val ok = getSystemService(TelecomManager::class.java).endCall()
+            if (ok) diag("$what sent via TelecomManager.endCall")
+            else {
+                diag("$what FAILED: Android refused endCall (gateway is not default phone app)")
+                broadcast(msg("error", "message" to
+                    "End call refused by Android. On the S8 open SIM Relay Gateway and tap 'Set as default phone app', then retry."))
+            }
+        } catch (e: Exception) {
+            diag("$what FAILED: ${e.javaClass.simpleName} ${e.message}")
+            broadcast(msg("error", "message" to "End call failed: ${e.message}"))
+        }
     }
     private fun dtmf(digit: String) {
+        if (CallService.instance?.dtmf(digit) == true) { diag("DTMF $digit via InCallService"); return }
+        diag("DTMF $digit via tone generator (no InCallService call — may not reach the other side)")
         val tones = mapOf("0" to ToneGenerator.TONE_DTMF_0, "1" to ToneGenerator.TONE_DTMF_1, "2" to ToneGenerator.TONE_DTMF_2,
             "3" to ToneGenerator.TONE_DTMF_3, "4" to ToneGenerator.TONE_DTMF_4, "5" to ToneGenerator.TONE_DTMF_5,
             "6" to ToneGenerator.TONE_DTMF_6, "7" to ToneGenerator.TONE_DTMF_7, "8" to ToneGenerator.TONE_DTMF_8,

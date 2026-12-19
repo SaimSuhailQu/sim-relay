@@ -11,12 +11,19 @@ SIM stays in the S8 — lawful relay, no IMEI tricks, iPhone never registers on 
 1. S8: install `sim-relay-gateway.apk`, open it, grant ALL permissions (SMS, phone, contacts,
    call log, microphone), tap battery exemption, disable Samsung battery optimisation for the app.
    Note the pairing code + local IP shown. Keep S8 charged, SIM in, Wi-Fi/data on.
+   **Tap "Set as default phone app" and accept** — Android only lets the default
+   phone app (via InCallService) answer/reject/end calls and send real DTMF;
+   without it, end-call is refused silently by Android. The gateway screen shows
+   call-control status, Answer/End buttons, and a diagnostics log of every call
+   command and its result (also mirrored to the iPhone Settings diagnostics log).
+   Note: as default phone app, incoming calls show the gateway screen on the S8
+   instead of Samsung's call screen.
 2. iPhone: add the SideStore source — SideStore → Sources → + → paste
    `https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json`
    → Add Source → SIM Relay → Install (7-day refresh; updates appear automatically).
    This repo is private, so the source JSON, icon and release IPA are mirrored to the
    public `SaimSuhailQu/sim-relay-source` repo (code stays private). On each new release,
-   copy the IPA + updated `sidestore_source.json` there. Manual IPA install also works. Settings → enter pairing
+   copy the IPA + APK + updated `sidestore_source.json` there. Manual IPA install also works. Settings → enter pairing
    code + S8 local IP (same Wi-Fi mode) → Save + connect. Allow microphone + notifications.
 3. Internet mode: deploy `relay/` (see relay/README.md), enter the same `wss://` URL in both apps,
    iPhone Settings → Internet relay.

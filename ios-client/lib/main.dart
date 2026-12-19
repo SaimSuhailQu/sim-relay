@@ -104,6 +104,7 @@ class Relay {
   String callState = 'idle', callNumber = '', callName = '';
   String deviceId = '', deviceName = 'iPhone', callOwnerId = '', callOwnerName = '';
   List<dynamic> devices = <dynamic>[];
+  bool? defaultDialer;
   bool get isCallOwner => callOwnerId.isEmpty || callOwnerId == deviceId;
   List<dynamic> contacts = <dynamic>[], callLog = <dynamic>[], sms = <dynamic>[];
   final Map<String, String> smsStatus = {};
@@ -210,6 +211,14 @@ class Relay {
         status = 'Pairing failed — check code'; break;
       case 'status':
         sim = '${o['sim'] ?? ''}';
+        if (o.containsKey('defaultDialer')) {
+          final dd = o['defaultDialer'] == true;
+          if (dd != defaultDialer) {
+            defaultDialer = dd;
+            diag(dd ? 'Gateway is default phone app — answer/end enabled'
+                    : 'Gateway is NOT default phone app — answer/end may fail; set it on the S8');
+          }
+        }
         if (o['devices'] is List) devices = o['devices'] as List;
         break;
       case 'contacts': contacts = o['items'] ?? []; break;
@@ -234,14 +243,20 @@ class Relay {
         if (callState == 'ended' || callState == 'missed') { stopAudio(); callOwnerId = ''; }
         if (callState == 'missed') notify('Missed call', callName.isNotEmpty ? callName : callNumber);
         break;
+      case 'diag':
+        diag('Gateway: ${o['message']}');
+        break;
       case 'error':
-        status = '${o['message']}'; break;
+        status = '${o['message']}'; diag('Gateway error: ${o['message']}'); break;
     }
     onChange();
   }
 
   void send(Map<String, dynamic> o) {
     o['deviceId'] = deviceId; o['deviceName'] = deviceName;
+    if (['answer', 'reject', 'hangup', 'dial', 'dtmf'].contains(o['type'])) {
+      diag('Sent ${o['type']}${o['number'] != null ? ' ${o['number']}' : ''}');
+    }
     try { ch?.sink.add(jsonEncode(o)); } catch (_) {}
   }
   Future<void> startKeepalive() async {
@@ -693,7 +708,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     ]),
                     const Padding(padding: EdgeInsets.only(top: 14),
                         child: Text('If call audio is silent, switch to Acoustic and keep the S8 near you. '
-                            'Incoming call alerts need the app recently opened — sideloaded apps cannot use VoIP push.',
+                            'Incoming call alerts need the app recently opened — sideloaded apps cannot use VoIP push. '
+                            'For answer/end to work, on the S8 open SIM Relay Gateway and tap "Set as default phone app".',
                             style: TextStyle(color: dim))),
                   ]))),
               const SizedBox(height: 20),

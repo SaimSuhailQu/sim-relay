@@ -7,6 +7,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.*
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.view.Gravity
 import android.widget.*
 import android.graphics.drawable.GradientDrawable
@@ -18,12 +19,14 @@ import com.google.zxing.qrcode.QRCodeWriter
 class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var devicesView: TextView
+    private lateinit var callView: TextView
+    private lateinit var diagView: TextView
+    private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
+        Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS,
+        Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALL_LOG, Manifest.permission.RECORD_AUDIO)
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
-        val perms = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
-            Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS,
-            Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALL_LOG, Manifest.permission.RECORD_AUDIO)
-        requestPermissions(perms, 1)
+        requestPermissions(permsList, 1)
         val code = Prefs.pairingCode(this)
         val ip = localIp()
         // Noir Graphite + ASCII waves, same values as SSmart POS:
@@ -57,6 +60,26 @@ class MainActivity : Activity() {
         qr.setImageBitmap(qrBitmap("simrelay://pair?code=$code&host=$ip&port=${GatewayService.PORT}", 560))
         root.addView(qr, LinearLayout.LayoutParams(560, 560).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
+        root.addView(tv("Call control (answer / end)", 16f))
+        callView = tv("Checking…", 14f, "#8E8E93"); root.addView(callView)
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Set as default phone app (needed for answer/end)"
+            setOnClickListener { requestDefaultDialer() } })
+        val callRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        callRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Answer"; setOnClickListener { GatewayService.instance?.localAnswer(); refreshCall() } })
+        callRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#FF5A5A"))
+            text = "End / Reject"; setOnClickListener { GatewayService.instance?.localHangup(); refreshCall() } })
+        root.addView(callRow)
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = "Grant permissions again"; setOnClickListener { requestPermissions(permsList, 1) } })
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = "Open app settings (permissions)"; setOnClickListener {
+                try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
+        root.addView(tv("Diagnostics (call commands)", 16f))
+        diagView = tv("No call commands yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
+        root.addView(diagView)
         root.addView(tv("Connected devices", 16f))
         devicesView = tv("No clients paired yet", 14f, "#8E8E93"); root.addView(devicesView)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Refresh device list"; setOnClickListener { refreshDevices() } })
@@ -85,7 +108,35 @@ class MainActivity : Activity() {
     }
     override fun onResume() { super.onResume()
         status.text = if (GatewayService.instance != null) "Gateway running" else "Gateway starting…"
-        refreshDevices() }
+        refreshDevices(); refreshCall()
+        // Poll while visible so call state + diagnostics stay live.
+        val h = Handler(Looper.getMainLooper())
+        h.postDelayed(object : Runnable { override fun run() {
+            if (!isFinishing) { refreshCall(); h.postDelayed(this, 1000) } } }, 1000) }
+    override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); setIntent(intent); refreshCall() }
+    private fun refreshCall() {
+        if (!::callView.isInitialized) return
+        callView.text = GatewayService.instance?.callControlSummary()
+            ?: "Gateway starting…"
+        val log = synchronized(GatewayService.diagLog) { GatewayService.diagLog.take(12) }
+        diagView.text = if (log.isEmpty()) "No call commands yet" else log.joinToString("\n")
+    }
+    private fun requestDefaultDialer() {
+        val tm = getSystemService(TelecomManager::class.java)
+        if (tm.defaultDialerPackage == packageName) {
+            Toast.makeText(this, "Already the default phone app", Toast.LENGTH_SHORT).show(); return
+        }
+        try {
+            startActivity(Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
+                .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName))
+        } catch (e: Exception) {
+            try { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
+            catch (e2: Exception) {
+                Toast.makeText(this, "Settings → Apps → Default apps → Phone app → SIM Relay Gateway",
+                    Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     private fun refreshDevices() {
         devicesView.text = GatewayService.instance?.deviceSummary() ?: "Gateway starting…" }
     private fun startGateway() { startForegroundService(Intent(this, GatewayService::class.java)) }
