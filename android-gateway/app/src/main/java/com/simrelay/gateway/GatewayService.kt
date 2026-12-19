@@ -41,7 +41,32 @@ class GatewayService : Service() {
     } catch (e: Exception) { false }
     private fun hasPerm(perm: String) =
         checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    fun lockSummary(): String = when {
+        !Prefs.lockEnabled(this) -> "Call controls on this phone: UNLOCKED (lock turned off in settings)"
+        ControlLock.isTemporarilyUnlocked(this) ->
+            "Call controls on this phone: temporarily unlocked (re-locks when the call ends or after 2 minutes)"
+        !Prefs.hasPin(this) ->
+            "Call controls on this phone: LOCKED — no PIN set yet, tap below to set one"
+        else -> "Call controls on this phone: LOCKED (PIN needed to answer/end from the S8)"
+    }
+    // Status-only line shown on the S8 during a call (no cut control while locked).
+    fun callStatusLine(): String {
+        val who = DataProviders.contactName(this, ringingNumber)
+            .ifBlank { ringingNumber }.ifBlank { "unknown number" }
+        return when (callStateName()) {
+            "ringing" -> "Incoming call: $who — ringing"
+            "active", "holding" ->
+                if (callOwnerName.isNotBlank() && callOwnerName != "S8 gateway")
+                    "In call with $who — answered on $callOwnerName"
+                else "In call with $who"
+            "dialing", "connecting", "new" -> "Calling $who…"
+            "disconnecting" -> "Ending call…"
+            else -> "No call"
+        }
+    }
     fun callControlSummary(): String =
+        "${callStatusLine()}\n" +
+        "${lockSummary()}\n" +
         "Default phone app: ${if (isDefaultDialer()) "YES — answer/end enabled" else "NO — tap the button below"}\n" +
         "Answer permission: ${if (hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)) "granted" else "NOT granted"}\n" +
         "Call state: ${callStateName()}${if (ringingNumber.isNotBlank()) " · $ringingNumber" else ""}"
@@ -58,9 +83,23 @@ class GatewayService : Service() {
         // PhoneStateListener remains the broadcast source for ringing/
         // active/ended; this just proves the InCallService holds the call.
     }
-    // Local buttons on the gateway screen (same paths as client commands).
-    fun localAnswer() = answer("", "S8 gateway") { }
-    fun localHangup() = hangup("") { }
+    // Local buttons on the gateway screen. Gated by the control lock:
+    // while locked, an S8 tap can never answer/reject/end the call.
+    // (iPhone commands go through answer()/hangup() directly, ungated.)
+    fun localAnswer() {
+        if (ControlLock.isLocked(this)) {
+            diag("LOCKED: Answer tapped on S8 but call controls are locked — ignored (PIN required)")
+            return
+        }
+        answer("", "S8 gateway") { }
+    }
+    fun localHangup() {
+        if (ControlLock.isLocked(this)) {
+            diag("LOCKED: End/Reject tapped on S8 but call controls are locked — ignored (PIN required)")
+            return
+        }
+        hangup("") { }
+    }
     private val authed = ConcurrentHashMap<WebSocket, Boolean>()
     // Multi-device: many clients paired at once (XS + 15 Pro + ...).
     data class Device(val id: String, @Volatile var name: String, val transport: String,
@@ -166,7 +205,11 @@ class GatewayService : Service() {
         "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this),
         "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName,
         "defaultDialer" to isDefaultDialer(),
-        "answerPermission" to hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)))
+        "answerPermission" to hasPerm(Manifest.permission.ANSWER_PHONE_CALLS),
+        // Extra fields; older clients ignore them (protocol stays compatible).
+        "lockEnabled" to Prefs.lockEnabled(this),
+        "callControlsLocked" to ControlLock.isLocked(this),
+        "pinSet" to Prefs.hasPin(this)))
     private fun simInfo(): String = try {
         val tm = getSystemService(TelephonyManager::class.java)
         "${tm.networkOperatorName ?: "?"} · ${if (tm.simState == TelephonyManager.SIM_STATE_READY) "SIM ready" else "SIM state ${tm.simState}"}"
@@ -372,6 +415,10 @@ class GatewayService : Service() {
                             "number" to ringingNumber, "name" to name,
                             "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
                         audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
+                        if (ControlLock.isTemporarilyUnlocked(this@GatewayService)) {
+                            ControlLock.relock()
+                            diag("Call controls re-locked (call ended)")
+                        }
                         broadcastStatus()
                     }
                 }

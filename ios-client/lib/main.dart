@@ -105,6 +105,7 @@ class Relay {
   String deviceId = '', deviceName = 'iPhone', callOwnerId = '', callOwnerName = '';
   List<dynamic> devices = <dynamic>[];
   bool? defaultDialer;
+  bool? callControlsLocked;
   bool get isCallOwner => callOwnerId.isEmpty || callOwnerId == deviceId;
   List<dynamic> contacts = <dynamic>[], callLog = <dynamic>[], sms = <dynamic>[];
   final Map<String, String> smsStatus = {};
@@ -217,6 +218,15 @@ class Relay {
             defaultDialer = dd;
             diag(dd ? 'Gateway is default phone app — answer/end enabled'
                     : 'Gateway is NOT default phone app — answer/end may fail; set it on the S8');
+          }
+        }
+        if (o.containsKey('callControlsLocked')) {
+          final locked = o['callControlsLocked'] == true;
+          if (locked != callControlsLocked) {
+            callControlsLocked = locked;
+            diag(locked
+                ? 'S8 call controls LOCKED — nobody can answer/end from the gateway phone'
+                : 'S8 call controls unlocked/off — Answer/End available on the gateway phone');
           }
         }
         if (o['devices'] is List) devices = o['devices'] as List;

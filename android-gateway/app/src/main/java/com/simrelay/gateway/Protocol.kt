@@ -19,6 +19,52 @@ object Prefs {
     fun setRelayUrl(c: Context, u: String) = get(c).edit().putString("relayUrl", u).apply()
     fun audioMode(c: Context) = get(c).getString("audioMode", "voicecall") ?: "voicecall"
     fun setAudioMode(c: Context, m: String) = get(c).edit().putString("audioMode", m).apply()
+    // --- Call-control lock (v1.3.0): someone holding the S8 must not be
+    // able to answer/reject/end a call the iPhone is handling. Default ON.
+    fun lockEnabled(c: Context) = get(c).getBoolean("lockCallControls", true)
+    fun setLockEnabled(c: Context, on: Boolean) =
+        get(c).edit().putBoolean("lockCallControls", on).apply()
+    // PIN is never stored in plaintext: random salt + iterated SHA-256.
+    fun hasPin(c: Context) = get(c).getString("pinHash", null) != null
+    private fun pinHash(salt: String, pin: String): String {
+        var h = "$salt:$pin"
+        repeat(10000) { h = sha256("$salt:$h") }
+        return h
+    }
+    fun setPin(c: Context, pin: String) {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            .joinToString("") { "%02x".format(it) }
+        get(c).edit().putString("pinSalt", salt)
+            .putString("pinHash", pinHash(salt, pin)).apply()
+    }
+    fun verifyPin(c: Context, pin: String): Boolean {
+        val p = get(c)
+        val salt = p.getString("pinSalt", null) ?: return false
+        val stored = p.getString("pinHash", null) ?: return false
+        val candidate = pinHash(salt, pin)
+        // Constant-time compare.
+        var diff = candidate.length xor stored.length
+        for (i in 0 until minOf(candidate.length, stored.length))
+            diff = diff or (candidate[i].code xor stored[i].code)
+        return diff == 0
+    }
+}
+
+/**
+ * Temporary unlock window for the S8's own Answer/End buttons.
+ * Unlocking with the PIN lasts until the call ends or 2 minutes pass,
+ * whichever comes first, then the controls re-lock automatically.
+ * iPhone clients are never gated by this — only local S8 taps are.
+ */
+object ControlLock {
+    const val UNLOCK_MS = 2 * 60 * 1000L
+    @Volatile private var unlockedUntil = 0L
+    fun isLocked(c: Context): Boolean =
+        Prefs.lockEnabled(c) && System.currentTimeMillis() >= unlockedUntil
+    fun isTemporarilyUnlocked(c: Context): Boolean =
+        Prefs.lockEnabled(c) && System.currentTimeMillis() < unlockedUntil
+    fun unlock() { unlockedUntil = System.currentTimeMillis() + UNLOCK_MS }
+    fun relock() { unlockedUntil = 0L }
 }
 fun sha256(s: String): String =
     MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }

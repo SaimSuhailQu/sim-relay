@@ -8,7 +8,10 @@ import android.net.wifi.WifiManager
 import android.os.*
 import android.provider.Settings
 import android.telecom.TelecomManager
+import android.text.InputType
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
 import android.widget.*
 import android.graphics.drawable.GradientDrawable
 import kotlin.math.sin
@@ -21,6 +24,11 @@ class MainActivity : Activity() {
     private lateinit var devicesView: TextView
     private lateinit var callView: TextView
     private lateinit var diagView: TextView
+    private lateinit var callRow: LinearLayout
+    private lateinit var unlockBtn: Button
+    private lateinit var lockSwitch: Switch
+    private lateinit var pinBtn: Button
+    private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
         Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS,
         Manifest.permission.READ_CONTACTS, Manifest.permission.READ_CALL_LOG, Manifest.permission.RECORD_AUDIO)
@@ -65,12 +73,58 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
             text = "Set as default phone app (needed for answer/end)"
             setOnClickListener { requestDefaultDialer() } })
-        val callRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        callRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         callRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
             text = "Answer"; setOnClickListener { GatewayService.instance?.localAnswer(); refreshCall() } })
         callRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#FF5A5A"))
             text = "End / Reject"; setOnClickListener { GatewayService.instance?.localHangup(); refreshCall() } })
         root.addView(callRow)
+        // Shown instead of Answer/End while the control lock is on: the S8
+        // displays call status only, with no way to cut the iPhone's call.
+        unlockBtn = Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = "🔒 Call controls locked — tap to unlock with PIN"
+            setOnClickListener { unlockFlow() } }
+        root.addView(unlockBtn)
+        root.addView(tv("Call-control lock", 16f))
+        lockSwitch = Switch(this).apply {
+            text = "Lock call controls on this phone"
+            setTextColor(Color.parseColor("#F5F5F4")); textSize = 15f
+            isChecked = Prefs.lockEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                if (updatingSwitch) return@setOnCheckedChangeListener
+                if (checked) {
+                    Prefs.setLockEnabled(this@MainActivity, true); ControlLock.relock()
+                    GatewayService.instance?.diag("Call-control lock turned ON in settings")
+                    GatewayService.instance?.broadcastStatus(); refreshCall()
+                } else {
+                    // Turning the lock OFF always needs the PIN. No PIN yet?
+                    // Set one first — otherwise anyone holding the S8 could
+                    // simply switch the protection off.
+                    revertSwitch()
+                    if (!Prefs.hasPin(this@MainActivity)) {
+                        Toast.makeText(this@MainActivity,
+                            "Set a PIN first, then you can turn the lock off with it",
+                            Toast.LENGTH_LONG).show()
+                        setPinFlow { }
+                    } else promptPin("Enter PIN to turn the lock OFF") {
+                        Prefs.setLockEnabled(this@MainActivity, false)
+                        GatewayService.instance?.diag("Call-control lock turned OFF in settings (PIN verified)")
+                        GatewayService.instance?.broadcastStatus(); refreshCall()
+                    }
+                }
+            } }
+        root.addView(lockSwitch)
+        pinBtn = Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = if (Prefs.hasPin(this@MainActivity)) "Change PIN" else "Set PIN (needed to unlock)"
+            setOnClickListener {
+                if (Prefs.hasPin(this@MainActivity))
+                    promptPin("Enter current PIN") { setPinFlow { } }
+                else setPinFlow { }
+            } }
+        root.addView(pinBtn)
+        root.addView(tv("While locked, this phone only shows call status — nobody can " +
+            "answer, reject or end the call from the S8. Your iPhone keeps full control. " +
+            "Unlocking lasts until the call ends or 2 minutes, then it re-locks itself.", 13f, "#8E8E93"))
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
             text = "Grant permissions again"; setOnClickListener { requestPermissions(permsList, 1) } })
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
@@ -114,8 +168,96 @@ class MainActivity : Activity() {
         h.postDelayed(object : Runnable { override fun run() {
             if (!isFinishing) { refreshCall(); h.postDelayed(this, 1000) } } }, 1000) }
     override fun onNewIntent(intent: Intent?) { super.onNewIntent(intent); setIntent(intent); refreshCall() }
+    private fun revertSwitch() {
+        updatingSwitch = true
+        lockSwitch.isChecked = Prefs.lockEnabled(this)
+        updatingSwitch = false
+    }
+    private fun pinInput(hint: String) = EditText(this).apply {
+        this.hint = hint
+        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        setTextColor(Color.parseColor("#F5F5F4")); setHintTextColor(Color.parseColor("#6E6E72"))
+        gravity = Gravity.CENTER; textSize = 22f
+    }
+    private fun pinDialog(title: String, input: EditText, ok: (String) -> Unit) {
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(title).setView(input)
+            .setPositiveButton("OK") { _, _ -> ok(input.text.toString().trim()) }
+            .setNegativeButton("Cancel", null).show()
+    }
+    /** Ask for the existing PIN; [onOk] runs only if it verifies. */
+    private fun promptPin(title: String, onOk: () -> Unit) {
+        pinDialog(title, pinInput("PIN")) { pin ->
+            if (Prefs.verifyPin(this, pin)) onOk()
+            else {
+                GatewayService.instance?.diag("LOCKED: wrong PIN entered on S8 — refused")
+                Toast.makeText(this, "Wrong PIN", Toast.LENGTH_SHORT).show()
+                refreshCall()
+            }
+        }
+    }
+    /** Set a new 4-6 digit PIN (enter + confirm). Stored salted+hashed. */
+    private fun setPinFlow(after: () -> Unit) {
+        pinDialog("Set PIN (4-6 digits)", pinInput("New PIN")) { first ->
+            if (first.length !in 4..6 || !first.all { it.isDigit() }) {
+                Toast.makeText(this, "PIN must be 4-6 digits", Toast.LENGTH_SHORT).show()
+                return@pinDialog
+            }
+            pinDialog("Confirm PIN", pinInput("Repeat PIN")) { second ->
+                if (first != second) {
+                    Toast.makeText(this, "PINs do not match — try again", Toast.LENGTH_SHORT).show()
+                } else {
+                    Prefs.setPin(this, first)
+                    GatewayService.instance?.diag("Call-control PIN set/changed on S8")
+                    GatewayService.instance?.broadcastStatus()
+                    Toast.makeText(this, "PIN saved", Toast.LENGTH_SHORT).show()
+                    after()
+                }
+                refreshCall()
+            }
+        }
+    }
+    private fun unlockFlow() {
+        if (!Prefs.hasPin(this)) {
+            // No PIN yet: lock stays effective; set one, then unlock with it.
+            Toast.makeText(this, "Set a PIN first — controls stay locked until then",
+                Toast.LENGTH_LONG).show()
+            setPinFlow { unlockFlow() }
+            return
+        }
+        promptPin("Enter PIN to unlock call controls") {
+            ControlLock.unlock()
+            GatewayService.instance?.diag(
+                "Call controls unlocked on S8 with PIN (re-locks when call ends or after 2 minutes)")
+            GatewayService.instance?.broadcastStatus()
+            refreshCall()
+        }
+    }
+    // Hardware call keys (if a device has them) must not cut a locked call.
+    // Note: the Power button is NOT delivered to apps — Android handles it
+    // at OS level; see the Accessibility "Press Power key to end calls"
+    // setting, which must be OFF on the S8.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_ENDCALL || keyCode == KeyEvent.KEYCODE_CALL) &&
+            ControlLock.isLocked(this)) {
+            GatewayService.instance?.diag("LOCKED: hardware call key pressed on S8 — ignored")
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
     private fun refreshCall() {
         if (!::callView.isInitialized) return
+        val locked = ControlLock.isLocked(this)
+        if (::callRow.isInitialized) callRow.visibility = if (locked) View.GONE else View.VISIBLE
+        if (::unlockBtn.isInitialized) {
+            unlockBtn.visibility = if (locked) View.VISIBLE else View.GONE
+            unlockBtn.text = if (Prefs.hasPin(this))
+                "🔒 Call controls locked — tap to unlock with PIN"
+            else "🔒 Call controls locked — tap to set a PIN"
+        }
+        if (::lockSwitch.isInitialized) revertSwitch()
+        if (::pinBtn.isInitialized) pinBtn.text =
+            if (Prefs.hasPin(this)) "Change PIN" else "Set PIN (needed to unlock)"
         callView.text = GatewayService.instance?.callControlSummary()
             ?: "Gateway starting…"
         val log = synchronized(GatewayService.diagLog) { GatewayService.diagLog.take(12) }
