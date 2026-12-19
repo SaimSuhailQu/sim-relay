@@ -134,6 +134,7 @@ class Relay {
   Timer? _pingTimer, _authTimer, _retryTimer, _callWatchdog;
   int _connGen = 0;
   String callState = 'idle', callNumber = '', callName = '';
+  bool answering = false; // answer tapped, telecom ACTIVE not yet broadcast
   DateTime? callStartedAt; // set when call goes active, for pill duration
   String deviceId = '', deviceName = 'iPhone', callOwnerId = '', callOwnerName = '';
   List<dynamic> devices = <dynamic>[];
@@ -447,6 +448,7 @@ class Relay {
             callState == 'idle') callStartedAt = null; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
         callOwnerId = '${o['ownerId'] ?? ''}'; callOwnerName = '${o['ownerName'] ?? ''}';
         if (callState == 'ringing') {
+          answering = false; _droppedAudioLogged = false;
           audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
           _startRingAlerts();
           // NO audio warm-up while ringing: starting the engine here
@@ -454,6 +456,7 @@ class Relay {
           // paired iPhone). Mic starts only on answer/active owner.
         }
         if (callState != 'ringing') _stopRingAlerts();
+        if (callState == 'active') { answering = false; diag('Telecom ACTIVE received, owner=$callOwnerId me=$deviceId'); }
         if (callState == 'active' && isCallOwner) startAudio();
         if (callState == 'active' && !isCallOwner) {
           callState = 'answered_elsewhere'; stopAudio();
@@ -461,7 +464,7 @@ class Relay {
         }
         if (callState == 'answered_elsewhere') stopAudio();
         if (callState == 'ended' || callState == 'missed') {
-          stopAudio(); callOwnerId = ''; waitingNumber = ''; waitingName = '';
+          stopAudio(); answering = false; callOwnerId = ''; waitingNumber = ''; waitingName = '';
         }
         if (callState == 'missed') {
           missedNumber = callNumber; missedName = callName;
@@ -513,7 +516,7 @@ class Relay {
       _armCallWatchdog(); onChange();
       // Mic stays off while dialing; it starts when the call is active.
     }
-    if (o['type'] == 'answer') { _stopRingAlerts(); startAudio(); }
+    if (o['type'] == 'answer') { _stopRingAlerts(); answering = true; callOwnerId = deviceId; callOwnerName = deviceName; _droppedAudioLogged = false; diag('Answer tapped at ${DateTime.now().toIso8601String()} — audio engine starting, owner claimed locally'); startAudio(); }
     if (o['type'] == 'hangup' || o['type'] == 'reject') _armEndWatchdog();
     o['deviceId'] = deviceId; o['deviceName'] = deviceName;
     if (['answer', 'reject', 'hangup', 'dial', 'dtmf'].contains(o['type'])) {
@@ -541,7 +544,7 @@ class Relay {
     } catch (e) { diag('Call audio start failed: $e'); }
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
       // Mic uplink only while the call is actually active and ours.
-      if (data is Uint8List && isCallOwner && callState == 'active') {
+      if (data is Uint8List && isCallOwner && (callState == 'active' || answering)) {
         audioTxFrames++;
         try { ch?.sink.add(data); } catch (_) {}
       }
@@ -552,10 +555,11 @@ class Relay {
   void _playAudio(Uint8List frame) {
     // Count reception BEFORE the play gate: ↓0 must mean no frames
     // arrived, not frames dropped by state/owner gating.
+    if (audioFrames == 0) diag('First downlink audio frame received (state=$callState answering=$answering owner=$isCallOwner)');
     audioFrames++; lastAudioFrame = DateTime.now();
     // Only during an active call on the answering device. Idle frames
     // must never reach native play() (it used to auto-start the mic).
-    if (callState != 'active' || !isCallOwner) {
+    if ((callState != 'active' && !answering) || !isCallOwner) {
       if (!_droppedAudioLogged) {
         _droppedAudioLogged = true;
         diag('Audio frame received but not played: state=$callState owner=$isCallOwner');

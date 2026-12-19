@@ -118,7 +118,7 @@ class GatewayService : Service() {
                         "ownerId" to "", "ownerName" to ""))
                 }
             }, 6000)
-            "active" -> { audio?.callActive = true; startAudio(); audio?.callActive = true }
+            "active" -> { val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}") }
             "ended", "missed" -> {
                 audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
                 wasRinging = false; wasActive = false
@@ -498,7 +498,7 @@ class GatewayService : Service() {
                 "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
             return
         }
-        diag("Answer requested by ${deviceName.ifBlank { deviceId }} (state=${callStateName()}, defaultDialer=${isDefaultDialer()})")
+        diag("Answer requested by ${deviceName.ifBlank { deviceId }} at ${System.currentTimeMillis()} (state=${callStateName()}, defaultDialer=${isDefaultDialer()}, owner=${callOwnerId ?: "none"})")
         // Preferred: real Call object via InCallService (default phone app).
         // Audio capture starts AFTER the answer is issued: opening
         // VOICE_CALL capture on a still-ringing Samsung call is a

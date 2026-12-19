@@ -40,6 +40,10 @@ class AudioBridge(private val ctx: Context,
     private var track: AudioTrack? = null
     private val rate = 16000
     @Volatile private var generation = 0
+    @Volatile private var playGeneration = 0
+    @Volatile private var mode = "voicecall"
+    @Volatile private var firstFrameLogged = false
+    @Volatile private var firstSoundLogged = false
     private val playQueue = ArrayBlockingQueue<ByteArray>(12) // ~240 ms max
 
     private fun sourcesFor(mode: String): List<Int> =
@@ -65,6 +69,7 @@ class AudioBridge(private val ctx: Context,
         }
     }
     private fun startInner(mode: String) {
+        this.mode = mode; firstFrameLogged = false; firstSoundLogged = false
         running = true
         framesCaptured = 0; framesPlayed = 0; silentFrames = 0
         playQueue.clear()
@@ -74,9 +79,9 @@ class AudioBridge(private val ctx: Context,
             AudioFormat.ENCODING_PCM_16BIT, maxOf(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 1280),
             AudioTrack.MODE_STREAM)
         track?.play()
-        val gen = generation
+        val gen = ++playGeneration
         thread(isDaemon = true) { // playback writer, never blocks WS thread
-            while (running && gen == generation) {
+            while (running && gen == playGeneration) {
                 val frame = try { playQueue.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS) }
                     catch (e: Exception) { null } ?: continue
                 try {
@@ -135,8 +140,10 @@ class AudioBridge(private val ctx: Context,
                         if (a > peak) peak = a
                         i += 2
                     }
-                    if (peak > 64) {
+                    if (!firstFrameLogged) { firstFrameLogged = true; diag("Audio first capture frame: ${nameOf(src)} callActive=$callActive") }
+                    if (peak > 64 && callActive) {
                         if (!heardSound) diag("Audio capture ${nameOf(src)} HEARD SOUND (peak $peak) — locked for this call")
+                        if (!firstSoundLogged) { firstSoundLogged = true; diag("Audio first non-silent frame while ACTIVE: ${nameOf(src)} peak=$peak") }
                         heardSound = true; activeSilentFrames = 0
                     } else {
                         silentFrames++
@@ -180,13 +187,27 @@ class AudioBridge(private val ctx: Context,
         } else startCapture(mode, next, nextCycle)
     }
 
+    /** Telecom ACTIVE is the only trustworthy capture start for an
+     *  answered incoming call: capture begun 600ms after the answer tap
+     *  runs while still ringing/connecting, where read errors rotate
+     *  sources and ambient/ringtone sound could lock MIC (muted by
+     *  Samsung in-call). Restart fresh from the first source at ACTIVE. */
+    fun onCallActive() {
+        callActive = true
+        if (!running) return
+        diag("Audio capture restart at telecom ACTIVE (fresh ${nameOf(sourcesFor(mode)[0])}, was $captureSourceUsed)")
+        firstFrameLogged = false; firstSoundLogged = false
+        try { record?.stop(); record?.release() } catch (e: Exception) { }
+        record = null
+        startCapture(mode, 0, cycle = 0)
+    }
     fun play(frame: ByteArray) {
         if (!running) return
         if (!playQueue.offer(frame)) { playQueue.poll(); playQueue.offer(frame) } // drop oldest
     }
     fun stop() {
         if (running) diag("Audio stopped: captured=$framesCaptured played=$framesPlayed silent=$silentFrames source=$captureSourceUsed")
-        running = false; generation++; callActive = false
+        running = false; generation++; playGeneration++; callActive = false
         playQueue.clear()
         try { record?.stop(); record?.release() } catch (e: Exception) { }
         try { track?.stop(); track?.release() } catch (e: Exception) { }
