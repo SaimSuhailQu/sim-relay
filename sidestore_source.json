@@ -11,16 +11,25 @@
       "bundleIdentifier": "com.simrelay.simRelayClient",
       "developerName": "Saim Suhail",
       "subtitle": "Your SIM number on a non-PTA iPhone",
-      "version": "1.3.1",
+      "version": "1.3.2",
       "versionDate": "2026-12-19",
-      "versionDescription": "SIM Relay v1.3.1 — Floating pill like SSmart POS. iPhone: always-visible frosted capsule pill above the tab dock showing connection path (Same Wi-Fi / Internet relay), S8 battery and latency; tap opens Settings/status. In a call, minimise with the chevron and the pill shows caller + live duration — tap to return to the call screen. Tab bar is now a floating pill dock too; content reserves clearance so the pill never covers the keypad or call buttons. S8 gateway: equivalent floating status pill (clients online, path, battery, call status; tap scrolls to status — never answers/ends, PIN lock intact). Update gateway APK and iPhone client both. Never install v1.1.4.",
-      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.1/sim-relay-client.ipa",
+      "versionDescription": "SIM Relay v1.3.2 \u2014 QR scan-to-pair fixed: tapping Scan to pair no longer says 'Scanner unavailable: No view controller'. The scanner now opens full-screen (camera permission asked on first use; if denied, allow camera for SIM Relay in iPhone Settings or type the code manually). Point it at the QR on the S8 gateway screen \u2014 pairing code, S8 IP and relay URL fill in and connect in Auto mode. Gateway APK version bumped for consistency; update iPhone client via SideStore, gateway optional. Never install v1.1.4.",
+      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.2/sim-relay-client.ipa",
       "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
       "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
       "tintColor": "3CDC78",
-      "size": 7019957,
+      "size": 7029450,
       "minOSVersion": "13.0",
       "versions": [
+        {
+          "version": "1.3.2",
+          "buildVersion": "13",
+          "date": "2026-12-19",
+          "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.2/sim-relay-client.ipa",
+          "size": 7029450,
+          "minOSVersion": "13.0",
+          "localizedDescription": "SIM Relay v1.3.2 \u2014 QR scan-to-pair fixed: tapping Scan to pair no longer says 'Scanner unavailable: No view controller'. The scanner now opens full-screen (camera permission asked on first use; if denied, allow camera for SIM Relay in iPhone Settings or type the code manually). Point it at the QR on the S8 gateway screen \u2014 pairing code, S8 IP and relay URL fill in and connect in Auto mode. Gateway APK version bumped for consistency; update iPhone client via SideStore, gateway optional. Never install v1.1.4."
+        },
         {
           "version": "1.3.1",
           "buildVersion": "12",
@@ -28,7 +37,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.1/sim-relay-client.ipa",
           "size": 7019957,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.3.1 — Floating pill like SSmart POS. iPhone: always-visible frosted capsule pill above the tab dock showing connection path (Same Wi-Fi / Internet relay), S8 battery and latency; tap opens Settings/status. In a call, minimise with the chevron and the pill shows caller + live duration — tap to return to the call screen. Tab bar is now a floating pill dock too; content reserves clearance so the pill never covers the keypad or call buttons. S8 gateway: equivalent floating status pill (clients online, path, battery, call status; tap scrolls to status — never answers/ends, PIN lock intact). Update gateway APK and iPhone client both. Never install v1.1.4."
+          "localizedDescription": "SIM Relay v1.3.1 \u2014 Floating pill like SSmart POS. iPhone: always-visible frosted capsule pill above the tab dock showing connection path (Same Wi-Fi / Internet relay), S8 battery and latency; tap opens Settings/status. In a call, minimise with the chevron and the pill shows caller + live duration \u2014 tap to return to the call screen. Tab bar is now a floating pill dock too; content reserves clearance so the pill never covers the keypad or call buttons. S8 gateway: equivalent floating status pill (clients online, path, battery, call status; tap scrolls to status \u2014 never answers/ends, PIN lock intact). Update gateway APK and iPhone client both. Never install v1.1.4."
         },
         {
           "version": "1.3.0",
@@ -37,7 +46,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.0/sim-relay-client.ipa",
           "size": 7014855,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.3.0 — S8 call-control lock (default ON, PIN): nobody at the gateway phone can answer/reject/end your iPhone call; S8 shows call status only, unlock lasts until call ends or 2 minutes. Set your PIN in SIM Relay Gateway on the S8. New: Auto mode (Same Wi-Fi first, internet relay fallback, relay prefilled), QR scan-to-pair (Settings → Scan to pair), call waiting + missed-call call-back, SMS search + Copy OTP + unread badge, Favourites tab, S8 battery/signal health in Settings, in-call latency + speaker/earpiece toggle, block-number list. Update gateway APK and iPhone client both. Never install v1.1.4."
+          "localizedDescription": "SIM Relay v1.3.0 \u2014 S8 call-control lock (default ON, PIN): nobody at the gateway phone can answer/reject/end your iPhone call; S8 shows call status only, unlock lasts until call ends or 2 minutes. Set your PIN in SIM Relay Gateway on the S8. New: Auto mode (Same Wi-Fi first, internet relay fallback, relay prefilled), QR scan-to-pair (Settings \u2192 Scan to pair), call waiting + missed-call call-back, SMS search + Copy OTP + unread badge, Favourites tab, S8 battery/signal health in Settings, in-call latency + speaker/earpiece toggle, block-number list. Update gateway APK and iPhone client both. Never install v1.1.4."
         },
         {
           "version": "1.2.0",
@@ -46,7 +55,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.2.0/sim-relay-client.ipa",
           "size": 6937691,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.2.0 — call receiving + cut call fixed. Gateway now uses InCallService: on the S8 open SIM Relay Gateway and tap 'Set as default phone app' (Android only lets the default phone app answer/reject/end calls; before, end-call was silently refused). Answer/End buttons + diagnostics log on the gateway screen; every call command result also appears in iPhone Settings diagnostics. Update gateway APK and iPhone client both."
+          "localizedDescription": "SIM Relay v1.2.0 \u2014 call receiving + cut call fixed. Gateway now uses InCallService: on the S8 open SIM Relay Gateway and tap 'Set as default phone app' (Android only lets the default phone app answer/reject/end calls; before, end-call was silently refused). Answer/End buttons + diagnostics log on the gateway screen; every call command result also appears in iPhone Settings diagnostics. Update gateway APK and iPhone client both."
         },
         {
           "version": "1.1.5",
@@ -55,7 +64,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.5/sim-relay-client.ipa",
           "size": 6937254,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.1.5 — gateway Android launcher icon fixed (adaptive + legacy icon, same artwork as iPhone). iPhone client unchanged apart from version. Install v1.1.5 only; v1.1.4 never install (CI icon check false-failed)."
+          "localizedDescription": "SIM Relay v1.1.5 \u2014 gateway Android launcher icon fixed (adaptive + legacy icon, same artwork as iPhone). iPhone client unchanged apart from version. Install v1.1.5 only; v1.1.4 never install (CI icon check false-failed)."
         },
         {
           "version": "1.1.3",
@@ -64,7 +73,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.3/sim-relay-client.ipa",
           "size": 6937254,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.1.3 — iOS Phone-style keypad dialer (large circular keys, letters, green call button, Recents/Contacts/Keypad/Messages/Settings tabs) and full SSmart POS theme: ASCII waves background, Noir Graphite translucent cards with pattern showing through, frosted blur tab bar and status pill. Gateway APK signed (S8 'App not installed' fixed in v1.1.2) with the same theme."
+          "localizedDescription": "SIM Relay v1.1.3 \u2014 iOS Phone-style keypad dialer (large circular keys, letters, green call button, Recents/Contacts/Keypad/Messages/Settings tabs) and full SSmart POS theme: ASCII waves background, Noir Graphite translucent cards with pattern showing through, frosted blur tab bar and status pill. Gateway APK signed (S8 'App not installed' fixed in v1.1.2) with the same theme."
         },
         {
           "version": "1.1.2",
@@ -73,7 +82,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.2/sim-relay-client.ipa",
           "size": 6956745,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.1.2 — gateway APK now properly signed; fixes 'App not installed' on the Galaxy S8. iPhone client unchanged from v1.1.1 apart from version."
+          "localizedDescription": "SIM Relay v1.1.2 \u2014 gateway APK now properly signed; fixes 'App not installed' on the Galaxy S8. iPhone client unchanged from v1.1.1 apart from version."
         },
         {
           "version": "1.1.1",
@@ -82,7 +91,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.1/sim-relay-client.ipa",
           "size": 6956748,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.1.1 — fixes crash after notification permission prompt (audio keepalive format) and on every launch after. Startup hardened: first frame renders before notifications/connection/keepalive. Multi-device + background keepalive from v1.1.0 included."
+          "localizedDescription": "SIM Relay v1.1.1 \u2014 fixes crash after notification permission prompt (audio keepalive format) and on every launch after. Startup hardened: first frame renders before notifications/connection/keepalive. Multi-device + background keepalive from v1.1.0 included."
         },
         {
           "version": "1.1.0",
@@ -91,7 +100,7 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.0/sim-relay-client.ipa",
           "size": 6956168,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.1.0 — fixes the iOS launch crash and missing app icon. Multi-device: pair iPhone XS + 15 Pro to one gateway at once; incoming calls ring all, first answer wins, SMS/OTPs sync to all, audio only on the answering device, device list in Settings. Background keepalive (default ON) alerts incoming calls/SMS while backgrounded — do not force-quit the app."
+          "localizedDescription": "SIM Relay v1.1.0 \u2014 fixes the iOS launch crash and missing app icon. Multi-device: pair iPhone XS + 15 Pro to one gateway at once; incoming calls ring all, first answer wins, SMS/OTPs sync to all, audio only on the answering device, device list in Settings. Background keepalive (default ON) alerts incoming calls/SMS while backgrounded \u2014 do not force-quit the app."
         },
         {
           "version": "1.0.0",
@@ -100,14 +109,24 @@
           "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.0.0/sim-relay-client.ipa",
           "size": 6841318,
           "minOSVersion": "13.0",
-          "localizedDescription": "SIM Relay v1.0.0 — first release. Pair with the Android gateway app on the SIM phone (Galaxy S8) by code: SMS both ways incl. OTPs, incoming call answer/reject, outgoing dial, DTMF, call log, contacts, two-way call audio, same-Wi-Fi and internet relay modes."
+          "localizedDescription": "SIM Relay v1.0.0 \u2014 first release. Pair with the Android gateway app on the SIM phone (Galaxy S8) by code: SMS both ways incl. OTPs, incoming call answer/reject, outgoing dial, DTMF, call log, contacts, two-way call audio, same-Wi-Fi and internet relay modes."
         }
       ]
     }
   ],
   "news": [
     {
-      "title": "SIM Relay v1.3.0 — S8 call lock + scan-to-pair + auto mode",
+      "title": "SIM Relay v1.3.2 \u2014 QR scanner fixed",
+      "identifier": "release-v1.3.2",
+      "caption": "Scan to pair opens the camera again \u2014 no more 'No view controller'.",
+      "date": "2026-12-19",
+      "tintColor": "3CDC78",
+      "notify": true,
+      "url": "https://github.com/SaimSuhailQu/sim-relay-source/releases/tag/v1.3.2",
+      "appID": "com.simrelay.simRelayClient"
+    },
+    {
+      "title": "SIM Relay v1.3.0 \u2014 S8 call lock + scan-to-pair + auto mode",
       "identifier": "release-v1.3.0",
       "date": "2026-12-19",
       "tintColor": "3CDC78",
@@ -116,7 +135,7 @@
       "appID": "com.simrelay.simRelayClient"
     },
     {
-      "title": "SIM Relay v1.2.0 — answer/end call fix",
+      "title": "SIM Relay v1.2.0 \u2014 answer/end call fix",
       "identifier": "release-v1.2.0",
       "date": "2026-12-19",
       "tintColor": "3CDC78",
@@ -147,7 +166,7 @@
     {
       "title": "SIM Relay v1.1.2 Released!",
       "identifier": "release-v1.1.2",
-      "caption": "Signed gateway APK — S8 install fixed.",
+      "caption": "Signed gateway APK \u2014 S8 install fixed.",
       "date": "2026-12-19",
       "tintColor": "3CDC78",
       "notify": true,
@@ -157,7 +176,7 @@
     {
       "title": "SIM Relay v1.1.1 Released!",
       "identifier": "release-v1.1.1",
-      "caption": "Crash after notification prompt fixed. Update and tap the icon — app should open and stay open.",
+      "caption": "Crash after notification prompt fixed. Update and tap the icon \u2014 app should open and stay open.",
       "date": "2026-12-19",
       "tintColor": "3CDC78",
       "appID": "com.simrelay.simRelayClient",
@@ -166,7 +185,7 @@
     {
       "title": "SIM Relay v1.1.0 Released!",
       "identifier": "release-v1.1.0",
-      "caption": "Launch crash + icon fixed. Multi-device: XS and 15 Pro paired at once, ring all, first answer wins. Background keepalive for incoming alerts — do not force-quit the app.",
+      "caption": "Launch crash + icon fixed. Multi-device: XS and 15 Pro paired at once, ring all, first answer wins. Background keepalive for incoming alerts \u2014 do not force-quit the app.",
       "date": "2026-12-19",
       "tintColor": "3CDC78",
       "appID": "com.simrelay.simRelayClient",
@@ -175,7 +194,7 @@
     {
       "title": "SIM Relay v1.0.0 Released!",
       "identifier": "release-v1.0.0",
-      "caption": "SIM Relay v1.0.0 — use your SIM number on a non-PTA iPhone through the Galaxy S8 holding the SIM: calls, SMS incl. OTPs, contacts, call log, same-Wi-Fi and internet relay modes. Install the gateway APK on the S8 first, then pair by code.",
+      "caption": "SIM Relay v1.0.0 \u2014 use your SIM number on a non-PTA iPhone through the Galaxy S8 holding the SIM: calls, SMS incl. OTPs, contacts, call log, same-Wi-Fi and internet relay modes. Install the gateway APK on the S8 first, then pair by code.",
       "date": "2026-12-19",
       "tintColor": "3CDC78",
       "appID": "com.simrelay.simRelayClient",
