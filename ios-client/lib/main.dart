@@ -439,7 +439,7 @@ class Relay {
       case 'sms_status':
         smsStatus['${o['id']}'] = '${o['status']}'; break;
       case 'call_state':
-        diag('Call state $callState -> ${o['state']} ${o['number'] ?? ''}');
+        diag('Call state $callState -> ${o['state']} ${o['number'] ?? ''}${(o['reason'] ?? '').toString().isNotEmpty ? ' · ${o['reason']}' : ''}');
         callState = '${o['state']}';
         _armCallWatchdog();
         if (callState == 'active') callStartedAt ??= DateTime.now();

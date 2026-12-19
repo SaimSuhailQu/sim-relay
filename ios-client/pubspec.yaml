@@ -1,7 +1,7 @@
 name: sim_relay_client
 description: SIM Relay iPhone client — calls and SMS through your Android gateway phone.
 publish_to: 'none'
-version: 1.3.6+17
+version: 1.3.7+18
 environment:
   sdk: '>=3.3.0 <4.0.0'
 dependencies:

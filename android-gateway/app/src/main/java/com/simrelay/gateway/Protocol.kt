@@ -52,14 +52,19 @@ object Prefs {
         s.remove(number); get(c).edit().putStringSet("blocked", s).apply()
     }
     private fun digits(n: String) = n.filter { it.isDigit() }
-    fun isBlocked(c: Context, number: String): Boolean {
-        val d = digits(number); if (d.isEmpty()) return false
-        return blockedNumbers(c).any {
+    // Strict match only. The old rule matched any 7+ digit suffix, so a
+    // short/partial blocked entry could false-match a different caller
+    // and auto-reject a call that should have rung. Now both sides must
+    // carry a full number (>=10 digits) and agree on the last 10 digits
+    // (covers 03xx local vs +92 3xx international forms of one number).
+    fun blockedMatch(c: Context, number: String): String? {
+        val d = digits(number); if (d.length < 10) return null
+        return blockedNumbers(c).firstOrNull {
             val b = digits(it)
-            b.isNotEmpty() && (b == d ||
-                (minOf(b.length, d.length) >= 7 && (b.endsWith(d) || d.endsWith(b))))
+            b.length >= 10 && b.takeLast(10) == d.takeLast(10)
         }
     }
+    fun isBlocked(c: Context, number: String): Boolean = blockedMatch(c, number) != null
     fun verifyPin(c: Context, pin: String): Boolean {
         val p = get(c)
         val salt = p.getString("pinSalt", null) ?: return false

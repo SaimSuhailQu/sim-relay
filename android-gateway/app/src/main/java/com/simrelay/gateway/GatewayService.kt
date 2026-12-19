@@ -90,7 +90,7 @@ class GatewayService : Service() {
     @Volatile private var wasActive = false
     @Volatile private var lastEmitAt = 0L
     @Volatile var testCallActive = false
-    fun emitCallState(state: String, source: String) {
+    fun emitCallState(state: String, source: String, reason: String = "") {
         val terminal = state == "ended" || state == "missed"
         // Dedupe duplicate sources, but never let a stuck state swallow a
         // NEW ringing call: re-emit ringing if number changed or >90s old.
@@ -106,9 +106,9 @@ class GatewayService : Service() {
         if (state == "ringing") { wasRinging = true; if (prev != "active") { callOwnerId = null; callOwnerName = "" } }
         if (state == "active") wasActive = true
         val name = if (ringingNumber == "TEST") "Test ring" else DataProviders.contactName(this, ringingNumber)
-        diag("Call state $prev -> $state ($source)${if (ringingNumber.isNotBlank()) " $ringingNumber" else ""}")
+        diag("Call state $prev -> $state ($source)${if (ringingNumber.isNotBlank()) " $ringingNumber" else ""}${if (reason.isNotBlank()) " · $reason" else ""}")
         broadcast(msg("call_state", "state" to state, "number" to ringingNumber, "name" to name,
-            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName))
+            "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName, "reason" to reason))
         when (state) {
             "ringing" -> Handler(Looper.getMainLooper()).postDelayed({
                 if (lastEmittedState == "ringing") {
@@ -140,14 +140,23 @@ class GatewayService : Service() {
             Call.STATE_ACTIVE, Call.STATE_HOLDING -> emitCallState("active", "telecom")
             Call.STATE_DIALING -> emitCallState("dialing", "telecom")
             Call.STATE_DISCONNECTING, Call.STATE_DISCONNECTED ->
-                emitCallState(terminalState(), "telecom")
+                emitCallState(terminalState(), "telecom",
+                    CallService.disconnectCauseText(call))
             // NEW/CONNECTING: direction unknown on API 28, wait for a
             // definite state instead of guessing dialing vs ringing.
         }
     }
-    fun onTelecomCallRemoved() {
-        diag("Telecom call removed (last emitted: $lastEmittedState)")
-        emitCallState(terminalState(), "telecom-removed")
+    fun onTelecomCallRemoved(call: Call? = null) {
+        val cause = call?.let { CallService.disconnectCauseText(it) } ?: ""
+        diag("Telecom call removed (last emitted: $lastEmittedState) $cause")
+        emitCallState(terminalState(), "telecom-removed", cause)
+    }
+    /** Blocked caller auto-rejected: clear any ring already shown. */
+    fun onBlockedCallRejected(number: String) {
+        diag("Blocked caller $number rejected — clearing ring on clients")
+        if (lastEmittedState == "ringing")
+            emitCallState("missed", "block-list", "blocked number auto-rejected")
+        ringingNumber = ""
     }
     /** Current call snapshot for a (re)connecting client. */
     fun sendCallSnapshot(reply: (String) -> Unit) {
@@ -459,7 +468,7 @@ class GatewayService : Service() {
             ringingNumber = number; wasRinging = false; wasActive = false
             startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             emitCallState("dialing", "dial-command")
-            startAudio() // capture ready before far end answers
+            Handler(Looper.getMainLooper()).postDelayed({ startAudio() }, 600)
         } catch (e: Exception) { broadcast(msg("error", "message" to "Dial failed: ${e.message}")) }
     }
     /** Self-test: fake incoming ring to every client, isolating
@@ -490,9 +499,15 @@ class GatewayService : Service() {
             return
         }
         diag("Answer requested by ${deviceName.ifBlank { deviceId }} (state=${callStateName()}, defaultDialer=${isDefaultDialer()})")
-        startAudio() // capture ready the moment the call connects
         // Preferred: real Call object via InCallService (default phone app).
-        if (CallService.instance?.answer() == true) { diag("Answer sent via InCallService"); return }
+        // Audio capture starts AFTER the answer is issued: opening
+        // VOICE_CALL capture on a still-ringing Samsung call is a
+        // suspect in calls dying at answer time ("powered off").
+        if (CallService.instance?.answer() == true) {
+            diag("Answer sent via InCallService")
+            Handler(Looper.getMainLooper()).postDelayed({ startAudio() }, 600)
+            return
+        }
         // Fallback: acceptRingingCall needs ANSWER_PHONE_CALLS granted.
         if (!hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)) {
             diag("Answer FAILED: ANSWER_PHONE_CALLS not granted and gateway is not default phone app")
@@ -503,6 +518,7 @@ class GatewayService : Service() {
         try {
             getSystemService(TelecomManager::class.java).acceptRingingCall()
             diag("Answer sent via acceptRingingCall — verifying…")
+            Handler(Looper.getMainLooper()).postDelayed({ startAudio() }, 600)
             Handler(Looper.getMainLooper()).postDelayed({
                 if (lastCallState == TelephonyManager.CALL_STATE_RINGING) {
                     diag("Answer did NOT take effect (still ringing) — set gateway as default phone app on S8")
@@ -576,10 +592,16 @@ class GatewayService : Service() {
         tones[digit]?.let { ToneGenerator(AudioManager.STREAM_VOICE_CALL, 100).startTone(it, 200) }
     }
     private fun startAudio() {
-        if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
-            { text -> diag(text) })
-        if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0 }
-        audio?.start(Prefs.audioMode(this)); broadcastStatus()
+        // Audio must NEVER take the call (or the process) down with it.
+        try {
+            if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
+                { text -> diag(text) })
+            if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0 }
+            audio?.start(Prefs.audioMode(this))
+        } catch (e: Exception) {
+            diag("Audio start failed (call unaffected): ${e.javaClass.simpleName} ${e.message}")
+        }
+        broadcastStatus()
     }
     // CRITICAL: Android holds PhoneStateListener by WEAK reference.
     // v1.3.4 passed an anonymous listener with no field reference, so

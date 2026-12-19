@@ -38,7 +38,14 @@ class AudioBridge(private val ctx: Context,
 
     @SuppressLint("MissingPermission")
     fun start(mode: String) {
-        if (running) return; running = true
+        if (running) return
+        try { startInner(mode) } catch (e: Exception) {
+            running = false
+            diag("Audio start exception (call unaffected): ${e.javaClass.simpleName} ${e.message}")
+        }
+    }
+    private fun startInner(mode: String) {
+        running = true
         framesCaptured = 0; framesPlayed = 0; silentFrames = 0
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (mode == "acoustic") { am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true }
