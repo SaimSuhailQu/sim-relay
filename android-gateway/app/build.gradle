@@ -1,0 +1,11 @@
+plugins{id 'com.android.application'; id 'org.jetbrains.kotlin.android'}
+android{namespace 'com.simrelay.gateway'; compileSdk 34
+ defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 1; versionName '1.0.0'}
+ buildTypes{release{minifyEnabled false}}
+ compileOptions{sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17}
+ kotlinOptions{jvmTarget='17'}}
+dependencies{implementation 'org.java-websocket:Java-WebSocket:1.5.6'
+ implementation 'com.google.zxing:core:3.5.3'
+ compileOnly 'org.json:json:20240303'}
+// org.json is provided by Android at runtime; compileOnly avoids duplicate class
+configurations.all{resolutionStrategy{force 'org.json:json:20240303'}}

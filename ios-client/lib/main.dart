@@ -1,0 +1,360 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+const bg = Color(0xFF070708), card = Color(0xFF16161A), ink = Color(0xFFF2F2F5),
+    dim = Color(0xFF9A9AA5), green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
+
+void main() => runApp(const App());
+
+class App extends StatelessWidget {
+  const App({super.key});
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData.dark().copyWith(scaffoldBackgroundColor: bg,
+            colorScheme: const ColorScheme.dark(primary: teal, surface: card)),
+        home: const Home(),
+      );
+}
+
+class Relay {
+  WebSocketChannel? ch;
+  bool connected = false, authed = false;
+  String status = 'Not connected', sim = '';
+  String callState = 'idle', callNumber = '', callName = '';
+  List<dynamic> contacts = [], callLog = [], sms = [];
+  final Map<String, String> smsStatus = {};
+  void Function() onChange = () {};
+  static const audioChannel = MethodChannel('simrelay/audio');
+  static const audioEvents = EventChannel('simrelay/audio_in');
+  StreamSubscription? _audioSub;
+  final _notif = FlutterLocalNotificationsPlugin();
+
+  Future<void> initNotif() async {
+    await _notif.initialize(const InitializationSettings(
+        iOS: DarwinInitializationSettings()));
+    await _notif.resolvePlatformSpecificImplementation<
+        IOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true, badge: true, sound: true);
+  }
+
+  Future<void> notify(String title, String body) => _notif.show(
+      DateTime.now().millisecondsSinceEpoch ~/ 1000, title, body,
+      const NotificationDetails(iOS: DarwinNotificationDetails()));
+
+  Future<void> connect() async {
+    final p = await SharedPreferences.getInstance();
+    final code = (p.getString('code') ?? '').trim().toUpperCase();
+    final host = (p.getString('host') ?? '').trim();
+    final relayUrl = (p.getString('relayUrl') ?? '').trim();
+    final mode = p.getString('mode') ?? 'local';
+    if (code.isEmpty) { status = 'Enter pairing code in Settings'; onChange(); return; }
+    final url = mode == 'internet'
+        ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client'
+        : 'ws://$host:8765';
+    if (mode == 'internet' && relayUrl.isEmpty) { status = 'Enter relay URL in Settings'; onChange(); return; }
+    if (mode == 'local' && host.isEmpty) { status = 'Enter S8 local IP in Settings'; onChange(); return; }
+    try { await ch?.sink.close(); } catch (_) {}
+    status = 'Connecting…'; authed = false; onChange();
+    ch = WebSocketChannel.connect(Uri.parse(url));
+    connected = true;
+    ch!.stream.listen((data) {
+      if (data is List<int>) { _playAudio(Uint8List.fromList(data)); return; }
+      _onText(data as String, code, mode);
+    }, onDone: () {
+      connected = false; authed = false; status = 'Disconnected — retrying in 5s'; onChange();
+      Timer(const Duration(seconds: 5), connect);
+    }, onError: (e) {
+      connected = false; status = 'Connection error'; onChange();
+      Timer(const Duration(seconds: 5), connect);
+    });
+    if (mode == 'internet') {
+      // Relay room is keyed by pairing code; gateway trusts relay-forwarded client.
+      authed = true; status = 'Connected via internet relay'; onChange(); refreshAll();
+    }
+  }
+
+  void _onText(String text, String code, String mode) {
+    final o = jsonDecode(text) as Map<String, dynamic>;
+    switch (o['type']) {
+      case 'auth_challenge':
+        final token = sha256.convert(utf8.encode('$code:${o['nonce']}')).toString();
+        send({'type': 'auth', 'token': token});
+        break;
+      case 'auth_ok':
+        authed = true; status = 'Connected to gateway'; refreshAll(); break;
+      case 'auth_fail':
+        status = 'Pairing failed — check code'; break;
+      case 'status':
+        sim = '${o['sim'] ?? ''}'; break;
+      case 'contacts': contacts = o['items'] ?? []; break;
+      case 'call_log': callLog = o['items'] ?? []; break;
+      case 'sms_list': sms = o['items'] ?? []; break;
+      case 'sms_in':
+        sms.insert(0, {'address': o['address'], 'body': o['body'], 'date': o['date'], 'kind': 1, 'threadHead': true});
+        notify('SMS ${o['name']?.toString().isNotEmpty == true ? o['name'] : o['address']}', '${o['body']}');
+        break;
+      case 'sms_status':
+        smsStatus['${o['id']}'] = '${o['status']}'; break;
+      case 'call_state':
+        callState = '${o['state']}'; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
+        if (callState == 'ringing') notify('Incoming call', callName.isNotEmpty ? callName : callNumber);
+        if (callState == 'active') startAudio();
+        if (callState == 'ended' || callState == 'missed') stopAudio();
+        if (callState == 'missed') notify('Missed call', callName.isNotEmpty ? callName : callNumber);
+        break;
+      case 'error':
+        status = '${o['message']}'; break;
+    }
+    onChange();
+  }
+
+  void send(Map<String, dynamic> o) { try { ch?.sink.add(jsonEncode(o)); } catch (_) {} }
+  void refreshAll() {
+    send({'type': 'get_status'}); send({'type': 'get_contacts'});
+    send({'type': 'get_call_log'}); send({'type': 'get_sms'});
+  }
+  Future<void> startAudio() async {
+    try { await audioChannel.invokeMethod('start'); } catch (_) {}
+    _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
+      if (data is Uint8List) { try { ch?.sink.add(data); } catch (_) {} }
+    });
+  }
+  Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
+  void _playAudio(Uint8List frame) {
+    audioChannel.invokeMethod('play', frame).catchError((_) => null);
+  }
+}
+
+class Home extends StatefulWidget {
+  const Home({super.key});
+  @override State<Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<Home> {
+  final relay = Relay();
+  int tab = 0;
+  String dial = '', search = '';
+  @override
+  void initState() {
+    super.initState();
+    relay.onChange = () { if (mounted) setState(() {}); };
+    relay.initNotif().then((_) => relay.connect());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final inCall = ['ringing', 'active', 'dialing'].contains(relay.callState);
+    return Scaffold(
+      appBar: AppBar(backgroundColor: bg, title: const Text('SIM Relay'),
+          actions: [IconButton(icon: const Icon(Icons.refresh), onPressed: () { relay.connect(); })]),
+      body: Stack(children: [
+        Column(children: [
+          Container(width: double.infinity, color: card, padding: const EdgeInsets.all(12),
+              child: Text('${relay.status}${relay.sim.isNotEmpty ? ' · ${relay.sim}' : ''}',
+                  style: TextStyle(color: relay.authed ? green : dim))),
+          Expanded(child: [dialer(), recents(), messages(), contactsTab(), settings()][tab]),
+        ]),
+        if (inCall) callOverlay(),
+      ]),
+      bottomNavigationBar: NavigationBar(backgroundColor: card, selectedIndex: tab,
+          onDestinationSelected: (i) => setState(() => tab = i),
+          destinations: const [
+            NavigationDestination(icon: Icon(Icons.dialpad), label: 'Dialer'),
+            NavigationDestination(icon: Icon(Icons.history), label: 'Recents'),
+            NavigationDestination(icon: Icon(Icons.message), label: 'Messages'),
+            NavigationDestination(icon: Icon(Icons.contacts), label: 'Contacts'),
+            NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),
+          ]),
+    );
+  }
+
+  Widget callOverlay() => Positioned.fill(child: Container(color: bg.withOpacity(0.97),
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+        Text(relay.callState == 'ringing' ? 'Incoming call' : relay.callState,
+            style: const TextStyle(color: dim, fontSize: 16)),
+        const SizedBox(height: 12),
+        Text(relay.callName.isNotEmpty ? relay.callName : relay.callNumber,
+            style: const TextStyle(color: ink, fontSize: 34, fontWeight: FontWeight.bold)),
+        Text(relay.callNumber, style: const TextStyle(color: dim, fontSize: 18)),
+        const SizedBox(height: 32),
+        if (relay.callState == 'active') dtmfPad(),
+        const SizedBox(height: 24),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          if (relay.callState == 'ringing')
+            FloatingActionButton(backgroundColor: green, onPressed: () => relay.send({'type': 'answer'}),
+                child: const Icon(Icons.call, color: Colors.black)),
+          const SizedBox(width: 32),
+          FloatingActionButton(backgroundColor: red,
+              onPressed: () => relay.send({'type': relay.callState == 'ringing' ? 'reject' : 'hangup'}),
+              child: const Icon(Icons.call_end, color: Colors.white)),
+        ]),
+      ])));
+
+  Widget dtmfPad() => Wrap(spacing: 12, runSpacing: 8, alignment: WrapAlignment.center,
+      children: '123456789*0#'.split('').map((d) => OutlinedButton(
+          onPressed: () => relay.send({'type': 'dtmf', 'digit': d}), child: Text(d))).toList());
+
+  Widget dialer() => Column(children: [
+        const Spacer(),
+        Text(dial.isEmpty ? 'Enter number' : dial,
+            style: TextStyle(color: dial.isEmpty ? dim : ink, fontSize: 36)),
+        const SizedBox(height: 16),
+        Wrap(spacing: 18, runSpacing: 10, alignment: WrapAlignment.center,
+            children: '123456789*0#'.split('').map((d) => SizedBox(width: 76, height: 64,
+                child: OutlinedButton(onPressed: () => setState(() => dial += d),
+                    child: Text(d, style: const TextStyle(fontSize: 26))))).toList()),
+        const SizedBox(height: 16),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          FloatingActionButton(backgroundColor: green,
+              onPressed: dial.isEmpty ? null : () => relay.send({'type': 'dial', 'number': dial}),
+              child: const Icon(Icons.call, color: Colors.black)),
+          const SizedBox(width: 24),
+          IconButton(icon: const Icon(Icons.backspace),
+              onPressed: () => setState(() => dial = dial.isEmpty ? '' : dial.substring(0, dial.length - 1))),
+        ]),
+        const Spacer(),
+      ]);
+
+  Widget recents() => ListView.builder(itemCount: relay.callLog.length, itemBuilder: (_, i) {
+        final e = relay.callLog[i] as Map;
+        final kind = e['kind'] == 3 ? 'Missed' : e['kind'] == 2 ? 'Outgoing' : 'Incoming';
+        return ListTile(
+          leading: Icon(Icons.call, color: e['kind'] == 3 ? red : teal),
+          title: Text('${(e['name'] as String?)?.isNotEmpty == true ? e['name'] : e['number']}',
+              style: const TextStyle(color: ink)),
+          subtitle: Text('$kind · ${DateTime.fromMillisecondsSinceEpoch(e['date'] as int)}',
+              style: const TextStyle(color: dim)),
+          trailing: IconButton(icon: const Icon(Icons.call, color: green),
+              onPressed: () => relay.send({'type': 'dial', 'number': '${e['number']}'})),
+        );
+      });
+
+  Widget messages() {
+    final heads = relay.sms.where((e) => (e as Map)['threadHead'] == true).toList();
+    return ListView.builder(itemCount: heads.length, itemBuilder: (_, i) {
+      final e = heads[i] as Map;
+      return ListTile(
+        title: Text('${e['address']}', style: const TextStyle(color: ink)),
+        subtitle: Text('${e['body']}', maxLines: 2, style: const TextStyle(color: dim)),
+        onTap: () => openThread('${e['address']}'),
+      );
+    });
+  }
+
+  void openThread(String address) {
+    final ctrl = TextEditingController();
+    showModalBottomSheet(context: context, isScrollControlled: true, backgroundColor: card,
+        builder: (ctx) => StatefulBuilder(builder: (ctx, setSheet) {
+              final thread = relay.sms.where((e) => (e as Map)['address'] == address).toList().reversed.toList();
+              return Padding(padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
+                  child: SizedBox(height: 560, child: Column(children: [
+                    Padding(padding: const EdgeInsets.all(16),
+                        child: Text(address, style: const TextStyle(color: ink, fontSize: 20))),
+                    Expanded(child: ListView.builder(itemCount: thread.length, itemBuilder: (_, i) {
+                      final e = thread[i] as Map; final mine = e['kind'] == 2;
+                      return Align(alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+                          child: Container(margin: const EdgeInsets.all(6), padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(color: mine ? teal.withOpacity(0.25) : bg,
+                                  borderRadius: BorderRadius.circular(12)),
+                              child: Text('${e['body']}', style: const TextStyle(color: ink))));
+                    })),
+                    Row(children: [
+                      Expanded(child: TextField(controller: ctrl,
+                          style: const TextStyle(color: ink),
+                          decoration: const InputDecoration(hintText: 'Message'))),
+                      IconButton(icon: const Icon(Icons.send, color: teal), onPressed: () {
+                        if (ctrl.text.trim().isEmpty) return;
+                        final id = DateTime.now().millisecondsSinceEpoch.toString();
+                        relay.send({'type': 'send_sms', 'to': address, 'body': ctrl.text.trim(), 'id': id});
+                        relay.sms.insert(0, {'address': address, 'body': ctrl.text.trim(),
+                            'date': DateTime.now().millisecondsSinceEpoch, 'kind': 2, 'threadHead': false});
+                        ctrl.clear(); setSheet(() {}); setState(() {});
+                      }),
+                    ]),
+                  ])));
+            }));
+  }
+
+  Widget contactsTab() {
+    final list = relay.contacts.where((e) {
+      final m = e as Map;
+      return '${m['name']} ${m['number']}'.toLowerCase().contains(search.toLowerCase());
+    }).toList();
+    return Column(children: [
+      Padding(padding: const EdgeInsets.all(12), child: TextField(
+          style: const TextStyle(color: ink),
+          decoration: const InputDecoration(hintText: 'Search contacts', prefixIcon: Icon(Icons.search)),
+          onChanged: (v) => setState(() => search = v))),
+      Expanded(child: ListView.builder(itemCount: list.length, itemBuilder: (_, i) {
+        final e = list[i] as Map;
+        return ListTile(
+          title: Text('${e['name']}', style: const TextStyle(color: ink)),
+          subtitle: Text('${e['number']}', style: const TextStyle(color: dim)),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            IconButton(icon: const Icon(Icons.message, color: teal),
+                onPressed: () => openThread('${e['number']}')),
+            IconButton(icon: const Icon(Icons.call, color: green),
+                onPressed: () => relay.send({'type': 'dial', 'number': '${e['number']}'})),
+          ]),
+        );
+      })),
+    ]);
+  }
+
+  Widget settings() => FutureBuilder<SharedPreferences>(
+      future: SharedPreferences.getInstance(),
+      builder: (ctx, snap) {
+        if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+        final p = snap.data!;
+        final code = TextEditingController(text: p.getString('code') ?? '');
+        final host = TextEditingController(text: p.getString('host') ?? '');
+        final relayUrl = TextEditingController(text: p.getString('relayUrl') ?? '');
+        var mode = p.getString('mode') ?? 'local';
+        return StatefulBuilder(builder: (ctx, setSheet) => ListView(padding: const EdgeInsets.all(16), children: [
+              const Text('Pairing', style: TextStyle(color: ink, fontSize: 20)),
+              TextField(controller: code, style: const TextStyle(color: ink),
+                  decoration: const InputDecoration(labelText: 'Pairing code (from S8 gateway)')),
+              TextField(controller: host, style: const TextStyle(color: ink),
+                  decoration: const InputDecoration(labelText: 'S8 local IP (same Wi-Fi mode)')),
+              TextField(controller: relayUrl, style: const TextStyle(color: ink),
+                  decoration: const InputDecoration(labelText: 'Internet relay URL (wss://…)')),
+              const SizedBox(height: 12),
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'local', label: Text('Same Wi-Fi')),
+                  ButtonSegment(value: 'internet', label: Text('Internet relay')),
+                ],
+                selected: {mode},
+                onSelectionChanged: (s) => setSheet(() => mode = s.first),
+              ),
+              const SizedBox(height: 16),
+              FilledButton(onPressed: () async {
+                await p.setString('code', code.text.trim().toUpperCase());
+                await p.setString('host', host.text.trim());
+                await p.setString('relayUrl', relayUrl.text.trim());
+                await p.setString('mode', mode);
+                relay.connect();
+              }, child: const Text('Save + connect')),
+              const SizedBox(height: 24),
+              const Text('Audio mode (gateway)', style: TextStyle(color: ink, fontSize: 20)),
+              Row(children: [
+                OutlinedButton(onPressed: () => relay.send({'type': 'set_audio_mode', 'mode': 'voicecall'}),
+                    child: const Text('Call audio')),
+                const SizedBox(width: 12),
+                OutlinedButton(onPressed: () => relay.send({'type': 'set_audio_mode', 'mode': 'acoustic'}),
+                    child: const Text('Acoustic (speaker)')),
+              ]),
+              const Padding(padding: EdgeInsets.only(top: 16),
+                  child: Text('If call audio is silent, switch to Acoustic and keep the S8 near you. '
+                      'Incoming call alerts need the app recently opened — sideloaded apps cannot use VoIP push.',
+                      style: TextStyle(color: dim))),
+            ]));
+      });
+}

@@ -1,0 +1,68 @@
+name: Build SIM Relay
+on:
+  push: {branches: [main], tags: ['v*']}
+  workflow_dispatch:
+permissions: {contents: write}
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v3
+        with: {gradle-version: '8.7'}
+      - name: Build gateway APK
+        working-directory: android-gateway
+        run: gradle assembleRelease --stacktrace
+      - name: Rename + measure
+        run: |
+          cp android-gateway/app/build/outputs/apk/release/app-release-unsigned.apk sim-relay-gateway.apk || cp android-gateway/app/build/outputs/apk/release/*.apk sim-relay-gateway.apk
+          ls -l sim-relay-gateway.apk
+      - uses: actions/upload-artifact@v4
+        with: {name: gateway-apk, path: sim-relay-gateway.apk}
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: {flutter-version: '3.41.7', channel: stable, cache: true}
+      - name: Scaffold + overlay client
+        run: |
+          flutter create --platforms=ios --project-name sim_relay_client --org com.simrelay scaffold
+          cp -r ios-client/lib scaffold/lib
+          cp ios-client/pubspec.yaml scaffold/pubspec.yaml
+          cp ios-client/ios-overlay/AppDelegate.swift scaffold/ios/Runner/AppDelegate.swift
+          cd scaffold
+          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Call audio through your gateway phone'" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'Connect to your gateway phone on Wi-Fi'" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" ios/Runner/Info.plist || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:1 string fetch" ios/Runner/Info.plist || true
+          sed -i '' "s/platform :ios.*/platform :ios, '13.0'/" ios/Podfile || true
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings || true
+      - name: Build unsigned IPA
+        working-directory: scaffold
+        run: |
+          flutter build ios --release --no-codesign
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -qry ../sim-relay-client.ipa Payload
+          ls -l ../sim-relay-client.ipa
+      - uses: actions/upload-artifact@v4
+        with: {name: client-ipa, path: sim-relay-client.ipa}
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {path: artifacts}
+      - run: find artifacts -type f -exec ls -l {} \;
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/gateway-apk/sim-relay-gateway.apk
+            artifacts/client-ipa/sim-relay-client.ipa
+          generate_release_notes: true

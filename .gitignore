@@ -1,0 +1,6 @@
+build/
+.gradle/
+*.apk
+*.ipa
+node_modules/
+scaffold/

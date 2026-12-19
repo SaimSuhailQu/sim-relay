@@ -1,0 +1,15 @@
+name: sim_relay_client
+description: SIM Relay iPhone client — calls and SMS through your Android gateway phone.
+publish_to: 'none'
+version: 1.0.0+1
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  web_socket_channel: ^3.0.1
+  shared_preferences: ^2.3.2
+  crypto: ^3.0.3
+  flutter_local_notifications: ^17.2.2
+flutter:
+  uses-material-design: true
