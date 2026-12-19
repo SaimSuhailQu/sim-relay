@@ -111,9 +111,9 @@ void main() {
   });
 
   test('v1.5.0 T9 / initials / OTP / spam / silent hours', () {
-    expect(t9Digits('Mamu'), '624');
+    expect(t9Digits('Mamu'), '6268');
     expect(t9Match('Jamshad Mamu', '03001234567', '526'), isTrue);
-    expect(t9Match('Jamshad Mamu', '03001234567', '624'), isTrue);
+    expect(t9Match('Jamshad Mamu', '03001234567', '626'), isTrue);
     expect(t9Match('Jamshad Mamu', '03001234567', '999'), isFalse);
     expect(initialsOf('Jamshad Mamu'), 'JM');
     expect(initialsOf('', '03001234567'), '#');

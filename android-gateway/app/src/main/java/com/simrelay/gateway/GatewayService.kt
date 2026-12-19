@@ -1108,7 +1108,7 @@ class GatewayService : Service() {
     fun setMute(on: Boolean, by: String) {
         muted = on
         audio?.uplinkMuted = on
-        CallService.instance?.setMuted(on)
+        CallService.instance?.setTelecomMuted(on)
         try {
             val am = getSystemService(AudioManager::class.java)
             @Suppress("DEPRECATION") am.isMicrophoneMute = on

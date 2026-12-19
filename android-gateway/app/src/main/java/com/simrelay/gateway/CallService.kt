@@ -231,8 +231,8 @@ class CallService : InCallService() {
         return "no waiting or held call to swap to"
     }
     /** v1.5.0 gateway mute via InCallService (telecom-level). */
-    fun setMuted(muted: Boolean): Boolean = try {
-        super.setMuted(muted); log("Gateway telecom mute=$muted"); true
+    fun setTelecomMuted(muted: Boolean): Boolean = try {
+        setMuted(muted); log("Gateway telecom mute=$muted"); true
     } catch (e: Exception) { log("setMuted failed: ${e.message}"); false }
     fun dtmf(digit: String): Boolean {
         val c = currentCall ?: return false

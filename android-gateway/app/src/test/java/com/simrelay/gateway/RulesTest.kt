@@ -50,9 +50,9 @@ class RulesTest {
         assertNull(Rules.spamMatch("anything", emptyList()))
     }
     @Test fun t9Search() {
-        assertEquals("624", Rules.t9Digits("Mamu"))
+        assertEquals("6268", Rules.t9Digits("Mamu"))
         assertTrue(Rules.t9Match("Jamshad Mamu", "03001234567", "526")) // JAM
-        assertTrue(Rules.t9Match("Jamshad Mamu", "03001234567", "624")) // MAM
+        assertTrue(Rules.t9Match("Jamshad Mamu", "03001234567", "626")) // MAM
         assertTrue(Rules.t9Match("Jamshad Mamu", "03001234567", "12345")) // number
         assertFalse(Rules.t9Match("Jamshad Mamu", "03001234567", "999"))
         assertFalse(Rules.t9Match("Jamshad Mamu", "03001234567", "5")) // too short
