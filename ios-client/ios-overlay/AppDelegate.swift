@@ -144,17 +144,56 @@ import AVFoundation
                           message: "Camera permission denied", details: nil))
     }
   }
-  private func presentScanner(result: @escaping FlutterResult) {
-    guard let root = window?.rootViewController else {
-      result(FlutterError(code: "NO_UI", message: "No view controller", details: nil))
-      return
+  // Scene-based Flutter scaffold: the AppDelegate's own `window` is nil —
+  // the SceneDelegate owns the window (same root cause as the v1.1.0
+  // launch crash, and why the scanner reported "No view controller").
+  // Resolve the presenting controller through the connected scenes.
+  private func topViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .sorted { a, b in
+        // Foreground-active scene first, then any foreground scene.
+        func rank(_ s: UIWindowScene) -> Int {
+          switch s.activationState {
+          case .foregroundActive: return 0
+          case .foregroundInactive: return 1
+          default: return 2
+          }
+        }
+        return rank(a) < rank(b)
+      }
+    var root: UIViewController?
+    for scene in scenes {
+      let windows = scene.windows.sorted { a, b in
+        if a.isKeyWindow != b.isKeyWindow { return a.isKeyWindow }
+        return a.windowLevel.rawValue > b.windowLevel.rawValue
+      }
+      if let found = windows.first(where: { $0.rootViewController != nil })?.rootViewController {
+        root = found
+        break
+      }
     }
-    var top = root
-    while let presented = top.presentedViewController { top = presented }
-    let scanner = ScanViewController()
-    scanner.onFinish = { value in result(value) }
-    scanner.modalPresentationStyle = .fullScreen
-    top.present(scanner, animated: true, completion: nil)
+    if root == nil { root = window?.rootViewController }
+    guard var top = root else { return nil }
+    while let presented = top.presentedViewController, !presented.isBeingDismissed {
+      top = presented
+    }
+    return top
+  }
+
+  private func presentScanner(result: @escaping FlutterResult) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, let top = self.topViewController() else {
+        result(FlutterError(code: "NO_UI",
+                            message: "Could not open the scanner. Type the pairing code manually.",
+                            details: nil))
+        return
+      }
+      let scanner = ScanViewController()
+      scanner.onFinish = { value in result(value) }
+      scanner.modalPresentationStyle = .fullScreen
+      top.present(scanner, animated: true, completion: nil)
+    }
   }
   private func play(_ data: Data) {
     guard let graphFormat = graphFormat else { return }
@@ -186,6 +225,8 @@ class ScanViewController: UIViewController, AVCaptureMetadataOutputObjectsDelega
   var onFinish: ((String?) -> Void)?
   private var session: AVCaptureSession?
   private var finished = false
+  private var appeared = false
+  private var pendingFinish: String??
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -237,6 +278,15 @@ class ScanViewController: UIViewController, AVCaptureMetadataOutputObjectsDelega
     view.layer.sublayers?.first?.frame = view.bounds
   }
 
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    appeared = true
+    if let pending = pendingFinish {
+      pendingFinish = nil
+      finish(pending)
+    }
+  }
+
   @objc private func cancelTapped() { finish(nil) }
 
   func metadataOutput(_ output: AVCaptureMetadataOutput,
@@ -249,6 +299,12 @@ class ScanViewController: UIViewController, AVCaptureMetadataOutputObjectsDelega
 
   private func finish(_ value: String?) {
     guard !finished else { return }
+    // Camera setup can fail in viewDidLoad, before presentation finishes;
+    // defer so we never return a result and then present a blank scanner.
+    if !appeared {
+      pendingFinish = value
+      return
+    }
     finished = true
     session?.stopRunning()
     if presentingViewController == nil {
