@@ -31,39 +31,69 @@ void main() {
         '0Rpo33p9x48F5prM4q3moXndAQfEGcnFWpWjZGCUyg6Pnbwx3YLTDACBuXD+arMd7dvZuv8=');
   });
 
+  // Gateway-style envelope builders: the real gateway encrypts g2c
+  // with AAD 'g2c' and decrypts c2g with AAD 'c2g' (Crypto.kt).
+  Map<String, dynamic> gwEnvelope(String pt, int ctr) {
+    final nonce = nonceFor(Uint8List.fromList([1, 2, 3, 4]), ctr);
+    final ct = aesGcmEncrypt(keys.g2c, nonce,
+        Uint8List.fromList(utf8.encode('simrelay-v2|g2c|dev-1')),
+        utf8.encode(pt));
+    return {'n': base64Encode(nonce), 'c': base64Encode(ct)};
+  }
+
   test('session text round-trip, tamper and replay rejected', () {
-    // Gateway side simulated by swapping direction keys.
-    final gw = SimSession('dev-1', SimKeys(keys.g2c, keys.c2g));
     final client = SimSession('dev-1', keys);
+    // Client -> gateway: manual decrypt with c2g key/AAD.
     final env = jsonDecode(client.encryptText('{"type":"ping"}'))
         as Map<String, dynamic>;
-    expect(gw.decryptText(env['n'] as String, env['c'] as String),
-        '{"type":"ping"}');
-    // Replay of the same envelope is rejected.
-    expect(gw.decryptText(env['n'] as String, env['c'] as String), isNull);
-    // Tampered ciphertext is rejected.
-    final env2 = jsonDecode(client.encryptText('{"type":"ping"}'))
-        as Map<String, dynamic>;
-    final raw = base64Decode(env2['c'] as String);
+    final pt = aesGcmDecrypt(
+        keys.c2g,
+        base64Decode(env['n'] as String),
+        Uint8List.fromList(utf8.encode('simrelay-v2|c2g|dev-1')),
+        base64Decode(env['c'] as String));
+    expect(utf8.decode(pt), '{"type":"ping"}');
+    // Gateway -> client via session decrypt.
+    final g1 = gwEnvelope('{"type":"pong"}', 5);
+    expect(client.decryptText(g1['n'] as String, g1['c'] as String),
+        '{"type":"pong"}');
+    // Replay and stale counter rejected.
+    expect(client.decryptText(g1['n'] as String, g1['c'] as String), isNull);
+    final g0 = gwEnvelope('{"type":"pong"}', 4);
+    expect(client.decryptText(g0['n'] as String, g0['c'] as String), isNull);
+    // Tampered ciphertext rejected.
+    final g2 = gwEnvelope('{"type":"pong"}', 6);
+    final raw = base64Decode(g2['c'] as String);
     raw[0] ^= 1;
-    expect(gw.decryptText(env2['n'] as String, base64Encode(raw)), isNull);
-    // Envelope for another device does not decrypt here.
-    final other = SimSession('dev-2', keys);
-    final env3 = jsonDecode(other.encryptText('{"type":"ping"}'))
-        as Map<String, dynamic>;
-    expect(gw.decryptText(env3['n'] as String, env3['c'] as String), isNull);
+    expect(client.decryptText(g2['n'] as String, base64Encode(raw)), isNull);
   });
 
   test('audio frame round-trip; plaintext frame rejected', () {
-    final gw = SimSession('dev-1', SimKeys(keys.g2c, keys.c2g));
     final client = SimSession('dev-1', keys);
     final frame = List<int>.filled(640, 0x2a);
-    final env = gw.encryptAudio(frame);
+    // Gateway-style SR2A frame (g2c).
+    Uint8List gwAudio(int ctr, String id) {
+      final nonce = nonceFor(Uint8List.fromList([5, 6, 7, 8]), ctr);
+      final ct = aesGcmEncrypt(keys.g2c, nonce,
+          Uint8List.fromList(utf8.encode('simrelay-v2|g2c|$id')), frame);
+      final idB = utf8.encode(id);
+      return Uint8List.fromList(
+          [...utf8.encode('SR2A'), idB.length, ...idB, ...nonce, ...ct]);
+    }
+
+    final env = gwAudio(1, 'dev-1');
     expect(client.decryptAudio(env), frame);
     expect(client.decryptAudio(env), isNull); // replay
     expect(client.decryptAudio(frame), isNull); // plaintext rejected
-    final other = SimSession('dev-2', keys);
-    expect(other.decryptAudio(gw.encryptAudio(frame)), isNull);
+    expect(client.decryptAudio(gwAudio(2, 'dev-2')), isNull); // not ours
+    // Client uplink frame decrypts with c2g key/AAD.
+    final up = client.encryptAudio(frame);
+    final idLen = up[4];
+    final upPt = aesGcmDecrypt(
+        keys.c2g,
+        Uint8List.fromList(up.sublist(5 + idLen, 5 + idLen + 12)),
+        Uint8List.fromList(utf8.encode('simrelay-v2|c2g|dev-1')),
+        up.sublist(5 + idLen + 12));
+    expect(upPt, frame);
   });
 
   test('backoff ceilings and jitter bounds', () {
