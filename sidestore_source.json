@@ -11,16 +11,25 @@
    "bundleIdentifier": "com.simrelay.simRelayClient",
    "developerName": "Saim Suhail",
    "subtitle": "Your SIM number on a non-PTA iPhone",
-   "version": "1.3.4",
+   "version": "1.3.5",
    "versionDate": "2026-12-19",
-   "versionDescription": "SIM Relay v1.3.4 \u2014 clean call screen + call-state fix. Dialing/incoming/in-call is now a clean full-screen Noir Graphite + ASCII waves surface: no keypad, floating pill or tab dock behind it, name/number shown once, state and duration, path/latency line, speaker/earpiece toggle, DTMF keypad only when you tap Keypad, red end button, minimise chevron (pill appears only when minimised). Incoming calls now ring the iPhone from the telecom InCallService state (not only the phone-state listener), ringing re-broadcasts and reconnecting clients get a call snapshot; call-ended/missed is broadcast on disconnect and call removal, with watchdogs on gateway and iPhone so the call screen never sticks after a call ends. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
-   "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.4/sim-relay-client.ipa",
+   "versionDescription": "SIM Relay v1.3.5 \u2014 incoming call ring fix. The gateway's phone-state listener was being garbage-collected by Android (weak reference), so incoming SIM calls silently never reached the iPhone. Listener is now retained, a PHONE_STATE broadcast receiver is a third detection path, default-phone-app eligibility fixed, telecom events replay if the gateway service was asleep, and the iPhone adopts a ringing call from status updates even if a broadcast is lost. New gateway button: Send test ring to iPhones \u2014 if the iPhone rings 'Test ring', transport is fine. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
+   "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.5/sim-relay-client.ipa",
    "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
    "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
    "tintColor": "3CDC78",
-   "size": 7030697,
+   "size": 7030287,
    "minOSVersion": "13.0",
    "versions": [
+    {
+     "version": "1.3.5",
+     "buildVersion": "15",
+     "date": "2026-12-19T15:45:00Z",
+     "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.5/sim-relay-client.ipa",
+     "size": 7030287,
+     "minOSVersion": "13.0",
+     "localizedDescription": "SIM Relay v1.3.5 \u2014 incoming call ring fix. The gateway's phone-state listener was being garbage-collected by Android (weak reference), so incoming SIM calls silently never reached the iPhone. Listener is now retained, a PHONE_STATE broadcast receiver is a third detection path, default-phone-app eligibility fixed, telecom events replay if the gateway service was asleep, and the iPhone adopts a ringing call from status updates even if a broadcast is lost. New gateway button: Send test ring to iPhones \u2014 if the iPhone rings 'Test ring', transport is fine. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+    },
     {
      "version": "1.3.4",
      "buildVersion": "15",
@@ -124,6 +133,16 @@
   }
  ],
  "news": [
+  {
+   "title": "SIM Relay v1.3.5 \u2014 incoming calls ring the iPhone",
+   "identifier": "release-v1.3.5",
+   "caption": "SIM Relay v1.3.5 \u2014 incoming call ring fix. The gateway's phone-state listener was being garbage-collected by Android (weak reference), so incoming SIM calls silently never reached the iPhone. Listener is now retained, a PHONE_STATE broadcast receiver is a third detection path, default-phone-app eligibility fixed, telecom events replay if the gateway service was asleep, and the iPhone adopts a ringing call from status updates even if a broadcast is lost. New gateway button: Send test ring to iPhones \u2014 if the iPhone rings 'Test ring', transport is fine. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
+   "date": "2026-12-19",
+   "tintColor": "3CDC78",
+   "notify": true,
+   "url": "https://github.com/SaimSuhailQu/sim-relay-source/releases/tag/v1.3.5",
+   "appID": "com.simrelay.simRelayClient"
+  },
   {
    "title": "SIM Relay v1.3.4 \u2014 clean call screen, ringing + end fixed",
    "identifier": "release-v1.3.4",
