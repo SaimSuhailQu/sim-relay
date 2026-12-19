@@ -7,13 +7,38 @@ import AVFoundation
   private var engine = AVAudioEngine()
   private var player = AVAudioPlayerNode()
   private var audioSink: FlutterEventSink?
-  private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+  // Optional, never force-unwrapped: if the format cannot be created the
+  // audio path disables itself instead of crashing the app at launch.
+  private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
+  private var channelsRegistered = false
 
   override func application(_ application: UIApplication,
       didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    // Superclass first: in scene-based Flutter scaffolds the window and root
+    // view controller do not exist yet at this point, so touching them here
+    // (the old force-cast) crashed the app on launch.
+    let launched = super.application(application, didFinishLaunchingWithOptions: launchOptions)
     GeneratedPluginRegistrant.register(with: self)
-    let controller = window?.rootViewController as! FlutterViewController
-    let method = FlutterMethodChannel(name: "simrelay/audio", binaryMessenger: controller.binaryMessenger)
+    registerAudioChannels()
+    return launched
+  }
+
+  private func registerAudioChannels() {
+    guard !channelsRegistered else { return }
+    // Obtain the binary messenger through the plugin registry — no window,
+    // no root view controller, no force-cast. Fall back to the window's
+    // FlutterViewController only if the registrar is unavailable.
+    let messenger: FlutterBinaryMessenger?
+    if let registrar = self.registrar(forPlugin: "SimRelayAudio") {
+      messenger = registrar.messenger()
+    } else if let controller = window?.rootViewController as? FlutterViewController {
+      messenger = controller.binaryMessenger
+    } else {
+      messenger = nil
+    }
+    guard let binaryMessenger = messenger else { return }
+    channelsRegistered = true
+    let method = FlutterMethodChannel(name: "simrelay/audio", binaryMessenger: binaryMessenger)
     method.setMethodCallHandler { [weak self] call, result in
       switch call.method {
       case "start": self?.startAudio(); result(nil)
@@ -24,12 +49,12 @@ import AVFoundation
       default: result(FlutterMethodNotImplemented)
       }
     }
-    let events = FlutterEventChannel(name: "simrelay/audio_in", binaryMessenger: controller.binaryMessenger)
+    let events = FlutterEventChannel(name: "simrelay/audio_in", binaryMessenger: binaryMessenger)
     events.setStreamHandler(AudioStreamHandler { [weak self] sink in self?.audioSink = sink })
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
   private func startAudio() {
+    guard let format = format else { return }
     let session = AVAudioSession.sharedInstance()
     try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
     try? session.setActive(true)
@@ -38,24 +63,28 @@ import AVFoundation
     engine.connect(player, to: engine.mainMixerNode, format: format)
     let input = engine.inputNode
     let inFormat = input.outputFormat(forBus: 0)
-    guard let converter = AVAudioConverter(from: inFormat, to: format) else { return }
+    guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
+          let converter = AVAudioConverter(from: inFormat, to: format) else { return }
+    input.removeTap(onBus: 0)
     input.installTap(onBus: 0, bufferSize: 320, format: inFormat) { [weak self] buffer, _ in
-      guard let self = self else { return }
-      let out = AVAudioPCMBuffer(pcmFormat: self.format, frameCapacity: 320)!
+      guard let self = self, let format = self.format,
+            let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320) else { return }
       var error: NSError?
       converter.convert(to: out, error: &error) { _, status in status.pointee = .haveData; return buffer }
-      if let ch = out.int16ChannelData {
+      if error == nil, let ch = out.int16ChannelData, out.frameLength > 0 {
         let data = Data(bytes: ch[0], count: Int(out.frameLength) * 2)
         DispatchQueue.main.async { self.audioSink?(FlutterStandardTypedData(bytes: data)) }
       }
     }
-    try? engine.start(); player.play()
+    do { try engine.start() } catch { return }
+    player.play()
   }
   private func stopAudio() {
     engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
     try? AVAudioSession.sharedInstance().setActive(false)
   }
   private func play(_ data: Data) {
+    guard let format = format else { return }
     let frames = AVAudioFrameCount(data.count / 2)
     guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
     buffer.frameLength = frames
@@ -65,6 +94,7 @@ import AVFoundation
       }
     }
     if !engine.isRunning { startAudio() }
+    guard engine.isRunning else { return }
     player.scheduleBuffer(buffer, completionHandler: nil)
     if !player.isPlaying { player.play() }
   }

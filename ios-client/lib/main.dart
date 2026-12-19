@@ -36,19 +36,36 @@ class Relay {
   static const audioEvents = EventChannel('simrelay/audio_in');
   StreamSubscription? _audioSub;
   final _notif = FlutterLocalNotificationsPlugin();
-
-  Future<void> initNotif() async {
-    await _notif.initialize(const InitializationSettings(
-        iOS: DarwinInitializationSettings()));
-    await _notif.resolvePlatformSpecificImplementation<
-        IOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true, badge: true, sound: true);
+  final List<String> log = <String>[];
+  void diag(String m) {
+    log.insert(0, '${DateTime.now().toIso8601String().substring(11, 19)} $m');
+    if (log.length > 80) log.removeLast();
   }
 
-  Future<void> notify(String title, String body) => _notif.show(
-      DateTime.now().millisecondsSinceEpoch ~/ 1000, title, body,
-      const NotificationDetails(iOS: DarwinNotificationDetails()));
+  Future<void> initNotif() async {
+    try {
+      await _notif.initialize(const InitializationSettings(
+          iOS: DarwinInitializationSettings()));
+      await _notif.resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin>()?.requestPermissions(alert: true, badge: true, sound: true);
+      diag('Notifications ready');
+    } catch (e) {
+      diag('Notifications unavailable: $e');
+    }
+  }
+
+  Future<void> notify(String title, String body) async {
+    try {
+      await _notif.show(
+          DateTime.now().millisecondsSinceEpoch ~/ 1000, title, body,
+          const NotificationDetails(iOS: DarwinNotificationDetails()));
+    } catch (e) {
+      diag('Notification failed: $e');
+    }
+  }
 
   Future<void> connect() async {
+   try {
     final p = await SharedPreferences.getInstance();
     final code = (p.getString('code') ?? '').trim().toUpperCase();
     final host = (p.getString('host') ?? '').trim();
@@ -78,10 +95,23 @@ class Relay {
       // Relay room is keyed by pairing code; gateway trusts relay-forwarded client.
       authed = true; status = 'Connected via internet relay'; onChange(); refreshAll();
     }
+    diag('Connecting: $url');
+   } catch (e) {
+    connected = false; authed = false;
+    status = 'Connection setup failed — see Settings log';
+    diag('Connect failed: $e');
+    onChange();
+   }
   }
 
   void _onText(String text, String code, String mode) {
-    final o = jsonDecode(text) as Map<String, dynamic>;
+    Map<String, dynamic> o;
+    try {
+      o = jsonDecode(text) as Map<String, dynamic>;
+    } catch (e) {
+      diag('Bad message from gateway: $e');
+      return;
+    }
     switch (o['type']) {
       case 'auth_challenge':
         final token = sha256.convert(utf8.encode('$code:${o['nonce']}')).toString();
@@ -145,7 +175,8 @@ class _HomeState extends State<Home> {
   void initState() {
     super.initState();
     relay.onChange = () { if (mounted) setState(() {}); };
-    relay.initNotif().then((_) => relay.connect());
+    relay.diag('App started');
+    relay.initNotif().whenComplete(() => relay.connect());
   }
 
   @override
@@ -355,6 +386,14 @@ class _HomeState extends State<Home> {
                   child: Text('If call audio is silent, switch to Acoustic and keep the S8 near you. '
                       'Incoming call alerts need the app recently opened — sideloaded apps cannot use VoIP push.',
                       style: TextStyle(color: dim))),
+              const SizedBox(height: 24),
+              const Text('Diagnostics log', style: TextStyle(color: ink, fontSize: 20)),
+              const SizedBox(height: 8),
+              if (relay.log.isEmpty)
+                const Text('No events yet.', style: TextStyle(color: dim)),
+              ...relay.log.map((e) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(e, style: const TextStyle(color: dim, fontSize: 12)))),
             ]));
       });
 }
