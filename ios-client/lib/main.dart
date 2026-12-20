@@ -979,7 +979,7 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> with WidgetsBindingObserver {
   final relay = Relay();
-  int tab = 3; // Keypad, like iOS Phone (Favourites first)
+  int tab = 2; // Keypad (Recents, Contacts, Keypad, Messages, Settings)
   String dial = '', search = '', smsSearch = '', recentsSearch = '';
   bool showSpam = false;
   // v1.5.0 local state (persisted): speed dial digit->'name|number',
@@ -1211,11 +1211,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   child: Text('Call answered on ${relay.callOwnerName.isEmpty ? 'another device' : relay.callOwnerName}',
                       style: const TextStyle(color: teal))))),
           Expanded(child: switch (tab) {
-            0 => favouritesTab(),
-            1 => recents(),
-            2 => contactsTab(),
-            3 => dialer(),
-            4 => messages(),
+            0 => recents(),
+            1 => contactsTab(),
+            2 => dialer(),
+            3 => messages(),
             _ => settingsGate(),
           }),
           // Reserved strip: content ends here, pill floats over the
@@ -1242,13 +1241,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   borderRadius: BorderRadius.circular(999),
                   border: Border.all(color: cardBorderHi)),
               child: Row(children: [
-                _tabItem(0, Icons.star_outline, 'Favourites'),
-                _tabItem(1, Icons.schedule, 'Recents'),
-                _tabItem(2, Icons.person_outline, 'Contacts'),
-                _tabItem(3, Icons.dialpad, 'Keypad'),
-                _tabItem(4, Icons.chat_bubble_outline, 'Messages',
+                _tabItem(0, Icons.schedule, 'Recents'),
+                _tabItem(1, Icons.person_outline, 'Contacts'),
+                _tabItem(2, Icons.dialpad, 'Keypad'),
+                _tabItem(3, Icons.chat_bubble_outline, 'Messages',
                     badge: relay.unreadSms),
-                _tabItem(5, Icons.settings_outlined, 'Settings'),
+                _tabItem(4, Icons.settings_outlined, 'Settings'),
               ]))))),
     );
   }
@@ -1261,13 +1259,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         borderRadius: BorderRadius.circular(999),
         onTap: () => setState(() {
           if (hapticsOn) HapticFeedback.selectionClick();
-          if (tab == 5 && i != 5) {
+          if (tab == 4 && i != 4) {
             // Leaving Settings re-locks it (biometric gate).
             settingsUnlocked = false;
             _authPrompted = false;
           }
           tab = i;
-          if (i == 4) relay.unreadSms = 0; // opening Messages clears badge
+          if (i == 3) relay.unreadSms = 0; // opening Messages clears badge
         }),
       child: Container(height: 48, alignment: Alignment.center,
         decoration: BoxDecoration(
@@ -1338,7 +1336,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         child: Material(color: Colors.transparent,
           child: InkWell(borderRadius: BorderRadius.circular(999),
             onTap: () => setState(() {
-              if (inCall) { callMinimized = false; } else { tab = 5; }
+              if (inCall) { callMinimized = false; } else { tab = 4; }
             }),
             child: Container(height: 48,
               padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1707,28 +1705,46 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       child: Text(t, textAlign: TextAlign.center,
           style: const TextStyle(color: dim))));
 
-  Widget favouritesTab() {
-    if (favourites.isEmpty) {
-      return _empty('No favourites yet.\nTap the star next to a contact to add one here.');
-    }
-    return ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
-        itemCount: favourites.length, itemBuilder: (_, i) {
-      final parts = favourites[i].split('|');
-      final name = parts.first, number = parts.last;
-      return GlassCard(child: ListTile(
-        leading: avatar(name, number),
-        title: Text(name.isEmpty ? number : name,
-            style: const TextStyle(color: ink, fontWeight: FontWeight.w600)),
-        subtitle: Text(number, style: const TextStyle(color: dim)),
-        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-          IconButton(icon: const Icon(Icons.star, color: Color(0xFFFFC94D)),
-              onPressed: () => toggleFavourite(name, number)),
-          IconButton(icon: const Icon(Icons.call, color: green),
-              onPressed: () => relay.send({'type': 'dial', 'number': number})),
-        ]),
-        onTap: () => relay.send({'type': 'dial', 'number': number}),
-      ));
-    });
+  /// Favourites live at the top of Contacts (starred section) since
+  /// v1.6.1 — the dock is 5 tabs: Recents, Contacts, Keypad,
+  /// Messages, Settings. Tap-to-call and star/unstar retained.
+  List<Widget> favouriteCards() {
+    if (favourites.isEmpty) return const [];
+    final q = search.toLowerCase();
+    final shown = favourites.where((f) =>
+        q.isEmpty || f.toLowerCase().contains(q)).toList();
+    if (shown.isEmpty) return const [];
+    return [
+      const Padding(padding: EdgeInsets.fromLTRB(20, 6, 16, 6),
+          child: Text('FAVOURITES',
+              style: TextStyle(color: teal, fontSize: 11,
+                  fontWeight: FontWeight.w800, letterSpacing: 1.6))),
+      for (final f in shown)
+        GlassCard(child: ListTile(
+          leading: avatar(f.split('|').first, f.split('|').last),
+          title: Text(f.split('|').first.isEmpty
+                  ? f.split('|').last : f.split('|').first,
+              style: const TextStyle(color: ink,
+                  fontWeight: FontWeight.w600)),
+          subtitle: Text(f.split('|').last,
+              style: const TextStyle(color: dim)),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            IconButton(icon: const Icon(Icons.star,
+                    color: Color(0xFFFFC94D)),
+                onPressed: () => toggleFavourite(
+                    f.split('|').first, f.split('|').last)),
+            IconButton(icon: const Icon(Icons.call, color: green),
+                onPressed: () => relay.send(
+                    {'type': 'dial', 'number': f.split('|').last})),
+          ]),
+          onTap: () => relay.send(
+              {'type': 'dial', 'number': f.split('|').last}),
+        )),
+      const Padding(padding: EdgeInsets.fromLTRB(20, 10, 16, 6),
+          child: Text('ALL CONTACTS',
+              style: TextStyle(color: teal, fontSize: 11,
+                  fontWeight: FontWeight.w800, letterSpacing: 1.6))),
+    ];
   }
 
   String _noteKey(Map e) => '${e['number']}|${e['date']}';
@@ -2134,12 +2150,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           decoration: const InputDecoration(hintText: 'Search contacts',
               prefixIcon: Icon(Icons.search, color: dim)),
           onChanged: (v) => setState(() => search = v))),
-      Expanded(child: list.isEmpty
+      Expanded(child: (list.isEmpty && favouriteCards().isEmpty)
           ? _empty('No contacts synced yet.')
-          : ListView.builder(padding: const EdgeInsets.symmetric(vertical: 8),
-              itemCount: list.length, itemBuilder: (_, i) {
-              final e = list[i] as Map;
-              return GlassCard(child: ListTile(
+          : ListView(padding: const EdgeInsets.symmetric(vertical: 8),
+              children: [
+              ...favouriteCards(),
+              for (final e in list.cast<Map>())
+              GlassCard(child: ListTile(
                 leading: avatar('${e['name']}', '${e['number']}',
                     photo: e['photo'] as String?),
                 title: Text('${e['name']}', style: const TextStyle(color: ink,
@@ -2157,8 +2174,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   IconButton(icon: const Icon(Icons.call, color: green),
                       onPressed: () => relay.send({'type': 'dial', 'number': '${e['number']}'})),
                 ]),
-              ));
-            })),
+              )),
+              ])),
     ]);
   }
 
@@ -2216,7 +2233,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         showOnboarding = false;
-        if (goSettings) tab = 5;
+        if (goSettings) tab = 4;
       });
     }
     return Positioned.fill(child: Stack(children: [

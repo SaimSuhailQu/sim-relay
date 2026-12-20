@@ -4,7 +4,7 @@ PTA-approved Android phone (Galaxy S8) holding the SIM. The SIM stays in
 the gateway phone: lawful relay, no IMEI tricks, the handset never
 registers on the mobile network.
 
-**Current release: v1.6.0** (update gateway APK + iPhone client together;
+**Current release: v1.6.1** (update gateway APK + iPhone client together;
 protocol v2, end-to-end encrypted).
 
 ## Pieces
@@ -12,7 +12,8 @@ protocol v2, end-to-end encrypted).
   relays calls/SMS/contacts/call log, streams call audio, enforces smart
   rules even while every handset is offline.
 - `ios-client/` — Flutter iPhone app (ASCII waves / Noir Graphite):
-  Favourites, Recents, Contacts, Keypad, Messages, Settings, floating
+  Recents, Contacts (Favourites starred section on top), Keypad,
+  Messages, Settings, floating
   status pill + pill dock.
 - `web/` — browser handset (v1.6.0): dialer, incoming ring, SMS,
   contacts/recents, WebAudio call audio, same protocol v2 encryption
