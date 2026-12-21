@@ -11,16 +11,25 @@
    "bundleIdentifier": "com.simrelay.simRelayClient",
    "developerName": "Saim Suhail",
    "subtitle": "Your SIM number on a non-PTA iPhone",
-   "version": "1.6.1",
-   "versionDate": "2026-12-20",
-   "versionDescription": "SIM Relay v1.6.1 \u2014 bottom dock simplified to 5 tabs (Recents, Contacts, Keypad, Messages, Settings); Favourites is now a starred section at the top of Contacts, tap-to-call and star/unstar retained. Everything from v1.6.0 included: web client, second gateway, E2E encryption (re-scan gateway QR after updating), smart rules, shop mode. Update BOTH gateway APK on S8 and iPhone client. Force-quit still cannot ring (no VoIP push without paid Apple account). Never install v1.1.4 / v1.3.3.",
-   "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.6.1/sim-relay-client.ipa",
+   "version": "1.6.2",
+   "versionDate": "2026-12-21",
+   "versionDescription": "SIM Relay v1.6.2 — calls start on the EARPIECE by default (speaker was always on); Settings → Call audio → Speaker by default, remembered, in-call button changes the same choice. Incoming-call audio guards + in-call peak/NO SOUND diagnostics. Gateway app user-friendly: health checklist with fix buttons, numbered sections, plain labels and defaults. Update BOTH gateway APK on S8 and iPhone client. Force-quit still cannot ring (no VoIP push without paid Apple account). Never install v1.1.4 / v1.3.3.",
+   "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.6.2/sim-relay-client.ipa",
    "localizedDescription": "Use your SIM number on a non-PTA iPhone through a PTA-approved Android phone holding the SIM. Calls, SMS incl. OTPs, contacts and call log relay over Wi-Fi or internet. The SIM stays in the Android phone; the iPhone never registers on the mobile network.",
    "iconURL": "https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/icon.png",
    "tintColor": "3CDC78",
-   "size": 7397542,
+   "size": 7398584,
    "minOSVersion": "13.0",
    "versions": [
+    {
+     "version": "1.6.2",
+     "buildVersion": "26",
+     "date": "2026-12-21T06:54:37Z",
+     "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.6.2/sim-relay-client.ipa",
+     "size": 7398584,
+     "minOSVersion": "13.0",
+     "localizedDescription": "SIM Relay v1.6.2 — calls start on the EARPIECE by default (speaker was always on); Settings → Call audio → Speaker by default, remembered, in-call button changes the same choice. Incoming-call audio guards + in-call peak/NO SOUND diagnostics. Gateway app user-friendly: health checklist with fix buttons, numbered sections, plain labels and defaults. Update BOTH gateway APK on S8 and iPhone client. Force-quit still cannot ring (no VoIP push without paid Apple account). Never install v1.1.4 / v1.3.3."
+    },
     {
      "version": "1.6.1",
      "buildVersion": "25",
@@ -28,7 +37,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.6.1/sim-relay-client.ipa",
      "size": 7397542,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.6.1 \u2014 bottom dock simplified to 5 tabs (Recents, Contacts, Keypad, Messages, Settings); Favourites is now a starred section at the top of Contacts, tap-to-call and star/unstar retained. Everything from v1.6.0 included: web client, second gateway, E2E encryption (re-scan gateway QR after updating), smart rules, shop mode. Update BOTH gateway APK on S8 and iPhone client. Force-quit still cannot ring (no VoIP push without paid Apple account). Never install v1.1.4 / v1.3.3."
+     "localizedDescription": "SIM Relay v1.6.1 — bottom dock simplified to 5 tabs (Recents, Contacts, Keypad, Messages, Settings); Favourites is now a starred section at the top of Contacts, tap-to-call and star/unstar retained. Everything from v1.6.0 included: web client, second gateway, E2E encryption (re-scan gateway QR after updating), smart rules, shop mode. Update BOTH gateway APK on S8 and iPhone client. Force-quit still cannot ring (no VoIP push without paid Apple account). Never install v1.1.4 / v1.3.3."
     },
     {
      "version": "1.6.0",
@@ -37,7 +46,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.6.0/sim-relay-client.ipa",
      "size": 7393022,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.6.0 \u2014 web client + second gateway + polish + biometric lock. WEB CLIENT: browser handset at https://saimsuhailqu.github.io/sim-relay-source/ (PC + iPhone 7 Linux browser, no install): dialer, incoming ring answer/reject/end/DTMF/mute/hold, SMS threads/send, contacts/recents, WebAudio call audio, AES-GCM protocol v2 via WebCrypto, QR scan/paste or code+secret pairing, internet relay. SECOND GATEWAY: iPhone stores multiple gateways with own pairing secrets, switch active line in Settings or the pill, state cleared on switch, existing pairing migrates. POLISH: onboarding wizard both apps, haptics, ringtone/vibration options, accessibility labels, empty states, update checker, About. Optional Face/Touch ID lock for Settings. Update BOTH gateway APK on S8 and iPhone client. Force-quit still cannot ring (no VoIP push without paid Apple account). Never install v1.1.4 / v1.3.3."
+     "localizedDescription": "SIM Relay v1.6.0 — web client + second gateway + polish + biometric lock. WEB CLIENT: browser handset at https://saimsuhailqu.github.io/sim-relay-source/ (PC + iPhone 7 Linux browser, no install): dialer, incoming ring answer/reject/end/DTMF/mute/hold, SMS threads/send, contacts/recents, WebAudio call audio, AES-GCM protocol v2 via WebCrypto, QR scan/paste or code+secret pairing, internet relay. SECOND GATEWAY: iPhone stores multiple gateways with own pairing secrets, switch active line in Settings or the pill, state cleared on switch, existing pairing migrates. POLISH: onboarding wizard both apps, haptics, ringtone/vibration options, accessibility labels, empty states, update checker, About. Optional Face/Touch ID lock for Settings. Update BOTH gateway APK on S8 and iPhone client. Force-quit still cannot ring (no VoIP push without paid Apple account). Never install v1.1.4 / v1.3.3."
     },
     {
      "version": "1.5.0",
@@ -46,7 +55,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.5.0/sim-relay-client.ipa",
      "size": 7361821,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.5.0 \u2014 calling + SMS + smart rules + shop mode. Hold/resume, mute, swap waiting/held call (when the call allows hold, else reject-second with reason), speed dial (long-press 2-9), T9 contact search, recents search, initials/photo avatars, call notes, optional gateway call recording (toggle, consent note, WAV on S8, share from gateway), low-battery + signal-loss alerts, dual-SIM slot display/selection. MMS fetch/display best-effort, scheduled SMS, templates, conversation export, spam folder, OTP auto-copy. Smart rules enforced on gateway: auto-reply when busy/silent (custom text, cooldown), silent hours, VIP always rings. Shop mode missed-customer call-back queue. Update BOTH gateway APK on S8 and iPhone client. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.5.0 — calling + SMS + smart rules + shop mode. Hold/resume, mute, swap waiting/held call (when the call allows hold, else reject-second with reason), speed dial (long-press 2-9), T9 contact search, recents search, initials/photo avatars, call notes, optional gateway call recording (toggle, consent note, WAV on S8, share from gateway), low-battery + signal-loss alerts, dual-SIM slot display/selection. MMS fetch/display best-effort, scheduled SMS, templates, conversation export, spam folder, OTP auto-copy. Smart rules enforced on gateway: auto-reply when busy/silent (custom text, cooldown), silent hours, VIP always rings. Shop mode missed-customer call-back queue. Update BOTH gateway APK on S8 and iPhone client. Never install v1.1.4."
     },
     {
      "version": "1.4.0",
@@ -55,7 +64,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.4.0/sim-relay-client.ipa",
      "size": 7085890,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.4.0 \u2014 reliability + security core. End-to-end AES-256-GCM encryption for calls control, SMS and audio (HKDF keys from pairing code + QR pairing secret, per-session salts, replay rejection; the internet relay only forwards ciphertext). Pairing rotation, per-device revoke, PIN lockout, audit log, remote S8 lock toggle from iPhone, privacy blur in app switcher. Reconnect backoff+jitter both sides, gateway watchdog/boot restart, health checklist, diagnostics share, crash guards, tighter jitter buffers, mid-call reconnect recovery. IMPORTANT: update BOTH gateway APK on S8 and iPhone client, then re-scan the gateway QR on each iPhone for strong encryption. Mixed old/new versions refuse plainly with an upgrade message. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.4.0 — reliability + security core. End-to-end AES-256-GCM encryption for calls control, SMS and audio (HKDF keys from pairing code + QR pairing secret, per-session salts, replay rejection; the internet relay only forwards ciphertext). Pairing rotation, per-device revoke, PIN lockout, audit log, remote S8 lock toggle from iPhone, privacy blur in app switcher. Reconnect backoff+jitter both sides, gateway watchdog/boot restart, health checklist, diagnostics share, crash guards, tighter jitter buffers, mid-call reconnect recovery. IMPORTANT: update BOTH gateway APK on S8 and iPhone client, then re-scan the gateway QR on each iPhone for strong encryption. Mixed old/new versions refuse plainly with an upgrade message. Never install v1.1.4."
     },
     {
      "version": "1.3.10",
@@ -64,7 +73,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.10/sim-relay-client.ipa",
      "size": 7041334,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.10 \u2014 incoming-call audio fix. Answered incoming calls had no audio: gateway capture begun 600ms after the answer tap ran while the call was still ringing/connecting, read errors rotated capture sources and ambient sound could lock MIC, which Samsung mutes during a telecom call. Capture now restarts fresh from VOICE_CALL at telecom ACTIVE and sound only locks while active. Playback writer generation separated from capture (rotating capture was killing the playback thread, so iPhone voice never reached the call). iOS claims call ownership and plays/uplinks from the answer tap instead of waiting for the ACTIVE broadcast. Answer/ACTIVE/first-frame timestamps logged both sides. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.10 — incoming-call audio fix. Answered incoming calls had no audio: gateway capture begun 600ms after the answer tap ran while the call was still ringing/connecting, read errors rotated capture sources and ambient sound could lock MIC, which Samsung mutes during a telecom call. Capture now restarts fresh from VOICE_CALL at telecom ACTIVE and sound only locks while active. Playback writer generation separated from capture (rotating capture was killing the playback thread, so iPhone voice never reached the call). iOS claims call ownership and plays/uplinks from the answer tap instead of waiting for the ACTIVE broadcast. Answer/ACTIVE/first-frame timestamps logged both sides. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
     },
     {
      "version": "1.3.9",
@@ -73,7 +82,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.9/sim-relay-client.ipa",
      "size": 7040865,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.9 \u2014 call audio downlink fix (iPhone 'waiting for audio', gateway sent 0). Root cause: the gateway silence-fallback burned through VOICE_CALL -> VOICE_DOWNLINK -> MIC during ringing/dialing silence, landing on MIC which Samsung mutes/errors during a telecom call, and the read-error loop then sent zero frames forever. Now silence only counts while the call is active, read errors are logged and rotate the source, sources cycle until one hears sound then lock for the call, MIC acoustic mode turns the S8 speaker on, and playback uses a bounded queue so it cannot stall the connection (748 ms ping). iOS received-frame counter now counts reception before the play gate. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.9 — call audio downlink fix (iPhone 'waiting for audio', gateway sent 0). Root cause: the gateway silence-fallback burned through VOICE_CALL -> VOICE_DOWNLINK -> MIC during ringing/dialing silence, landing on MIC which Samsung mutes/errors during a telecom call, and the read-error loop then sent zero frames forever. Now silence only counts while the call is active, read errors are logged and rotate the source, sources cycle until one hears sound then lock for the call, MIC acoustic mode turns the S8 speaker on, and playback uses a bounded queue so it cannot stall the connection (748 ms ping). iOS received-frame counter now counts reception before the play gate. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
     },
     {
      "version": "1.3.8",
@@ -82,7 +91,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.8/sim-relay-client.ipa",
      "size": 7040632,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.8 \u2014 microphone only during a call. Background keepalive is now playback-only silent audio: the microphone stays OFF while idle, so no orange mic indicator in the status bar or app switcher. Removed the ringing/dialing audio warm-up that switched the mic on before answer, and stray idle audio frames can no longer auto-start the mic engine. Mic turns on only when you answer / the call is active on this iPhone, and is released at call end back to playback-only keepalive. Background incoming calls still ring (do not force-quit). Update iPhone via SideStore; gateway APK is a version bump for consistency. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.8 — microphone only during a call. Background keepalive is now playback-only silent audio: the microphone stays OFF while idle, so no orange mic indicator in the status bar or app switcher. Removed the ringing/dialing audio warm-up that switched the mic on before answer, and stray idle audio frames can no longer auto-start the mic engine. Mic turns on only when you answer / the call is active on this iPhone, and is released at call end back to playback-only keepalive. Background incoming calls still ring (do not force-quit). Update iPhone via SideStore; gateway APK is a version bump for consistency. Never install v1.1.4."
     },
     {
      "version": "1.3.7",
@@ -91,7 +100,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.7/sim-relay-client.ipa",
      "size": 7040292,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.7 \u2014 incoming 'number is powered off' fix. Every reject/disconnect path is now guarded and logged: the block list only auto-rejects a strict full-number match on a ringing incoming call (before, a 7-digit suffix could false-match and non-ringing/outgoing calls to a blocked number were disconnected); reject can no longer disconnect an active call; a stale previous call can no longer swallow a fresh incoming call as call-waiting; gateway audio capture starts after the answer is issued and can never crash the call. Disconnect cause (LOCAL/REMOTE/MISSED/REJECTED/ERROR...) is logged on the gateway and shown in the iPhone diagnostics log, so any future dropped call names itself. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.7 — incoming 'number is powered off' fix. Every reject/disconnect path is now guarded and logged: the block list only auto-rejects a strict full-number match on a ringing incoming call (before, a 7-digit suffix could false-match and non-ringing/outgoing calls to a blocked number were disconnected); reject can no longer disconnect an active call; a stale previous call can no longer swallow a fresh incoming call as call-waiting; gateway audio capture starts after the answer is issued and can never crash the call. Disconnect cause (LOCAL/REMOTE/MISSED/REJECTED/ERROR...) is logged on the gateway and shown in the iPhone diagnostics log, so any future dropped call names itself. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
     },
     {
      "version": "1.3.6",
@@ -100,7 +109,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.6/sim-relay-client.ipa",
      "size": 7040200,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.6 \u2014 background incoming calls + silent audio fix. Backgrounded app now rings with a repeating time-sensitive notification: keepalive restarts itself after interruptions (real call/Siri/alarm), background refresh wakes it, dead socket auto-reconnects and replays a still-ringing call. Honest limit: if you force-quit (swipe away) the app, iOS stops it completely and no sideloaded app can receive calls (no VoIP push) \u2014 leave it in the app switcher. Call audio: keepalive engine no longer fights the call session, ending a call hands the session back to keepalive (before, background survival died after every call), gateway capture auto-falls-back if VOICE_CALL feeds silence, audio starts on dial/answer, frame counters shown in-call. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.6 — background incoming calls + silent audio fix. Backgrounded app now rings with a repeating time-sensitive notification: keepalive restarts itself after interruptions (real call/Siri/alarm), background refresh wakes it, dead socket auto-reconnects and replays a still-ringing call. Honest limit: if you force-quit (swipe away) the app, iOS stops it completely and no sideloaded app can receive calls (no VoIP push) — leave it in the app switcher. Call audio: keepalive engine no longer fights the call session, ending a call hands the session back to keepalive (before, background survival died after every call), gateway capture auto-falls-back if VOICE_CALL feeds silence, audio starts on dial/answer, frame counters shown in-call. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
     },
     {
      "version": "1.3.5",
@@ -109,7 +118,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.5/sim-relay-client.ipa",
      "size": 7030287,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.5 \u2014 incoming call ring fix. The gateway's phone-state listener was being garbage-collected by Android (weak reference), so incoming SIM calls silently never reached the iPhone. Listener is now retained, a PHONE_STATE broadcast receiver is a third detection path, default-phone-app eligibility fixed, telecom events replay if the gateway service was asleep, and the iPhone adopts a ringing call from status updates even if a broadcast is lost. New gateway button: Send test ring to iPhones \u2014 if the iPhone rings 'Test ring', transport is fine. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.5 — incoming call ring fix. The gateway's phone-state listener was being garbage-collected by Android (weak reference), so incoming SIM calls silently never reached the iPhone. Listener is now retained, a PHONE_STATE broadcast receiver is a third detection path, default-phone-app eligibility fixed, telecom events replay if the gateway service was asleep, and the iPhone adopts a ringing call from status updates even if a broadcast is lost. New gateway button: Send test ring to iPhones — if the iPhone rings 'Test ring', transport is fine. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
     },
     {
      "version": "1.3.4",
@@ -118,7 +127,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.4/sim-relay-client.ipa",
      "size": 7030697,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.4 \u2014 clean call screen + call-state fix. Dialing/incoming/in-call is now a clean full-screen Noir Graphite + ASCII waves surface: no keypad, floating pill or tab dock behind it, name/number shown once, state and duration, path/latency line, speaker/earpiece toggle, DTMF keypad only when you tap Keypad, red end button, minimise chevron (pill appears only when minimised). Incoming calls now ring the iPhone from the telecom InCallService state (not only the phone-state listener), ringing re-broadcasts and reconnecting clients get a call snapshot; call-ended/missed is broadcast on disconnect and call removal, with watchdogs on gateway and iPhone so the call screen never sticks after a call ends. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.4 — clean call screen + call-state fix. Dialing/incoming/in-call is now a clean full-screen Noir Graphite + ASCII waves surface: no keypad, floating pill or tab dock behind it, name/number shown once, state and duration, path/latency line, speaker/earpiece toggle, DTMF keypad only when you tap Keypad, red end button, minimise chevron (pill appears only when minimised). Incoming calls now ring the iPhone from the telecom InCallService state (not only the phone-state listener), ringing re-broadcasts and reconnecting clients get a call snapshot; call-ended/missed is broadcast on disconnect and call removal, with watchdogs on gateway and iPhone so the call screen never sticks after a call ends. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4."
     },
     {
      "version": "1.3.2",
@@ -127,7 +136,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.2/sim-relay-client.ipa",
      "size": 7029450,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.2 \u2014 QR scan-to-pair fixed: tapping Scan to pair no longer says 'Scanner unavailable: No view controller'. The scanner now opens full-screen (camera permission asked on first use; if denied, allow camera for SIM Relay in iPhone Settings or type the code manually). Point it at the QR on the S8 gateway screen \u2014 pairing code, S8 IP and relay URL fill in and connect in Auto mode. Gateway APK version bumped for consistency; update iPhone client via SideStore, gateway optional. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.2 — QR scan-to-pair fixed: tapping Scan to pair no longer says 'Scanner unavailable: No view controller'. The scanner now opens full-screen (camera permission asked on first use; if denied, allow camera for SIM Relay in iPhone Settings or type the code manually). Point it at the QR on the S8 gateway screen — pairing code, S8 IP and relay URL fill in and connect in Auto mode. Gateway APK version bumped for consistency; update iPhone client via SideStore, gateway optional. Never install v1.1.4."
     },
     {
      "version": "1.3.1",
@@ -136,7 +145,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.1/sim-relay-client.ipa",
      "size": 7019957,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.1 \u2014 Floating pill like SSmart POS. iPhone: always-visible frosted capsule pill above the tab dock showing connection path (Same Wi-Fi / Internet relay), S8 battery and latency; tap opens Settings/status. In a call, minimise with the chevron and the pill shows caller + live duration \u2014 tap to return to the call screen. Tab bar is now a floating pill dock too; content reserves clearance so the pill never covers the keypad or call buttons. S8 gateway: equivalent floating status pill (clients online, path, battery, call status; tap scrolls to status \u2014 never answers/ends, PIN lock intact). Update gateway APK and iPhone client both. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.1 — Floating pill like SSmart POS. iPhone: always-visible frosted capsule pill above the tab dock showing connection path (Same Wi-Fi / Internet relay), S8 battery and latency; tap opens Settings/status. In a call, minimise with the chevron and the pill shows caller + live duration — tap to return to the call screen. Tab bar is now a floating pill dock too; content reserves clearance so the pill never covers the keypad or call buttons. S8 gateway: equivalent floating status pill (clients online, path, battery, call status; tap scrolls to status — never answers/ends, PIN lock intact). Update gateway APK and iPhone client both. Never install v1.1.4."
     },
     {
      "version": "1.3.0",
@@ -145,7 +154,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.3.0/sim-relay-client.ipa",
      "size": 7014855,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.3.0 \u2014 S8 call-control lock (default ON, PIN): nobody at the gateway phone can answer/reject/end your iPhone call; S8 shows call status only, unlock lasts until call ends or 2 minutes. Set your PIN in SIM Relay Gateway on the S8. New: Auto mode (Same Wi-Fi first, internet relay fallback, relay prefilled), QR scan-to-pair (Settings \u2192 Scan to pair), call waiting + missed-call call-back, SMS search + Copy OTP + unread badge, Favourites tab, S8 battery/signal health in Settings, in-call latency + speaker/earpiece toggle, block-number list. Update gateway APK and iPhone client both. Never install v1.1.4."
+     "localizedDescription": "SIM Relay v1.3.0 — S8 call-control lock (default ON, PIN): nobody at the gateway phone can answer/reject/end your iPhone call; S8 shows call status only, unlock lasts until call ends or 2 minutes. Set your PIN in SIM Relay Gateway on the S8. New: Auto mode (Same Wi-Fi first, internet relay fallback, relay prefilled), QR scan-to-pair (Settings → Scan to pair), call waiting + missed-call call-back, SMS search + Copy OTP + unread badge, Favourites tab, S8 battery/signal health in Settings, in-call latency + speaker/earpiece toggle, block-number list. Update gateway APK and iPhone client both. Never install v1.1.4."
     },
     {
      "version": "1.2.0",
@@ -154,7 +163,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.2.0/sim-relay-client.ipa",
      "size": 6937691,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.2.0 \u2014 call receiving + cut call fixed. Gateway now uses InCallService: on the S8 open SIM Relay Gateway and tap 'Set as default phone app' (Android only lets the default phone app answer/reject/end calls; before, end-call was silently refused). Answer/End buttons + diagnostics log on the gateway screen; every call command result also appears in iPhone Settings diagnostics. Update gateway APK and iPhone client both."
+     "localizedDescription": "SIM Relay v1.2.0 — call receiving + cut call fixed. Gateway now uses InCallService: on the S8 open SIM Relay Gateway and tap 'Set as default phone app' (Android only lets the default phone app answer/reject/end calls; before, end-call was silently refused). Answer/End buttons + diagnostics log on the gateway screen; every call command result also appears in iPhone Settings diagnostics. Update gateway APK and iPhone client both."
     },
     {
      "version": "1.1.5",
@@ -163,7 +172,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.5/sim-relay-client.ipa",
      "size": 6937254,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.1.5 \u2014 gateway Android launcher icon fixed (adaptive + legacy icon, same artwork as iPhone). iPhone client unchanged apart from version. Install v1.1.5 only; v1.1.4 never install (CI icon check false-failed)."
+     "localizedDescription": "SIM Relay v1.1.5 — gateway Android launcher icon fixed (adaptive + legacy icon, same artwork as iPhone). iPhone client unchanged apart from version. Install v1.1.5 only; v1.1.4 never install (CI icon check false-failed)."
     },
     {
      "version": "1.1.3",
@@ -172,7 +181,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.3/sim-relay-client.ipa",
      "size": 6937254,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.1.3 \u2014 iOS Phone-style keypad dialer (large circular keys, letters, green call button, Recents/Contacts/Keypad/Messages/Settings tabs) and full SSmart POS theme: ASCII waves background, Noir Graphite translucent cards with pattern showing through, frosted blur tab bar and status pill. Gateway APK signed (S8 'App not installed' fixed in v1.1.2) with the same theme."
+     "localizedDescription": "SIM Relay v1.1.3 — iOS Phone-style keypad dialer (large circular keys, letters, green call button, Recents/Contacts/Keypad/Messages/Settings tabs) and full SSmart POS theme: ASCII waves background, Noir Graphite translucent cards with pattern showing through, frosted blur tab bar and status pill. Gateway APK signed (S8 'App not installed' fixed in v1.1.2) with the same theme."
     },
     {
      "version": "1.1.2",
@@ -181,7 +190,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.2/sim-relay-client.ipa",
      "size": 6956745,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.1.2 \u2014 gateway APK now properly signed; fixes 'App not installed' on the Galaxy S8. iPhone client unchanged from v1.1.1 apart from version."
+     "localizedDescription": "SIM Relay v1.1.2 — gateway APK now properly signed; fixes 'App not installed' on the Galaxy S8. iPhone client unchanged from v1.1.1 apart from version."
     },
     {
      "version": "1.1.1",
@@ -190,7 +199,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.1/sim-relay-client.ipa",
      "size": 6956748,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.1.1 \u2014 fixes crash after notification permission prompt (audio keepalive format) and on every launch after. Startup hardened: first frame renders before notifications/connection/keepalive. Multi-device + background keepalive from v1.1.0 included."
+     "localizedDescription": "SIM Relay v1.1.1 — fixes crash after notification permission prompt (audio keepalive format) and on every launch after. Startup hardened: first frame renders before notifications/connection/keepalive. Multi-device + background keepalive from v1.1.0 included."
     },
     {
      "version": "1.1.0",
@@ -199,7 +208,7 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.1.0/sim-relay-client.ipa",
      "size": 6956168,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.1.0 \u2014 fixes the iOS launch crash and missing app icon. Multi-device: pair iPhone XS + 15 Pro to one gateway at once; incoming calls ring all, first answer wins, SMS/OTPs sync to all, audio only on the answering device, device list in Settings. Background keepalive (default ON) alerts incoming calls/SMS while backgrounded \u2014 do not force-quit the app."
+     "localizedDescription": "SIM Relay v1.1.0 — fixes the iOS launch crash and missing app icon. Multi-device: pair iPhone XS + 15 Pro to one gateway at once; incoming calls ring all, first answer wins, SMS/OTPs sync to all, audio only on the answering device, device list in Settings. Background keepalive (default ON) alerts incoming calls/SMS while backgrounded — do not force-quit the app."
     },
     {
      "version": "1.0.0",
@@ -208,16 +217,16 @@
      "downloadURL": "https://github.com/SaimSuhailQu/sim-relay-source/releases/download/v1.0.0/sim-relay-client.ipa",
      "size": 6841318,
      "minOSVersion": "13.0",
-     "localizedDescription": "SIM Relay v1.0.0 \u2014 first release. Pair with the Android gateway app on the SIM phone (Galaxy S8) by code: SMS both ways incl. OTPs, incoming call answer/reject, outgoing dial, DTMF, call log, contacts, two-way call audio, same-Wi-Fi and internet relay modes."
+     "localizedDescription": "SIM Relay v1.0.0 — first release. Pair with the Android gateway app on the SIM phone (Galaxy S8) by code: SMS both ways incl. OTPs, incoming call answer/reject, outgoing dial, DTMF, call log, contacts, two-way call audio, same-Wi-Fi and internet relay modes."
     }
    ]
   }
  ],
  "news": [
   {
-   "title": "SIM Relay v1.5.0 \u2014 calling, SMS, smart rules, shop mode",
+   "title": "SIM Relay v1.5.0 — calling, SMS, smart rules, shop mode",
    "identifier": "release-v1.5.0",
-   "caption": "SIM Relay v1.5.0 \u2014 calling + SMS + smart rules + shop mode. Hold/resume, mute, swap waiting/held call (when the call allows hold, else reject-second with reason), speed dial (long-press 2-9), T9 contact search, recents search, initials/photo avatars, call notes, optional gateway call recording (toggle, consent note, WAV on S8, share from gateway), low-battery + signal-loss alerts, dual-SIM slot display/selection. MMS fetch/display best-effort, scheduled SMS, templates, conversation export, spam folder, OTP auto-copy. Smart rules enforced on gateway: auto-reply when busy/silent (custom text, cooldown), silent hours, VIP always rings. Shop mode missed-customer call-back queue. Update BOTH gateway APK on S8 and iPhone client. Never install v1.1.4.",
+   "caption": "SIM Relay v1.5.0 — calling + SMS + smart rules + shop mode. Hold/resume, mute, swap waiting/held call (when the call allows hold, else reject-second with reason), speed dial (long-press 2-9), T9 contact search, recents search, initials/photo avatars, call notes, optional gateway call recording (toggle, consent note, WAV on S8, share from gateway), low-battery + signal-loss alerts, dual-SIM slot display/selection. MMS fetch/display best-effort, scheduled SMS, templates, conversation export, spam folder, OTP auto-copy. Smart rules enforced on gateway: auto-reply when busy/silent (custom text, cooldown), silent hours, VIP always rings. Shop mode missed-customer call-back queue. Update BOTH gateway APK on S8 and iPhone client. Never install v1.1.4.",
    "date": "2026-12-19T19:43:25Z",
    "tintColor": "3CDC78",
    "notify": true,
@@ -225,9 +234,9 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.4.0 \u2014 encrypted + reliability core",
+   "title": "SIM Relay v1.4.0 — encrypted + reliability core",
    "identifier": "release-v1.4.0",
-   "caption": "SIM Relay v1.4.0 \u2014 reliability + security core. End-to-end AES-256-GCM encryption for calls control, SMS and audio (HKDF keys from pairing code + QR pairing secret, per-session salts, replay rejection; the internet relay only forwards ciphertext). Pairing rotation, per-device revoke, PIN lockout, audit log, remote S8 lock toggle from iPhone, privacy blur in app switcher. Reconnect backoff+jitter both sides, gateway watchdog/boot restart, health checklist, diagnostics share, crash guards, tighter jitter buffers, mid-call reconnect recovery. IMPORTANT: update BOTH gateway APK on S8 and iPhone client, then re-scan the gateway QR on each iPhone for strong encryption. Mixed old/new versions refuse plainly with an upgrade message. Never install v1.1.4.",
+   "caption": "SIM Relay v1.4.0 — reliability + security core. End-to-end AES-256-GCM encryption for calls control, SMS and audio (HKDF keys from pairing code + QR pairing secret, per-session salts, replay rejection; the internet relay only forwards ciphertext). Pairing rotation, per-device revoke, PIN lockout, audit log, remote S8 lock toggle from iPhone, privacy blur in app switcher. Reconnect backoff+jitter both sides, gateway watchdog/boot restart, health checklist, diagnostics share, crash guards, tighter jitter buffers, mid-call reconnect recovery. IMPORTANT: update BOTH gateway APK on S8 and iPhone client, then re-scan the gateway QR on each iPhone for strong encryption. Mixed old/new versions refuse plainly with an upgrade message. Never install v1.1.4.",
    "date": "2026-12-19T19:26:01Z",
    "tintColor": "3CDC78",
    "notify": true,
@@ -235,9 +244,9 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.3.10 \u2014 incoming-call audio fix",
+   "title": "SIM Relay v1.3.10 — incoming-call audio fix",
    "identifier": "release-v1.3.10",
-   "caption": "SIM Relay v1.3.10 \u2014 incoming-call audio fix. Answered incoming calls had no audio: gateway capture begun 600ms after the answer tap ran while the call was still ringing/connecting, read errors rotated capture sources and ambient sound could lock MIC, which Samsung mutes during a telecom call. Capture now restarts fresh from VOICE_CALL at telecom ACTIVE and sound only locks while active. Playback writer generation separated from capture (rotating capture was killing the playback thread, so iPhone voice never reached the call). iOS claims call ownership and plays/uplinks from the answer tap instead of waiting for the ACTIVE broadcast. Answer/ACTIVE/first-frame timestamps logged both sides. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
+   "caption": "SIM Relay v1.3.10 — incoming-call audio fix. Answered incoming calls had no audio: gateway capture begun 600ms after the answer tap ran while the call was still ringing/connecting, read errors rotated capture sources and ambient sound could lock MIC, which Samsung mutes during a telecom call. Capture now restarts fresh from VOICE_CALL at telecom ACTIVE and sound only locks while active. Playback writer generation separated from capture (rotating capture was killing the playback thread, so iPhone voice never reached the call). iOS claims call ownership and plays/uplinks from the answer tap instead of waiting for the ACTIVE broadcast. Answer/ACTIVE/first-frame timestamps logged both sides. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
    "date": "2026-12-19T18:52:00Z",
    "tintColor": "3CDC78",
    "notify": true,
@@ -245,9 +254,9 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.3.9 \u2014 call audio downlink fix",
+   "title": "SIM Relay v1.3.9 — call audio downlink fix",
    "identifier": "release-v1.3.9",
-   "caption": "SIM Relay v1.3.9 \u2014 call audio downlink fix (iPhone 'waiting for audio', gateway sent 0). Root cause: the gateway silence-fallback burned through VOICE_CALL -> VOICE_DOWNLINK -> MIC during ringing/dialing silence, landing on MIC which Samsung mutes/errors during a telecom call, and the read-error loop then sent zero frames forever. Now silence only counts while the call is active, read errors are logged and rotate the source, sources cycle until one hears sound then lock for the call, MIC acoustic mode turns the S8 speaker on, and playback uses a bounded queue so it cannot stall the connection (748 ms ping). iOS received-frame counter now counts reception before the play gate. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
+   "caption": "SIM Relay v1.3.9 — call audio downlink fix (iPhone 'waiting for audio', gateway sent 0). Root cause: the gateway silence-fallback burned through VOICE_CALL -> VOICE_DOWNLINK -> MIC during ringing/dialing silence, landing on MIC which Samsung mutes/errors during a telecom call, and the read-error loop then sent zero frames forever. Now silence only counts while the call is active, read errors are logged and rotate the source, sources cycle until one hears sound then lock for the call, MIC acoustic mode turns the S8 speaker on, and playback uses a bounded queue so it cannot stall the connection (748 ms ping). iOS received-frame counter now counts reception before the play gate. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
    "date": "2026-12-19T18:20:28Z",
    "tintColor": "3CDC78",
    "notify": true,
@@ -255,7 +264,7 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.3.8 \u2014 mic only during call",
+   "title": "SIM Relay v1.3.8 — mic only during call",
    "identifier": "release-v1.3.8",
    "caption": "Background keepalive is playback-only: microphone off while idle, no orange mic indicator. Mic on only during a call.",
    "date": "2026-12-19",
@@ -265,7 +274,7 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.3.7 \u2014 incoming powered-off fix",
+   "title": "SIM Relay v1.3.7 — incoming powered-off fix",
    "identifier": "release-v1.3.7",
    "caption": "Every reject/disconnect path guarded and logged; block list only strict-matches a ringing incoming call; disconnect cause shown in diagnostics. Update BOTH sides.",
    "date": "2026-12-19",
@@ -283,9 +292,9 @@
    "notify": true
   },
   {
-   "title": "SIM Relay v1.3.5 \u2014 incoming calls ring the iPhone",
+   "title": "SIM Relay v1.3.5 — incoming calls ring the iPhone",
    "identifier": "release-v1.3.5",
-   "caption": "SIM Relay v1.3.5 \u2014 incoming call ring fix. The gateway's phone-state listener was being garbage-collected by Android (weak reference), so incoming SIM calls silently never reached the iPhone. Listener is now retained, a PHONE_STATE broadcast receiver is a third detection path, default-phone-app eligibility fixed, telecom events replay if the gateway service was asleep, and the iPhone adopts a ringing call from status updates even if a broadcast is lost. New gateway button: Send test ring to iPhones \u2014 if the iPhone rings 'Test ring', transport is fine. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
+   "caption": "SIM Relay v1.3.5 — incoming call ring fix. The gateway's phone-state listener was being garbage-collected by Android (weak reference), so incoming SIM calls silently never reached the iPhone. Listener is now retained, a PHONE_STATE broadcast receiver is a third detection path, default-phone-app eligibility fixed, telecom events replay if the gateway service was asleep, and the iPhone adopts a ringing call from status updates even if a broadcast is lost. New gateway button: Send test ring to iPhones — if the iPhone rings 'Test ring', transport is fine. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
    "notify": true,
@@ -293,9 +302,9 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.3.4 \u2014 clean call screen, ringing + end fixed",
+   "title": "SIM Relay v1.3.4 — clean call screen, ringing + end fixed",
    "identifier": "release-v1.3.4",
-   "caption": "SIM Relay v1.3.4 \u2014 clean call screen + call-state fix. Dialing/incoming/in-call is now a clean full-screen Noir Graphite + ASCII waves surface: no keypad, floating pill or tab dock behind it, name/number shown once, state and duration, path/latency line, speaker/earpiece toggle, DTMF keypad only when you tap Keypad, red end button, minimise chevron (pill appears only when minimised). Incoming calls now ring the iPhone from the telecom InCallService state (not only the phone-state listener), ringing re-broadcasts and reconnecting clients get a call snapshot; call-ended/missed is broadcast on disconnect and call removal, with watchdogs on gateway and iPhone so the call screen never sticks after a call ends. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
+   "caption": "SIM Relay v1.3.4 — clean call screen + call-state fix. Dialing/incoming/in-call is now a clean full-screen Noir Graphite + ASCII waves surface: no keypad, floating pill or tab dock behind it, name/number shown once, state and duration, path/latency line, speaker/earpiece toggle, DTMF keypad only when you tap Keypad, red end button, minimise chevron (pill appears only when minimised). Incoming calls now ring the iPhone from the telecom InCallService state (not only the phone-state listener), ringing re-broadcasts and reconnecting clients get a call snapshot; call-ended/missed is broadcast on disconnect and call removal, with watchdogs on gateway and iPhone so the call screen never sticks after a call ends. Update BOTH: gateway APK on the S8 and iPhone client via SideStore. Never install v1.1.4.",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
    "notify": true,
@@ -303,9 +312,9 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.3.2 \u2014 QR scanner fixed",
+   "title": "SIM Relay v1.3.2 — QR scanner fixed",
    "identifier": "release-v1.3.2",
-   "caption": "Scan to pair opens the camera again \u2014 no more 'No view controller'.",
+   "caption": "Scan to pair opens the camera again — no more 'No view controller'.",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
    "notify": true,
@@ -313,7 +322,7 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.3.0 \u2014 S8 call lock + scan-to-pair + auto mode",
+   "title": "SIM Relay v1.3.0 — S8 call lock + scan-to-pair + auto mode",
    "identifier": "release-v1.3.0",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
@@ -322,7 +331,7 @@
    "appID": "com.simrelay.simRelayClient"
   },
   {
-   "title": "SIM Relay v1.2.0 \u2014 answer/end call fix",
+   "title": "SIM Relay v1.2.0 — answer/end call fix",
    "identifier": "release-v1.2.0",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
@@ -353,7 +362,7 @@
   {
    "title": "SIM Relay v1.1.2 Released!",
    "identifier": "release-v1.1.2",
-   "caption": "Signed gateway APK \u2014 S8 install fixed.",
+   "caption": "Signed gateway APK — S8 install fixed.",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
    "notify": true,
@@ -363,7 +372,7 @@
   {
    "title": "SIM Relay v1.1.1 Released!",
    "identifier": "release-v1.1.1",
-   "caption": "Crash after notification prompt fixed. Update and tap the icon \u2014 app should open and stay open.",
+   "caption": "Crash after notification prompt fixed. Update and tap the icon — app should open and stay open.",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
    "appID": "com.simrelay.simRelayClient",
@@ -372,7 +381,7 @@
   {
    "title": "SIM Relay v1.1.0 Released!",
    "identifier": "release-v1.1.0",
-   "caption": "Launch crash + icon fixed. Multi-device: XS and 15 Pro paired at once, ring all, first answer wins. Background keepalive for incoming alerts \u2014 do not force-quit the app.",
+   "caption": "Launch crash + icon fixed. Multi-device: XS and 15 Pro paired at once, ring all, first answer wins. Background keepalive for incoming alerts — do not force-quit the app.",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
    "appID": "com.simrelay.simRelayClient",
@@ -381,7 +390,7 @@
   {
    "title": "SIM Relay v1.0.0 Released!",
    "identifier": "release-v1.0.0",
-   "caption": "SIM Relay v1.0.0 \u2014 use your SIM number on a non-PTA iPhone through the Galaxy S8 holding the SIM: calls, SMS incl. OTPs, contacts, call log, same-Wi-Fi and internet relay modes. Install the gateway APK on the S8 first, then pair by code.",
+   "caption": "SIM Relay v1.0.0 — use your SIM number on a non-PTA iPhone through the Galaxy S8 holding the SIM: calls, SMS incl. OTPs, contacts, call log, same-Wi-Fi and internet relay modes. Install the gateway APK on the S8 first, then pair by code.",
    "date": "2026-12-19",
    "tintColor": "3CDC78",
    "appID": "com.simrelay.simRelayClient",
