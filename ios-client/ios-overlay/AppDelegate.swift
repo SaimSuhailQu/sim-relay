@@ -63,7 +63,7 @@ import LocalAuthentication
     let method = FlutterMethodChannel(name: "simrelay/audio", binaryMessenger: binaryMessenger)
     method.setMethodCallHandler { [weak self] call, result in
       switch call.method {
-      case "start": result(self?.startAudio() ?? "no self")
+      case "start": result(self?.startAudio(force: (call.arguments as? Bool) ?? false) ?? "no self")
       case "stop": self?.stopAudio(); result(nil)
       case "keepalive_start": result(self?.startKeepalive() ?? "no self")
       case "keepalive_stop": self?.stopKeepalive(); result(nil)
@@ -186,7 +186,7 @@ import LocalAuthentication
   }
 
   @discardableResult
-  private func startAudio() -> String {
+  private func startAudio(force: Bool = false) -> String {
     guard let format = format, let graphFormat = graphFormat else { return "no audio format" }
     // Keepalive engine must not fight the call engine for the session.
     stopKeepaliveEngine()
@@ -203,7 +203,12 @@ import LocalAuthentication
       try session.setActive(true)
       try? session.overrideOutputAudioPort(speakerRoute ? .speaker : .none)
     } catch { return "session failed: \(error.localizedDescription)" }
-    if engine.isRunning { player.play(); return "already running" }
+    if engine.isRunning && !force { player.play(); return "already running" }
+    if engine.isRunning {
+      // Rebuild at telecom ACTIVE (v1.6.3): drop ringing-era tap/route.
+      engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
+      scheduledFrames = 0
+    }
     engine = AVAudioEngine(); player = AVAudioPlayerNode(); scheduledFrames = 0
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: graphFormat)

@@ -97,6 +97,7 @@ class GatewayService : Service() {
     @Volatile private var lastEmittedState = "idle"
     @Volatile private var wasRinging = false
     @Volatile private var wasActive = false
+    @Volatile private var telecomRestartDone = false // v1.6.3: one ACTIVE restart per call
     @Volatile private var lastEmitAt = 0L
     @Volatile var testCallActive = false
     // ---- v1.5.0 smart rules helpers ----
@@ -159,6 +160,7 @@ class GatewayService : Service() {
                 lastEmittedState == "idle")) return
         val prev = lastEmittedState
         lastEmittedState = state; lastEmitAt = System.currentTimeMillis()
+        if (state == "ringing" || state == "dialing") telecomRestartDone = false
         if (state == "ringing") {
             wasRinging = true
             if (prev != "active" && prev != "holding") { callOwnerId = null; callOwnerName = "" }
@@ -214,6 +216,10 @@ class GatewayService : Service() {
                         "size" to f.length(), "number" to ringingNumber)) }
                 audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
                 muted = false; heldNumber = ""; waitingNumberGw = ""
+                // v1.6.3: physically undo mute so a call ended while
+                // muted cannot poison the next call's uplink.
+                try { CallService.instance?.setTelecomMuted(false) } catch (e: Exception) { }
+                try { getSystemService(AudioManager::class.java).isMicrophoneMute = false } catch (e: Exception) { }
                 suppressedRing = false
                 wasRinging = false; wasActive = false
                 if (ControlLock.isTemporarilyUnlocked(this)) {
@@ -238,7 +244,23 @@ class GatewayService : Service() {
         if (ringingNumber.isNotBlank() && Prefs.isBlocked(this, ringingNumber)) return
         when (state) {
             Call.STATE_RINGING -> emitCallState("ringing", "telecom")
-            Call.STATE_ACTIVE -> emitCallState("active", "telecom")
+            Call.STATE_ACTIVE -> {
+                // v1.6.3 OFFHOOK race: broadcast/listener may emit
+                // "active" before the 600ms post-answer timer, so the
+                // transition handler fresh-starts capture pre-ACTIVE and
+                // dedupe then swallows telecom ACTIVE — onCallActive
+                // restart never ran (incoming only; outgoing pre-starts
+                // audio so it always restarted). Guarantee it once.
+                val alreadyActive = lastEmittedState == "active"
+                emitCallState("active", "telecom")
+                if (!telecomRestartDone) {
+                    telecomRestartDone = true
+                    if (alreadyActive) {
+                        diag("Telecom ACTIVE after early OFFHOOK — restarting capture+playback")
+                        if (audio?.running == true) audio?.onCallActive() else startAudio()
+                    }
+                }
+            }
             Call.STATE_HOLDING -> emitCallState("holding", "telecom")
             Call.STATE_DIALING -> emitCallState("dialing", "telecom")
             Call.STATE_DISCONNECTING, Call.STATE_DISCONNECTED ->
@@ -455,7 +477,7 @@ class GatewayService : Service() {
 
     // ---------- transport (protocol v2, encrypted) ----------
     private fun upgradeErrorText() =
-        "Gateway updated to SIM Relay v1.6.2 (encrypted protocol). " +
+        "Gateway updated to SIM Relay v1.6.3 (encrypted protocol). " +
         "Update this iPhone app too — both sides must update, then re-pair by QR if asked."
     private fun startLocalServer() {
         try { server?.stop() } catch (e: Exception) { }
@@ -466,7 +488,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.6.2")) } catch (e: Exception) { }
+                    "gwVersion" to "1.6.3")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -607,7 +629,7 @@ class GatewayService : Service() {
     /** Diagnostics export text (no pairing code/secret inside). */
     fun diagnosticsExport(): String {
         val log = synchronized(diagLog) { diagLog.toList() }
-        return "SIM Relay gateway diagnostics v1.6.2\n" +
+        return "SIM Relay gateway diagnostics v1.6.3\n" +
             callControlSummary() + "\n\nAudit log:\n" +
             Prefs.auditLog(this, 50).joinToString("\n").ifBlank { "(empty)" } +
             "\n\nDiagnostics:\n" + log.joinToString("\n").ifBlank { "(empty)" }
@@ -631,7 +653,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.6.2",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.6.3",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -832,7 +854,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.6.2"))
+                    "gwVersion" to "1.6.3"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -928,7 +950,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.6.2"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.6.3"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }

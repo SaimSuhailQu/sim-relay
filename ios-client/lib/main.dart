@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.2';
+const appVersion = '1.6.3';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -758,8 +758,12 @@ class Relay {
           // paired iPhone). Mic starts only on answer/active owner.
         }
         if (callState != 'ringing') _stopRingAlerts();
+        final wasAnswering = answering;
         if (callState == 'active') { answering = false; diag('Telecom ACTIVE received, owner=$callOwnerId me=$deviceId'); }
-        if ((callState == 'active' || callState == 'holding') && isCallOwner) startAudio();
+        // v1.6.3: engine started at answer tap kept ringing-era route/
+        // format; rebuild once at ACTIVE for answered incoming calls.
+        if ((callState == 'active' || callState == 'holding') && isCallOwner)
+          startAudio(force: wasAnswering && callState == 'active');
         if (callState == 'active' && !isCallOwner) {
           callState = 'answered_elsewhere'; stopAudio();
           diag('Call answered on $callOwnerName');
@@ -942,9 +946,9 @@ class Relay {
     send({'type': 'set_rules', 'rules': patch});
     onChange();
   }
-  Future<void> startAudio() async {
+  Future<void> startAudio({bool force = false}) async {
     try {
-      final r = await audioChannel.invokeMethod('start');
+      final r = await audioChannel.invokeMethod('start', force);
       diag('Call audio engine: $r');
     } catch (e) { diag('Call audio start failed: $e'); }
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {

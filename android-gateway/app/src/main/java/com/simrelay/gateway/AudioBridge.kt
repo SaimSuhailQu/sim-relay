@@ -81,6 +81,17 @@ class AudioBridge(private val ctx: Context,
         playQueue.clear()
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (mode == "acoustic") { am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true }
+        startTrack()
+        startCapture(mode, 0, cycle = 0)
+    }
+
+    @Volatile var playWriteErrors = 0L; private set
+    /** (Re)create uplink AudioTrack + writer. Called at start and at
+     *  telecom ACTIVE (v1.6.3): a track created pre-ACTIVE on a ringing
+     *  route could stay dead all call, writes silently discarded. */
+    private fun startTrack() {
+        playQueue.clear()
+        try { track?.stop(); track?.release() } catch (e: Exception) { }
         track = AudioTrack(AudioManager.STREAM_VOICE_CALL, rate, AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT, maxOf(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), 1280),
             AudioTrack.MODE_STREAM)
@@ -93,10 +104,14 @@ class AudioBridge(private val ctx: Context,
                 try {
                     val written = track?.write(frame, 0, frame.size) ?: -1
                     if (written > 0) framesPlayed++
+                    else {
+                        playWriteErrors++
+                        if (playWriteErrors == 1L || playWriteErrors % 100 == 0L)
+                            diag("AudioTrack write=$written state=${track?.state} playState=${track?.playState} errors=$playWriteErrors")
+                    }
                 } catch (e: Exception) { }
             }
         }
-        startCapture(mode, 0, cycle = 0)
     }
 
     @SuppressLint("MissingPermission")
@@ -211,6 +226,7 @@ class AudioBridge(private val ctx: Context,
         diag("Audio capture restart at telecom ACTIVE (fresh ${nameOf(sourcesFor(mode)[0])}, was $captureSourceUsed, captured=$framesCaptured silent=$silentFrames peak=$lastPeak)")
         firstFrameLogged = false; firstSoundLogged = false
         generation++ // old capture thread + pending rotations are now stale
+        startTrack() // uplink track also rebuilt at ACTIVE (v1.6.3)
         try { record?.stop(); record?.release() } catch (e: Exception) { }
         record = null
         startCapture(mode, 0, cycle = 0)
@@ -228,5 +244,6 @@ class AudioBridge(private val ctx: Context,
         try { record?.stop(); record?.release() } catch (e: Exception) { }
         try { track?.stop(); track?.release() } catch (e: Exception) { }
         record = null; track = null; captureSourceUsed = "none"
+        try { (ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager).isSpeakerphoneOn = false } catch (e: Exception) { }
     }
 }
