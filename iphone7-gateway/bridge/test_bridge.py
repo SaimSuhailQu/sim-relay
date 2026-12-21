@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Self-test for simrelay_bridge.py (pure stdlib, no network needed).
+
+1. Protocol v2 crypto vectors — same values as tests/protocol.test.mjs,
+   so the Python gateway interoperates with the Kotlin/Dart/web clients.
+2. Local loopback — a fake tweak (control + audio UNIX sockets) and a
+   WebSocket client complete hello2 -> auth2 -> ping -> dial -> audio.
+
+Run: python3 iphone7-gateway/bridge/test_bridge.py
+"""
+import importlib.util
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location(
+    "bridge", os.path.join(HERE, "simrelay_bridge.py"))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+fails = 0
+
+
+def ok(name, cond):
+    global fails
+    print(("PASS " if cond else "FAIL ") + name)
+    if not cond:
+        fails += 1
+
+
+# --- 1. crypto vectors ----------------------------------------------------
+gw_salt = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+cl_salt = bytes.fromhex("101112131415161718191a1b1c1d1e1f")
+keys = m.derive_keys("ABCD2345", "0123456789abcdef0123456789abcdef",
+                     gw_salt, cl_salt)
+ok("c2g key vector", keys["c2g"].hex() ==
+   "ab4fc04c5ed3e3e4d1d1b7b766e550316dc424aaf3e6d05d694763be1ae8b6f6")
+ok("g2c key vector", keys["g2c"].hex() ==
+   "28305d9705726e991f79a9d1c51cf01317fbab373442a9ce55a18710c7478e35")
+nonce = bytes.fromhex("aabbccdd0000000000000001")
+ct = m.aes_gcm_encrypt(keys["c2g"], nonce, b"simrelay-v2|c2g|dev-test",
+                       b'{"type":"ping","deviceId":"dev-test"}')
+ok("AES-GCM vector", m.b64e(ct) ==
+   "0Rpo33p9x48F5prM4q3moXndAQfEGcnFWpWjZGCUyg6Pnbwx3YLTDACBuXD+arMd7dvZuv8=")
+ok("decrypt round-trip", m.aes_gcm_decrypt(
+    keys["c2g"], nonce, b"simrelay-v2|c2g|dev-test", ct) ==
+   b'{"type":"ping","deviceId":"dev-test"}')
+try:
+    bad = bytearray(ct)
+    bad[0] ^= 1
+    m.aes_gcm_decrypt(keys["c2g"], nonce, b"simrelay-v2|c2g|dev-test", bytes(bad))
+    ok("tamper rejected", False)
+except ValueError:
+    ok("tamper rejected", True)
+ok("auth token vector",
+   m.sha256_hex("ABCD2345:deadbeefnonce") ==
+   "94d0f5571187c0cde4c2d06c8f4d2fc34655c9a03f81b69abad0543cafd813be")
+code_only = m.derive_keys("ABCD2345", "", gw_salt, cl_salt)
+ok("code-only keys differ", code_only["c2g"] != keys["c2g"])
+
+# --- 2. loopback ----------------------------------------------------------
+tmp = tempfile.mkdtemp(prefix="simrelay-test-")
+ctrl_path = os.path.join(tmp, "ctrl.sock")
+audio_path = os.path.join(tmp, "audio.sock")
+ctrl_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ctrl_srv.bind(ctrl_path)
+ctrl_srv.listen(1)
+audio_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+audio_srv.bind(audio_path)
+audio_srv.listen(1)
+
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(("127.0.0.1", 0))
+port = probe.getsockname()[1]
+probe.close()
+
+cfg = {"code": "ABCD2345", "secret": "0123456789abcdef0123456789abcdef",
+       "relay": "", "localPort": port, "ctrlSock": ctrl_path,
+       "audioSock": audio_path}
+bridge = m.Bridge(cfg)
+for target in (bridge.ctrl_loop, bridge.audio_loop, bridge.local_loop):
+    threading.Thread(target=target, daemon=True).start()
+
+ctrl_conn = [None]
+audio_conn = [None]
+
+
+def accept_ctrl():
+    c, _ = ctrl_srv.accept()
+    ctrl_conn[0] = c
+
+
+def accept_audio():
+    c, _ = audio_srv.accept()
+    audio_conn[0] = c
+
+
+threading.Thread(target=accept_ctrl, daemon=True).start()
+threading.Thread(target=accept_audio, daemon=True).start()
+
+time.sleep(0.6)
+ws = m.ws_connect("ws://127.0.0.1:%d" % port)
+kind, payload = ws.recv()
+hello = json.loads(payload)
+ok("local hello2 sent", hello.get("type") == "hello2" and len(hello["gwSalt"]) > 0)
+client_salt = os.urandom(16)
+device_id = "dev-test"
+c_keys = m.derive_keys(cfg["code"], cfg["secret"],
+                       m.b64d(hello["gwSalt"]), client_salt)
+
+ws.send_text(json.dumps({"type": "auth2_hello", "v": 2, "d": device_id,
+                         "deviceName": "Test iPhone", "clientSalt": m.b64e(client_salt)}))
+prefix = os.urandom(4)
+counter = [0]
+last = [-1]
+
+
+def enc_send(obj):
+    n = m.nonce_for(prefix, counter[0])
+    counter[0] += 1
+    ct = m.aes_gcm_encrypt(c_keys["c2g"], n, m.aad("c2g", device_id),
+                           json.dumps(obj, separators=(",", ":")).encode())
+    ws.send_text(json.dumps({"type": "enc", "v": 2, "d": device_id,
+                             "n": m.b64e(n), "c": m.b64e(ct)}))
+
+
+def recv_inner(timeout=3.0):
+    ws.sock.settimeout(timeout)
+    while True:
+        kind, payload = ws.recv()
+        if kind == "binary":
+            return ("binary", payload)
+        o = json.loads(payload)
+        if o.get("type") == "enc" and o.get("d") == device_id:
+            n = m.b64d(o["n"])
+            c = int.from_bytes(n[4:], "big")
+            if c <= last[0]:
+                continue
+            last[0] = c
+            pt = m.aes_gcm_decrypt(c_keys["g2c"], n, m.aad("g2c", device_id),
+                                   m.b64d(o["c"]))
+            return ("json", json.loads(pt))
+
+
+token = m.sha256_hex(cfg["code"] + ":" + hello["nonce"])
+enc_send({"type": "auth2", "token": token, "deviceId": device_id,
+          "deviceName": "Test iPhone", "proto": 2})
+got_auth = False
+got_status = False
+for _ in range(6):
+    k, o = recv_inner()
+    if k == "json" and o.get("type") == "auth_ok":
+        got_auth = o.get("strongPairing") is True
+    if k == "json" and o.get("type") == "status":
+        got_status = True
+    if got_auth and got_status:
+        break
+ok("auth_ok + strong pairing", got_auth)
+ok("status sent after auth", got_status)
+
+enc_send({"type": "ping", "deviceId": device_id})
+got_pong = False
+for _ in range(4):
+    k, o = recv_inner()
+    if k == "json" and o.get("type") == "pong":
+        got_pong = True
+        break
+ok("ping -> pong", got_pong)
+
+# dial goes to the tweak socket
+enc_send({"type": "dial", "number": "+923001234567", "deviceId": device_id})
+ctrl_conn[0].settimeout(3)
+line = ctrl_conn[0].recv(4096).decode().strip()
+ok("dial forwarded to tweak", json.loads(line) ==
+   {"cmd": "dial", "number": "+923001234567"})
+
+# tweak says active -> clients get call_state active with owner
+ctrl_conn[0].sendall(b'{"event":"call_status","status":1,"uuid":"u1","number":"+923001234567","name":""}\n')
+saw_active = False
+for _ in range(8):
+    k, o = recv_inner()
+    if k == "json" and o.get("type") == "call_state" and o.get("state") == "active":
+        saw_active = o.get("ownerId") == device_id
+        break
+ok("call_state active with owner", saw_active)
+
+# downlink audio from tweak -> encrypted SR2A to owner
+down_frame = bytes(range(256)) * 2 + bytes(range(128))
+time.sleep(0.4)  # let the bridge connect to the audio socket
+audio_conn[0].sendall(down_frame)
+k, raw = None, None
+for _ in range(3):
+    k, raw = recv_inner()
+    if k == "binary":
+        break
+ok("downlink frame is binary SR2A", k == "binary" and raw[:4] == b"SR2A")
+if k == "binary":
+    dev, n, c = m.parse_audio(raw)
+    pt = m.aes_gcm_decrypt(c_keys["g2c"], n, m.aad("g2c", device_id), c)
+    ok("downlink decrypts to 640-byte PCM", dev == device_id and pt == down_frame)
+
+# uplink audio from client -> tweak
+up_frame = bytes([7]) * 640
+n = m.nonce_for(prefix, counter[0])
+counter[0] += 1
+ct = m.aes_gcm_encrypt(c_keys["c2g"], n, m.aad("c2g", device_id), up_frame)
+wire = b"SR2A" + bytes([len(device_id)]) + device_id.encode() + n + ct
+ws.send_binary(wire)
+audio_conn[0].settimeout(3)
+got = b""
+try:
+    while len(got) < 640:
+        chunk = audio_conn[0].recv(640 - len(got))
+        if not chunk:
+            break
+        got += chunk
+except socket.timeout:
+    pass
+ok("uplink reaches tweak as 640 bytes", got == up_frame)
+
+ws.close()
+print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
+sys.exit(0 if fails == 0 else 1)

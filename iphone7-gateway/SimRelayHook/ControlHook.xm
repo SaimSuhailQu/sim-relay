@@ -1,0 +1,363 @@
+// ControlHook.xm — runs inside callservicesd (rootless, iPhone 7 / iOS 15).
+//
+// Opens /var/jb/tmp/simrelay_ctrl.sock (newline-delimited JSON).
+//   Commands IN : {"cmd":"dial","number":"+92..."}
+//                 {"cmd":"answer"} {"cmd":"reject"} {"cmd":"hangup"}
+//                 {"cmd":"dtmf","digit":"5"} {"cmd":"status"}
+//   Events OUT  : {"event":"call_status","uuid":"...","status":N,
+//                  "number":"...","name":"..."}
+//   status codes: 1 active, 2 holding, 3 dialing, 4 incoming ringing,
+//                 6 ended, 7 missed. (5 is unused; the bridge maps 2/5
+//                 to "holding".)
+//
+// Private API is used through the Objective-C runtime so a missing
+// class or selector fails softly and is logged instead of crashing
+// the daemon.
+
+#import <Foundation/Foundation.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <errno.h>
+#include <pthread.h>
+#include <dispatch/dispatch.h>
+
+#define CTRL_SOCK "/var/jb/tmp/simrelay_ctrl.sock"
+#define AUDIO_SOCK "/var/jb/tmp/simrelay_audio.sock"
+
+static int gListenFd = -1;
+static int gClientFd = -1;
+static pthread_mutex_t gClientLock = PTHREAD_MUTEX_INITIALIZER;
+static int gLastStatus = -1;
+static NSString *gLastUuid = nil;
+static NSString *gLastNumber = nil;
+
+static id sr_call_center(void) {
+    Class cls = NSClassFromString(@"TUCallCenter");
+    if (!cls || ![cls respondsToSelector:@selector(sharedInstance)]) return nil;
+    return [cls performSelector:@selector(sharedInstance)];
+}
+
+static NSString *sr_best_number(id call) {
+    // TUCall -> handle -> value, with fallbacks for iOS 15 variants.
+    @try {
+        id handle = [call valueForKey:@"handle"];
+        if (handle) {
+            id v = [handle valueForKey:@"value"];
+            if ([v isKindOfClass:[NSString class]]) return v;
+        }
+        id v = [call valueForKey:@"displayName"];
+        if ([v isKindOfClass:[NSString class]]) return v;
+        v = [call valueForKey:@"callerName"];
+        if ([v isKindOfClass:[NSString class]]) return v;
+    } @catch (NSException *e) { }
+    return @"";
+}
+
+static NSString *sr_best_name(id call) {
+    @try {
+        id v = [call valueForKey:@"displayName"];
+        if ([v isKindOfClass:[NSString class]]) return v;
+        id contact = [call valueForKey:@"contactIdentifier"];
+        if ([contact isKindOfClass:[NSString class]] && [(NSString *)contact length]) return @"";
+    } @catch (NSException *e) { }
+    return @"";
+}
+
+static BOOL sr_call_bool(id call, NSString *key) {
+    @try {
+        id v = [call valueForKey:key];
+        if ([v respondsToSelector:@selector(boolValue)]) return [v boolValue];
+    } @catch (NSException *e) { }
+    return NO;
+}
+
+// Map TUCall state onto the bridge's numeric status codes.
+static int sr_status_of(id call) {
+    if (!call) return 0;
+    if (sr_call_bool(call, @"isEnded") || sr_call_bool(call, @"hasEnded")) {
+        BOOL wasConnected = sr_call_bool(call, @"hasConnected") ||
+                            sr_call_bool(call, @"isConnected") ||
+                            sr_call_bool(call, @"wasConnected");
+        if (wasConnected) return 6; // ended
+        if (gLastStatus == 3) return 6; // outgoing dial failed
+        return 7; // incoming never answered -> missed
+    }
+    if (sr_call_bool(call, @"isOnHold") || sr_call_bool(call, @"isHeld")) return 2;
+    if (sr_call_bool(call, @"isConnected")) return 1;
+    if (sr_call_bool(call, @"isIncoming")) return 4;
+    if (sr_call_bool(call, @"isOutgoing")) return 3;
+    // Fall back to the raw TUCallStatus where the modern getters are absent.
+    @try {
+        int s = [[call valueForKey:@"status"] intValue];
+        switch (s) {
+            case 1: return 6; // disconnected
+            case 2: return 3; // sending/dialing
+            case 3: return 1; // connected/active
+            case 4: return 4; // incoming
+            default: break;
+        }
+    } @catch (NSException *e) { }
+    return 0;
+}
+
+static void sr_send_line(NSString *line) {
+    NSData *data = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    pthread_mutex_lock(&gClientLock);
+    int fd = gClientFd;
+    if (fd >= 0) {
+        const uint8_t *p = (const uint8_t *)data.bytes;
+        size_t left = data.length;
+        while (left > 0) {
+            ssize_t n = write(fd, p, left);
+            if (n <= 0) {
+                close(fd);
+                gClientFd = -1;
+                break;
+            }
+            p += n;
+            left -= (size_t)n;
+        }
+    }
+    pthread_mutex_unlock(&gClientLock);
+}
+
+static void sr_emit_status(int status, NSString *uuid, NSString *number, NSString *name) {
+    NSDictionary *o = @{ @"event": @"call_status",
+                         @"uuid": uuid ?: @"",
+                         @"status": @(status),
+                         @"number": number ?: @"",
+                         @"name": name ?: @"" };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+    if (!json) return;
+    sr_send_line([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+}
+
+static void sr_send_status_now(NSString *why) {
+    id call = nil;
+    @try { call = [sr_call_center() valueForKey:@"currentCall"]; } @catch (NSException *e) { }
+    int status = sr_status_of(call);
+    NSString *uuid = @"";
+    if (call) {
+        id u = [call valueForKey:@"uniqueID"];
+        if ([u isKindOfClass:[NSString class]]) uuid = u;
+    }
+    NSString *number = call ? sr_best_number(call) : (gLastNumber ?: @"");
+    NSString *name = call ? sr_best_name(call) : @"";
+    sr_emit_status(status, uuid, number, name);
+    (void)why;
+}
+
+static void sr_poll(CFRunLoopTimerRef timer, void *info) {
+    (void)timer; (void)info;
+    id call = nil;
+    @try { call = [sr_call_center() valueForKey:@"currentCall"]; } @catch (NSException *e) { }
+    int status = sr_status_of(call);
+    NSString *uuid = @"";
+    if (call) {
+        id u = [call valueForKey:@"uniqueID"];
+        if ([u isKindOfClass:[NSString class]]) uuid = u;
+    }
+    BOOL changed = (status != gLastStatus) ||
+                   (call && ![uuid isEqualToString:gLastUuid ?: @""]) ||
+                   (call && gLastStatus == 3);
+    if (!changed) return;
+    gLastStatus = status;
+    gLastUuid = uuid;
+    if (call) gLastNumber = sr_best_number(call);
+    sr_emit_status(status, uuid, call ? sr_best_number(call) : (gLastNumber ?: @""),
+                   call ? sr_best_name(call) : @"");
+}
+
+static NSArray *sr_all_calls(void) {
+    id center = sr_call_center();
+    if (!center) return @[];
+    @try {
+        id calls = [center valueForKey:@"calls"];
+        if ([calls isKindOfClass:[NSArray class]]) return calls;
+    } @catch (NSException *e) { }
+    return @[];
+}
+
+static BOOL sr_dial(NSString *number) {
+    if (number.length == 0) return NO;
+    id center = sr_call_center();
+    Class reqCls = NSClassFromString(@"TUDialRequest");
+    Class handleCls = NSClassFromString(@"TUHandle");
+    if (!center || !reqCls || !handleCls) return NO;
+    @try {
+        id handle = [[handleCls alloc] performSelector:@selector(initWithType:value:)
+                                          withObject:(__bridge id)(void *)(intptr_t)2
+                                          withObject:number];
+        // TUDialRequest has no public initializer we can call directly;
+        // alloc/init then set the handle and suppress the call prompt.
+        id req = [[reqCls alloc] init];
+        if (!req) return NO;
+        [req setValue:handle forKey:@"handle"];
+        [req setValue:@(NO) forKey:@"showUIPrompt"];
+        SEL dialSel = NSSelectorFromString(@"dialWithRequest:error:");
+        if (![center respondsToSelector:dialSel]) return NO;
+        NSMethodSignature *sig = [center methodSignatureForSelector:dialSel];
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = center;
+        inv.selector = dialSel;
+        id nullErr = nil;
+        [inv setArgument:&req atIndex:2];
+        [inv setArgument:&nullErr atIndex:3];
+        [inv invoke];
+        return YES;
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
+
+static void sr_handle_command(NSString *line) {
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *o = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![o isKindOfClass:[NSDictionary class]]) return;
+    NSString *cmd = o[@"cmd"];
+    if (![cmd isKindOfClass:[NSString class]]) return;
+
+    if ([cmd isEqualToString:@"dial"]) {
+        NSString *number = [o[@"number"] description] ?: @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!sr_dial(number)) {
+                // Best effort: the coretelephony URL scheme also starts a
+                // cellular call from the system's own dialer.
+                NSURL *url = [NSURL URLWithString:
+                    [NSString stringWithFormat:@"tel:%@", number]];
+                if (url) {
+                    id app = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
+                    if ([app respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
+                        [app performSelector:@selector(openSensitiveURL:withOptions:)
+                                   withObject:url withObject:nil];
+                    }
+                }
+            }
+        });
+    } else if ([cmd isEqualToString:@"answer"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (id call in sr_all_calls()) {
+                if (sr_call_bool(call, @"isIncoming") && !sr_call_bool(call, @"isEnded")) {
+                    SEL s = NSSelectorFromString(@"answer");
+                    if ([call respondsToSelector:s]) [call performSelector:s];
+                    break;
+                }
+            }
+        });
+    } else if ([cmd isEqualToString:@"reject"] || [cmd isEqualToString:@"hangup"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id center = sr_call_center();
+            id call = nil;
+            @try { call = [center valueForKey:@"currentCall"]; } @catch (NSException *e) { }
+            if (!call) return;
+            SEL s1 = NSSelectorFromString(@"disconnect");
+            SEL s2 = NSSelectorFromString(@"disconnectWithReason:");
+            if ([call respondsToSelector:s1]) {
+                [call performSelector:s1];
+            } else if ([call respondsToSelector:s2]) {
+                [call performSelector:s2 withObject:(__bridge id)(void *)(intptr_t)1];
+            }
+        });
+    } else if ([cmd isEqualToString:@"dtmf"]) {
+        NSString *digit = [o[@"digit"] description] ?: @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id call = nil;
+            @try { call = [sr_call_center() valueForKey:@"currentCall"]; } @catch (NSException *e) { }
+            if (!call || digit.length == 0) return;
+            SEL s1 = NSSelectorFromString(@"playDTMFDigits:");
+            SEL s2 = NSSelectorFromString(@"playDTMFToneForDigit:");
+            if ([call respondsToSelector:s1]) {
+                [call performSelector:s1 withObject:digit];
+            } else if ([call respondsToSelector:s2]) {
+                [call performSelector:s2 withObject:digit];
+            }
+        });
+    } else if ([cmd isEqualToString:@"status"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ sr_send_status_now(@"request"); });
+    }
+}
+
+static void *sr_client_reader(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    char buf[4096];
+    NSMutableData *pending = [NSMutableData data];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        [pending appendBytes:buf length:(NSUInteger)n];
+        for (;;) {
+            const char *bytes = (const char *)pending.bytes;
+            NSUInteger len = pending.length;
+            const char *nl = (const char *)memchr(bytes, '\n', len);
+            if (!nl) break;
+            NSUInteger lineLen = (NSUInteger)(nl - bytes);
+            NSData *lineData = [pending subdataWithRange:NSMakeRange(0, lineLen)];
+            NSString *line = [[NSString alloc] initWithData:lineData encoding:NSUTF8StringEncoding];
+            [pending replaceBytesInRange:NSMakeRange(0, lineLen + 1) withBytes:NULL length:0];
+            if (line.length) sr_handle_command(line);
+        }
+        if (pending.length > 65536) [pending setLength:0];
+    }
+    pthread_mutex_lock(&gClientLock);
+    if (gClientFd == fd) gClientFd = -1;
+    pthread_mutex_unlock(&gClientLock);
+    close(fd);
+    return NULL;
+}
+
+static void *sr_accept_loop(void *arg) {
+    (void)arg;
+    for (;;) {
+        int fd = accept(gListenFd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            usleep(200 * 1000);
+            continue;
+        }
+        pthread_mutex_lock(&gClientLock);
+        if (gClientFd >= 0) close(gClientFd); // one bridge connection only
+        gClientFd = fd;
+        pthread_mutex_unlock(&gClientLock);
+        pthread_t th;
+        if (pthread_create(&th, NULL, sr_client_reader, (void *)(intptr_t)fd) == 0)
+            pthread_detach(th);
+        // Send the current state at once so the bridge can sync.
+        sr_send_status_now(@"client connected");
+    }
+    return NULL;
+}
+
+static void sr_start_server(void) {
+    mkdir("/var/jb/tmp", 0777);
+    unlink(CTRL_SOCK);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, CTRL_SOCK, sizeof(addr.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return;
+    }
+    chmod(CTRL_SOCK, 0666);
+    if (listen(fd, 2) != 0) {
+        close(fd);
+        return;
+    }
+    gListenFd = fd;
+    pthread_t th;
+    if (pthread_create(&th, NULL, sr_accept_loop, NULL) == 0) pthread_detach(th);
+}
+
+__attribute__((constructor))
+static void sr_control_init(void) {
+    sr_start_server();
+    // Poll call state 4 times a second and emit only on change.
+    CFRunLoopTimerContext ctx = {0, NULL, NULL, NULL, NULL};
+    CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.25,
+        0.25, 0, 0, sr_poll, &ctx);
+    if (t) CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+}

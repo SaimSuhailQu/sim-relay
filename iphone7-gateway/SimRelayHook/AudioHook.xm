@@ -1,0 +1,261 @@
+// AudioHook.xm — runs inside mediaserverd (rootless, iPhone 7 / iOS 15).
+//
+// Purpose: move 16 kHz mono PCM16 call audio between the SIM Relay bridge
+// and the cellular call audio unit.
+//
+//   Apple call audio unit -> bridge : downlink (what the caller says)
+//   bridge -> Apple call audio unit : uplink   (what you say)
+//
+// The bridge opens /var/jb/tmp/simrelay_audio.sock. Framing is raw 640-byte
+// chunks (320 samples x 16-bit signed little-endian mono @ 16 kHz = 20 ms)
+// in each direction. AudioHook is the server; the bridge is the client.
+//
+// Narrowband calls can deliver/expect 8 kHz. The helpers below resample
+// linearly 8 kHz <-> 16 kHz (and 48 kHz -> 16 kHz if a device delivers
+// that). AudioUnitRender carries 32-bit float on iOS, so samples are
+// converted on the way in and out.
+//
+// This hooks private daemon code. It is best-effort and must be tested on
+// the real device; if call audio is wrong, the daemon still runs.
+
+#import <Foundation/Foundation.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <substrate.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <math.h>
+#import "RingBuffer.h"
+
+#define AUDIO_SOCK "/var/jb/tmp/simrelay_audio.sock"
+#define FRAME_SAMPLES 320          // 20 ms @ 16 kHz
+#define FRAME_BYTES (FRAME_SAMPLES * 2)
+
+static SRLockFreeRing gUpRing;     // bridge -> call (uplink)
+static SRLockFreeRing gDownRing;   // call -> bridge (downlink)
+static pthread_mutex_t gSockLock = PTHREAD_MUTEX_INITIALIZER;
+static int gClientFd = -1;
+static int gListenFd = -1;
+static _Atomic int gActive = 0;
+static _Atomic int gHwRate = 16000;
+static _Atomic int gUplinkSeen = 0;
+
+// ---------------------------------------------------------------------------
+// Socket side: server for the bridge
+// ---------------------------------------------------------------------------
+
+static void send_all(int fd, const uint8_t *p, size_t left) {
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n <= 0) return;
+        p += n;
+        left -= (size_t)n;
+    }
+}
+
+static void *sender_loop(void *arg) {
+    (void)arg;
+    int16_t frame[FRAME_SAMPLES];
+    uint32_t filled = 0;
+    for (;;) {
+        uint32_t got = sr_ring_read(&gDownRing, frame + filled, FRAME_SAMPLES - filled);
+        filled += got;
+        if (filled < FRAME_SAMPLES) {
+            usleep(5 * 1000);
+            continue;
+        }
+        filled = 0;
+        pthread_mutex_lock(&gSockLock);
+        int fd = gClientFd;
+        if (fd >= 0) send_all(fd, (const uint8_t *)frame, FRAME_BYTES);
+        pthread_mutex_unlock(&gSockLock);
+    }
+    return NULL;
+}
+
+static void *audio_client_reader(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    uint8_t buf[FRAME_BYTES];
+    size_t filled = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf + filled, FRAME_BYTES - filled);
+        if (n <= 0) break;
+        filled += (size_t)n;
+        if (filled < FRAME_BYTES) continue;
+        filled = 0;
+        int16_t *pcm = (int16_t *)buf;
+        sr_ring_write(&gUpRing, pcm, FRAME_SAMPLES);
+        atomic_store(&gUplinkSeen, 1);
+    }
+    pthread_mutex_lock(&gSockLock);
+    if (gClientFd == fd) gClientFd = -1;
+    pthread_mutex_unlock(&gSockLock);
+    close(fd);
+    return NULL;
+}
+
+static void *accept_loop(void *arg) {
+    (void)arg;
+    for (;;) {
+        int fd = accept(gListenFd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            usleep(200 * 1000);
+            continue;
+        }
+        pthread_mutex_lock(&gSockLock);
+        if (gClientFd >= 0) close(gClientFd);
+        gClientFd = fd;
+        pthread_mutex_unlock(&gSockLock);
+        pthread_t th;
+        if (pthread_create(&th, NULL, audio_client_reader, (void *)(intptr_t)fd) == 0)
+            pthread_detach(th);
+    }
+    return NULL;
+}
+
+static void start_audio_server(void) {
+    mkdir("/var/jb/tmp", 0777);
+    unlink(AUDIO_SOCK);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, AUDIO_SOCK, sizeof(addr.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return;
+    }
+    chmod(AUDIO_SOCK, 0666);
+    if (listen(fd, 2) != 0) {
+        close(fd);
+        return;
+    }
+    gListenFd = fd;
+    pthread_t th;
+    if (pthread_create(&th, NULL, accept_loop, NULL) == 0) pthread_detach(th);
+    if (pthread_create(&th, NULL, sender_loop, NULL) == 0) pthread_detach(th);
+}
+
+// ---------------------------------------------------------------------------
+// Resampling + format helpers
+// ---------------------------------------------------------------------------
+
+// Linear resampler between inRate and outRate, mono.
+static uint32_t resample_mono(const float *in, uint32_t inCount, int inRate,
+                              float *out, uint32_t outCap, int outRate) {
+    if (inRate <= 0 || outRate <= 0 || inCount == 0) return 0;
+    if (inRate == outRate) {
+        uint32_t n = inCount < outCap ? inCount : outCap;
+        memcpy(out, in, n * sizeof(float));
+        return n;
+    }
+    uint32_t outCount = (uint32_t)(((uint64_t)inCount * outRate) / inRate);
+    if (outCount > outCap) outCount = outCap;
+    for (uint32_t i = 0; i < outCount; i++) {
+        double pos = (double)i * inRate / outRate;
+        uint32_t i0 = (uint32_t)pos;
+        float frac = (float)(pos - i0);
+        if (i0 + 1 < inCount)
+            out[i] = in[i0] * (1.0f - frac) + in[i0 + 1] * frac;
+        else
+            out[i] = in[inCount - 1];
+    }
+    return outCount;
+}
+
+// ---------------------------------------------------------------------------
+// AudioUnitRender hook
+// ---------------------------------------------------------------------------
+
+static OSStatus (*orig_AudioUnitRender)(AudioUnit, AudioUnitRenderActionFlags *,
+                                        const AudioTimeStamp *, UInt32, UInt32,
+                                        AudioBufferList *);
+
+static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags *flags,
+                                     const AudioTimeStamp *ts, UInt32 bus,
+                                     UInt32 frames, AudioBufferList *ioData) {
+    OSStatus st = orig_AudioUnitRender(unit, flags, ts, bus, frames, ioData);
+    if (st != noErr || ioData == NULL || frames == 0) return st;
+    int rate = atomic_load(&gHwRate);
+    if (rate <= 0) rate = 16000;
+
+    // Element 0 (output scope) carries what the remote caller says.
+    // Some call paths render the microphone/telephony input on element 1;
+    // we use the output bus for downlink and element 1 for uplink.
+    if (bus == 0) {
+        if (ioData->mNumberBuffers < 1) return st;
+        AudioBuffer *b = &ioData->mBuffers[0];
+        if (!b->mData || b->mDataByteSize == 0) return st;
+        uint32_t count = b->mDataByteSize / sizeof(float);
+        if (count > 4096) count = 4096;
+        float tmp[4096];
+        float src[4096];
+        if (count == 0) return st;
+        memcpy(src, b->mData, count * sizeof(float));
+        uint32_t got = resample_mono(src, count, rate, tmp, 4096, 16000);
+        // Normalize float [-1,1] to signed 16-bit.
+        int16_t pcm[4096];
+        for (uint32_t i = 0; i < got; i++) {
+            float v = tmp[i];
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            pcm[i] = (int16_t)lrintf(v * 32767.0f);
+        }
+        if (got > 0) sr_ring_write(&gDownRing, pcm, got);
+    } else if (bus == 1) {
+        // Uplink: overwrite the buffer the call will send with audio from
+        // the remote handset. Only when the bridge has sent frames.
+        if (!atomic_load(&gUplinkSeen)) return st;
+        if (ioData->mNumberBuffers < 1) return st;
+        AudioBuffer *b = &ioData->mBuffers[0];
+        if (!b->mData || b->mDataByteSize == 0) return st;
+        uint32_t count = b->mDataByteSize / sizeof(float);
+        if (count > 4096) count = 4096;
+        int16_t pcm[4096];
+        uint32_t need = (uint32_t)(((uint64_t)count * 16000) / rate) + 4;
+        if (need > 4096) need = 4096;
+        uint32_t have = sr_ring_read(&gUpRing, pcm, need);
+        if (have == 0) return st;
+        float src[4096], dst[4096];
+        for (uint32_t i = 0; i < have; i++) src[i] = pcm[i] / 32768.0f;
+        uint32_t got = resample_mono(src, have, 16000, dst, 4096, rate);
+        if (got > count) got = count;
+        memcpy(b->mData, dst, got * sizeof(float));
+        // Pad with silence so the call sends exactly one full buffer.
+        if (got < count)
+            memset((float *)b->mData + got, 0, (count - got) * sizeof(float));
+    }
+    return st;
+}
+
+// Track the stream format sample rate (8 kHz narrowband vs 16/48 kHz).
+static OSStatus (*orig_AudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID,
+                                             AudioUnitScope, AudioUnitElement,
+                                             const void *, UInt32);
+static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id,
+                                          AudioUnitScope scope, AudioUnitElement element,
+                                          const void *data, UInt32 size) {
+    if (id == kAudioUnitProperty_StreamFormat && data && size >= sizeof(AudioStreamBasicDescription)) {
+        const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)data;
+        if (asbd->mSampleRate > 0) atomic_store(&gHwRate, (int)asbd->mSampleRate);
+    }
+    return orig_AudioUnitSetProperty(unit, id, scope, element, data, size);
+}
+
+__attribute__((constructor))
+static void sr_audio_init(void) {
+    sr_ring_init(&gUpRing, 16000);    // 1 s of uplink
+    sr_ring_init(&gDownRing, 32000);  // 2 s of downlink
+    start_audio_server();
+    MSHookFunction((void *)AudioUnitRender, (void *)hook_AudioUnitRender,
+                   (void **)&orig_AudioUnitRender);
+    MSHookFunction((void *)AudioUnitSetProperty, (void *)hook_AudioUnitSetProperty,
+                   (void **)&orig_AudioUnitSetProperty);
+    (void)gActive;
+}

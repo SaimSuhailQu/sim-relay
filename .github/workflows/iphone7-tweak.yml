@@ -1,0 +1,70 @@
+name: Build iPhone 7 gateway tweak
+
+on:
+  push:
+    branches: [main, feat/iphone7-gateway]
+    paths:
+      - 'iphone7-gateway/SimRelayHook/**'
+      - '.github/workflows/iphone7-tweak.yml'
+  pull_request:
+    paths:
+      - 'iphone7-gateway/SimRelayHook/**'
+      - '.github/workflows/iphone7-tweak.yml'
+  workflow_dispatch:
+
+jobs:
+  tweak:
+    name: Build rootless .deb
+    runs-on: macos-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          ref: master
+          submodules: recursive
+          path: theos
+
+      - name: Checkout iOS 15.6 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: theos/sdks
+          ref: master
+          sparse-checkout: iPhoneOS15.6.sdk
+          path: theos/sdks
+
+      - name: Install build tools
+        run: brew install make ldid xz
+
+      - name: Build rootless package
+        id: build
+        working-directory: iphone7-gateway/SimRelayHook
+        shell: bash
+        run: |
+          set -o pipefail
+          gmake clean package FINALPACKAGE=1 2>&1 | tee "$RUNNER_TEMP/build.log"
+          ls -l packages
+          unzip -l packages/*.deb || true
+
+      - name: Show build errors
+        if: failure() && steps.build.outcome == 'failure'
+        shell: bash
+        run: |
+          ERR=$(grep -E "error:|Undefined symbols|ld: |Error [0-9]" "$RUNNER_TEMP/build.log" 2>/dev/null | head -n 8 | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          if [ -z "$ERR" ]; then
+            ERR=$(tail -n 8 "$RUNNER_TEMP/build.log" 2>/dev/null | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          fi
+          echo "::error title=Tweak build failed::$ERR"
+          exit 1
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: simrelay-iphone7gateway-deb
+          path: iphone7-gateway/SimRelayHook/packages/*.deb
+          if-no-files-found: error
