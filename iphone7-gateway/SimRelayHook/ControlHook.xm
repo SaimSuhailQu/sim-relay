@@ -290,7 +290,7 @@ static void *sr_client_reader(void *arg) {
         for (;;) {
             const char *bytes = (const char *)pending.bytes;
             NSUInteger len = pending.length;
-            const char *nl = memchr(bytes, '\n', len);
+            const char *nl = (const char *)memchr(bytes, '\n', len);
             if (!nl) break;
             NSUInteger lineLen = (NSUInteger)(nl - bytes);
             NSData *lineData = [pending subdataWithRange:NSMakeRange(0, lineLen)];
