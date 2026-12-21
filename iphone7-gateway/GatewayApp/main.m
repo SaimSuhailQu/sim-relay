@@ -1,0 +1,1359 @@
+// main.m — SIM Relay iPhone 7 Gateway control app (TrollStore IPA).
+//
+// Single-file Objective-C / UIKit app for a jailbroken iPhone 7 on iOS 15
+// (rootless Dopamine, /var/jb). It installs/repairs the gateway from files
+// bundled in the .app (gateway/*.deb, simrelay_bridge.py,
+// com.simrelay.bridge.plist, install-on-phone.sh — copied in by CI),
+// starts/stops the bridge LaunchDaemon, shows status + pairing QR, and can
+// ping / dial-test the tweak control socket directly.
+//
+// Root work runs through posix_spawn with a persona override (persona 99,
+// uid/gid 0), the standard TrollStore route. If that does not yield uid 0
+// the app says so plainly and does not pretend the action worked.
+//
+// NOT device-proven yet: built by CI, needs a real iPhone 7 test.
+
+#import <UIKit/UIKit.h>
+#import <CoreImage/CoreImage.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/select.h>
+#include <signal.h>
+#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <stdlib.h>
+#include <ifaddrs.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+
+extern char **environ;
+
+// Private persona spawn API (declared manually; not in the public SDK).
+int posix_spawnattr_set_persona_np(posix_spawnattr_t *attr, uid_t persona_id, uint32_t flags);
+int posix_spawnattr_set_persona_uid_np(posix_spawnattr_t *attr, uid_t uid);
+int posix_spawnattr_set_persona_gid_np(posix_spawnattr_t *attr, gid_t gid);
+#ifndef POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE
+#define POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE 1
+#endif
+
+static NSString *const kJB = @"/var/jb";
+static NSString *const kCtrlSock = @"/var/jb/tmp/simrelay_ctrl.sock";
+static NSString *const kAudioSock = @"/var/jb/tmp/simrelay_audio.sock";
+static NSString *const kConfigPath = @"/var/jb/etc/simrelay/gateway.json";
+static NSString *const kBridgeLog = @"/var/jb/tmp/simrelay_bridge.log";
+static NSString *const kBridgeOutLog = @"/var/jb/tmp/simrelay_bridge.out.log";
+static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist";
+static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
+static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
+static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
+static NSString *const kAppVersion = @"0.1.0";
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+static NSString *SRShellQuote(NSString *s) {
+    return [NSString stringWithFormat:@"'%@'",
+            [s stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
+}
+
+static BOOL SRPathExists(NSString *path, BOOL *isDir, BOOL *isSocket) {
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0) return NO;
+    if (isDir) *isDir = S_ISDIR(st.st_mode);
+    if (isSocket) *isSocket = S_ISSOCK(st.st_mode);
+    return YES;
+}
+
+static NSString *SRAgeString(NSString *path) {
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0) return @"missing";
+    NSTimeInterval age = [[NSDate date] timeIntervalSince1970] - (NSTimeInterval)st.st_mtime;
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+    NSString *when = [fmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:st.st_mtime]];
+    NSString *ageText;
+    if (age < 0) ageText = @"in the future (clock?)";
+    else if (age < 90) ageText = [NSString stringWithFormat:@"%.0fs ago", age];
+    else if (age < 5400) ageText = [NSString stringWithFormat:@"%.0f min ago", age / 60.0];
+    else if (age < 172800) ageText = [NSString stringWithFormat:@"%.1f h ago", age / 3600.0];
+    else ageText = [NSString stringWithFormat:@"%.1f days ago", age / 86400.0];
+    return [NSString stringWithFormat:@"%@ (%@, %lld bytes)", when, ageText, (long long)st.st_size];
+}
+
+static NSString *SRStripRootCheck(NSString *output) {
+    if (!output) return @"";
+    NSRange nl = [output rangeOfString:@"\n"];
+    if ([output hasPrefix:@"[root-check"] && nl.location != NSNotFound) {
+        return [output substringFromIndex:nl.location + 1];
+    }
+    return output;
+}
+
+// en0 (Wi-Fi) IPv4 address, falling back to any non-loopback IPv4.
+static NSString *SRLocalIP(void) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0) return nil;
+    NSString *fallback = nil;
+    NSString *en0 = nil;
+    for (struct ifaddrs *p = ifaddr; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (p->ifa_flags & IFF_LOOPBACK) continue;
+        char buf[INET_ADDRSTRLEN] = {0};
+        struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+        NSString *ip = [NSString stringWithUTF8String:buf];
+        NSString *name = [NSString stringWithUTF8String:p->ifa_name ?: ""];
+        if ([name isEqualToString:@"en0"]) { en0 = ip; break; }
+        if (!fallback) fallback = ip;
+    }
+    freeifaddrs(ifaddr);
+    return en0 ?: fallback;
+}
+
+static UIImage *SRQRImage(NSString *payload, CGFloat points) {
+    if (!payload.length) return nil;
+    CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    if (!filter) return nil;
+    [filter setValue:[payload dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
+    [filter setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *image = filter.outputImage;
+    if (!image) return nil;
+    CGFloat scale = points / MAX(image.extent.size.width, 1);
+    CIImage *scaled = [image imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    CIContext *ctx = [CIContext contextWithOptions:nil];
+    CGImageRef cg = [ctx createCGImage:scaled fromRect:scaled.extent];
+    if (!cg) return nil;
+    UIImage *ui = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return ui;
+}
+
+// ---------------------------------------------------------------------------
+// Process spawn with capture (persona root override + plain fallback)
+// ---------------------------------------------------------------------------
+
+// Returns @{output, exit, spawnError, personaUsed, timedOut, signal}
+static NSDictionary *SRSpawnCapture(NSString *exe, NSArray<NSString *> *args,
+                                    BOOL usePersona, NSTimeInterval timeout) {
+    NSMutableString *notes = [NSMutableString string];
+    for (int attempt = 0; attempt < (usePersona ? 2 : 1); attempt++) {
+        BOOL persona = usePersona && attempt == 0;
+        int pipefd[2];
+        if (pipe(pipefd) != 0) {
+            return @{@"output": [NSString stringWithFormat:@"pipe() failed: %s", strerror(errno)],
+                     @"exit": @-1, @"spawnError": @(errno), @"personaUsed": @NO,
+                     @"timedOut": @NO, @"signal": @0};
+        }
+        // argv
+        NSUInteger argc = args.count + 1;
+        char **argv = calloc(argc + 1, sizeof(char *));
+        argv[0] = strdup(exe.fileSystemRepresentation);
+        for (NSUInteger i = 0; i < args.count; i++) argv[i + 1] = strdup(args[i].UTF8String);
+        // env: inherit, but force a jailbreak-aware PATH and root HOME.
+        NSMutableArray<NSString *> *envList = [NSMutableArray array];
+        for (char **e = environ; e && *e; e++) {
+            NSString *kv = [NSString stringWithUTF8String:*e];
+            if ([kv hasPrefix:@"PATH="] || [kv hasPrefix:@"HOME="]) continue;
+            [envList addObject:kv];
+        }
+        [envList addObject:@"PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin"];
+        [envList addObject:@"HOME=/var/root"];
+        char **envp = calloc(envList.count + 1, sizeof(char *));
+        for (NSUInteger i = 0; i < envList.count; i++) envp[i] = strdup(envList[i].UTF8String);
+
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+        posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        if (persona) {
+            posix_spawnattr_set_persona_np(&attr, 99, POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE);
+            posix_spawnattr_set_persona_uid_np(&attr, 0);
+            posix_spawnattr_set_persona_gid_np(&attr, 0);
+        }
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, exe.fileSystemRepresentation, &actions, &attr, argv, envp);
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&actions);
+        for (NSUInteger i = 0; i < argc; i++) free(argv[i]);
+        free(argv);
+        for (NSUInteger i = 0; i < envList.count; i++) free(envp[i]);
+        free(envp);
+        close(pipefd[1]);
+
+        if (rc != 0) {
+            close(pipefd[0]);
+            [notes appendFormat:@"[spawn %@ failed: %s (%d)]\n",
+             persona ? @"with persona override" : @"plain", strerror(rc), rc];
+            if (persona) continue; // fall back to a plain spawn
+            return @{@"output": notes, @"exit": @-1, @"spawnError": @(rc),
+                     @"personaUsed": @NO, @"timedOut": @NO, @"signal": @0};
+        }
+
+        NSMutableData *data = [NSMutableData data];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+        NSDate *childExitedAt = nil;
+        int status = 0;
+        BOOL reaped = NO, timedOut = NO, eof = NO;
+        while (!eof) {
+            if (!reaped) {
+                pid_t w = waitpid(pid, &status, WNOHANG);
+                if (w == pid) { reaped = YES; childExitedAt = [NSDate date]; }
+            }
+            NSTimeInterval remain = [deadline timeIntervalSinceNow];
+            if (remain <= 0) { timedOut = YES; break; }
+            // Child done but a grandchild holds the pipe: drain briefly, stop.
+            if (reaped && [childExitedAt timeIntervalSinceNow] < -1.0) break;
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(pipefd[0], &rfds);
+            struct timeval tv = {0, 200000};
+            int sel = select(pipefd[0] + 1, &rfds, NULL, NULL, &tv);
+            if (sel > 0 && FD_ISSET(pipefd[0], &rfds)) {
+                char buf[8192];
+                ssize_t n = read(pipefd[0], buf, sizeof(buf));
+                if (n > 0) [data appendBytes:buf length:(NSUInteger)n];
+                else if (n == 0) eof = YES;
+                else if (errno != EINTR && errno != EAGAIN) eof = YES;
+            } else if (sel < 0 && errno != EINTR) {
+                break;
+            }
+        }
+        if (timedOut && !reaped) {
+            kill(pid, SIGTERM);
+            NSDate *grace = [NSDate dateWithTimeIntervalSinceNow:2];
+            while (!reaped && [grace timeIntervalSinceNow] > 0) {
+                if (waitpid(pid, &status, WNOHANG) == pid) reaped = YES;
+                else usleep(100000);
+            }
+            if (!reaped) kill(pid, SIGKILL);
+        }
+        close(pipefd[0]);
+        if (!reaped) {
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        int exitCode = -1, sig = 0;
+        if (WIFEXITED(status)) exitCode = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) { sig = WTERMSIG(status); exitCode = 128 + sig; }
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+            ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] ?: @"";
+        NSMutableString *out = [NSMutableString stringWithString:notes];
+        [out appendString:text];
+        if (timedOut) [out appendFormat:@"\n[app] Timed out after %.0fs; child killed.\n", timeout];
+        if (sig) [out appendFormat:@"\n[app] Child killed by signal %d.\n", sig];
+        return @{@"output": out, @"exit": @(exitCode), @"spawnError": @0,
+                 @"personaUsed": @(persona), @"timedOut": @(timedOut), @"signal": @(sig)};
+    }
+    return @{@"output": notes, @"exit": @-1, @"spawnError": @-1,
+             @"personaUsed": @NO, @"timedOut": @NO, @"signal": @0};
+}
+
+static NSString *SRFindShell(void) {
+    for (NSString *p in @[@"/var/jb/bin/sh", @"/var/jb/usr/bin/sh", @"/bin/sh", @"/usr/bin/sh"]) {
+        if (access(p.fileSystemRepresentation, X_OK) == 0) return p;
+    }
+    return nil;
+}
+
+// Run a shell script as root. The wrapper proves uid 0 before the real
+// script runs, so a denied persona never half-runs an install as mobile.
+static NSDictionary *SRRunRootShell(NSString *script, NSTimeInterval timeout) {
+    NSString *sh = SRFindShell();
+    if (!sh) {
+        return @{@"output": @"ERROR: no shell found (/var/jb/bin/sh, /var/jb/usr/bin/sh, /bin/sh, /usr/bin/sh). "
+                             @"Is the phone jailbroken (Dopamine) with the bootstrap installed?",
+                 @"exit": @-1, @"spawnError": @0, @"personaUsed": @NO,
+                 @"timedOut": @NO, @"signal": @0};
+    }
+    NSString *wrapped = [NSString stringWithFormat:
+        @"export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin; "
+         "echo \"[root-check uid=$(id -u 2>/dev/null) gid=$(id -g 2>/dev/null) shell=%@]\"; "
+         "if [ \"$(id -u 2>/dev/null)\" != \"0\" ]; then "
+         "echo 'ERROR: root denied - persona spawn did not give uid 0. "
+         "This app must be installed with TrollStore (platform entitlements) "
+         "on the jailbroken phone; a normally-signed install cannot do this.'; "
+         "exit 97; fi; %@",
+        sh, script];
+    return SRSpawnCapture(sh, @[@"-c", wrapped], YES, timeout);
+}
+
+// ---------------------------------------------------------------------------
+// Tweak control socket client (ping / dial test)
+// ---------------------------------------------------------------------------
+
+// Connects, sends one JSON line, collects reply lines until the stop block
+// returns YES or the deadline passes. Returns
+// @{connected, error, lines: [NSString]}.
+static NSDictionary *SRSocketExchange(NSString *path, NSString *jsonLine,
+                                      NSTimeInterval seconds,
+                                      BOOL (^stop)(NSDictionary *json, NSString *line)) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return @{@"connected": @NO, @"lines": lines,
+                 @"error": [NSString stringWithFormat:@"socket() failed: %s", strerror(errno)]};
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (path.length >= sizeof(addr.sun_path)) {
+        close(fd);
+        return @{@"connected": @NO, @"lines": lines, @"error": @"socket path too long"};
+    }
+    strncpy(addr.sun_path, path.fileSystemRepresentation, sizeof(addr.sun_path) - 1);
+    // Non-blocking connect with a short deadline, then select-driven reads.
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0 && errno != EINPROGRESS) {
+        NSString *err = [NSString stringWithFormat:@"connect(%@) failed: %s (%d)",
+                         path, strerror(errno), errno];
+        close(fd);
+        return @{@"connected": @NO, @"lines": lines, @"error": err};
+    }
+    if (rc != 0) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval tv = {3, 0};
+        if (select(fd + 1, NULL, &wfds, NULL, &tv) <= 0) {
+            close(fd);
+            return @{@"connected": @NO, @"lines": lines,
+                     @"error": @"connect timed out after 3s"};
+        }
+        int soErr = 0;
+        socklen_t len = sizeof(soErr);
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len);
+        if (soErr != 0) {
+            close(fd);
+            return @{@"connected": @NO, @"lines": lines,
+                     @"error": [NSString stringWithFormat:@"connect(%@) failed: %s (%d)",
+                                path, strerror(soErr), soErr]};
+        }
+    }
+    fcntl(fd, F_SETFL, flags);
+    NSString *wire = [jsonLine stringByAppendingString:@"\n"];
+    const char *bytes = wire.UTF8String;
+    size_t left = strlen(bytes);
+    while (left > 0) {
+        ssize_t n = send(fd, bytes, left, 0);
+        if (n <= 0) {
+            NSString *err = [NSString stringWithFormat:@"send failed: %s", strerror(errno)];
+            close(fd);
+            return @{@"connected": @YES, @"lines": lines, @"error": err};
+        }
+        bytes += n;
+        left -= (size_t)n;
+    }
+    NSMutableData *pending = [NSMutableData data];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    BOOL done = NO;
+    while (!done) {
+        NSTimeInterval remain = [deadline timeIntervalSinceNow];
+        if (remain <= 0) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = (time_t)remain;
+        tv.tv_usec = (suseconds_t)((remain - tv.tv_sec) * 1000000);
+        int sel = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (sel <= 0) break;
+        char buf[4096];
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break; // EOF: tweak dropped us (bridge may have reconnected)
+        [pending appendBytes:buf length:(NSUInteger)n];
+        for (;;) {
+            const char *b = pending.bytes;
+            NSUInteger plen = pending.length;
+            const char *nl = memchr(b, '\n', plen);
+            if (!nl) break;
+            NSUInteger lineLen = (NSUInteger)(nl - b);
+            NSData *lineData = [pending subdataWithRange:NSMakeRange(0, lineLen)];
+            [pending replaceBytesInRange:NSMakeRange(0, lineLen + 1) withBytes:NULL length:0];
+            NSString *line = [[NSString alloc] initWithData:lineData
+                                                   encoding:NSUTF8StringEncoding] ?: @"";
+            line = [line stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (!line.length) continue;
+            [lines addObject:line];
+            NSDictionary *json = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) json = parsed;
+            if (stop && stop(json, line)) { done = YES; break; }
+        }
+        if (pending.length > 65536) [pending setLength:0];
+    }
+    close(fd);
+    return @{@"connected": @YES, @"lines": lines, @"error": @""};
+}
+
+static NSDictionary *SRJSONOfLine(NSString *line) {
+    id parsed = [NSJSONSerialization JSONObjectWithData:
+                 [line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    return [parsed isKindOfClass:[NSDictionary class]] ? parsed : nil;
+}
+
+// ---------------------------------------------------------------------------
+// UI — Noir Graphite
+// ---------------------------------------------------------------------------
+
+static UIColor *SRColor(uint32_t rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0 alpha:1.0];
+}
+static UIColor *kBG(void)      { return SRColor(0x0B0C0E); }
+static UIColor *kCard(void)    { return SRColor(0x17191F); }
+static UIColor *kBorder(void)  { return SRColor(0x2A2D36); }
+static UIColor *kText(void)    { return SRColor(0xF2F3F5); }
+static UIColor *kMuted(void)   { return SRColor(0x9AA0AE); }
+static UIColor *kAccent(void)  { return SRColor(0x8FB8FF); }
+static UIColor *kGood(void)    { return SRColor(0x4ADE80); }
+static UIColor *kWarn(void)    { return SRColor(0xFACC15); }
+static UIColor *kBad(void)     { return SRColor(0xF87171); }
+
+typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStateNeutral };
+
+@interface GatewayViewController : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) UIStackView *stack;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UILabel *> *rowValues;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *actionButtons;
+@property (nonatomic, strong) UILabel *busyLabel;
+@property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UITextField *numberField;
+@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UILabel *pairCodeLabel;
+@property (nonatomic, strong) UILabel *pairHostLabel;
+@property (nonatomic, strong) UILabel *pairRelayLabel;
+@property (nonatomic, strong) UITextView *payloadView;
+@property (nonatomic, strong) UIImageView *qrView;
+@property (nonatomic, strong) UILabel *qrPlaceholder;
+@property (nonatomic, copy) NSString *lastActionTitle;
+@property (nonatomic, copy) NSString *lastActionOutput;
+@property (nonatomic, copy) NSString *bridgeLogTail;
+@property (nonatomic, strong) NSArray<NSDictionary *> *statusEntries;
+@property (nonatomic, copy) NSString *pairingPayload;
+@property (nonatomic, copy) NSString *pairingCode;
+@property (nonatomic, copy) NSString *pairingHost;
+@property (nonatomic, copy) NSString *pairingRelay;
+@property (nonatomic) BOOL busy;
+@end
+
+@implementation GatewayViewController
+
+- (UILabel *)label:(NSString *)text size:(CGFloat)size weight:(UIFontWeight)weight
+             color:(UIColor *)color mono:(BOOL)mono {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text;
+    l.font = mono ? [UIFont monospacedSystemFontOfSize:size weight:weight]
+                  : [UIFont systemFontOfSize:size weight:weight];
+    l.textColor = color;
+    l.numberOfLines = 0;
+    return l;
+}
+
+- (UIStackView *)cardWithTitle:(NSString *)title {
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = kCard();
+    card.layer.cornerRadius = 14;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = kBorder().CGColor;
+    UIStackView *inner = [[UIStackView alloc] init];
+    inner.axis = UILayoutConstraintAxisVertical;
+    inner.spacing = 10;
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+        [inner.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
+        [inner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [inner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+    ]];
+    if (title.length) {
+        [inner addArrangedSubview:[self label:title size:13 weight:UIFontWeightBold
+                                        color:kMuted() mono:NO]];
+    }
+    [self.stack addArrangedSubview:card];
+    return inner;
+}
+
+- (UIButton *)button:(NSString *)title action:(SEL)action accent:(BOOL)accent {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:accent ? SRColor(0x0B0C0E) : kText() forState:UIControlStateNormal];
+    [b setTitleColor:kMuted() forState:UIControlStateDisabled];
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    b.titleLabel.numberOfLines = 2;
+    b.titleLabel.textAlignment = NSTextAlignmentCenter;
+    b.backgroundColor = accent ? kAccent() : SRColor(0x22252E);
+    b.layer.cornerRadius = 10;
+    b.layer.borderWidth = 1;
+    b.layer.borderColor = accent ? kAccent().CGColor : kBorder().CGColor;
+    b.contentEdgeInsets = UIEdgeInsetsMake(8, 8, 8, 8);
+    [b.heightAnchor constraintGreaterThanOrEqualToConstant:48].active = YES;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self.actionButtons addObject:b];
+    return b;
+}
+
+- (UIStackView *)buttonRow:(NSArray<UIButton *> *)buttons {
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:buttons];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 10;
+    row.distribution = UIStackViewDistributionFillEqually;
+    return row;
+}
+
+- (void)addStatusRow:(UIStackView *)card key:(NSString *)key title:(NSString *)title {
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisVertical;
+    row.spacing = 2;
+    [row addArrangedSubview:[self label:title size:12 weight:UIFontWeightSemibold
+                                  color:kMuted() mono:NO]];
+    UILabel *value = [self label:@"…" size:13 weight:UIFontWeightRegular
+                           color:kText() mono:YES];
+    [row addArrangedSubview:value];
+    self.rowValues[key] = value;
+    [card addArrangedSubview:row];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = kBG();
+    self.rowValues = [NSMutableDictionary dictionary];
+    self.actionButtons = [NSMutableArray array];
+    self.lastActionTitle = @"";
+    self.lastActionOutput = @"(no action run yet)";
+    self.bridgeLogTail = @"(not read yet)";
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    [self.view addSubview:scroll];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    ]];
+
+    self.stack = [[UIStackView alloc] init];
+    self.stack.axis = UILayoutConstraintAxisVertical;
+    self.stack.spacing = 14;
+    self.stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:self.stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
+        [self.stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],
+        [self.stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:16],
+        [self.stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-16],
+        [self.stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
+    ]];
+
+    // Title
+    [self.stack addArrangedSubview:[self label:@"SIM Relay — iPhone 7 Gateway"
+                                          size:24 weight:UIFontWeightBold color:kText() mono:NO]];
+    [self.stack addArrangedSubview:[self label:@"~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~"
+                                          size:12 weight:UIFontWeightRegular color:kMuted() mono:YES]];
+    [self.stack addArrangedSubview:[self label:
+        [NSString stringWithFormat:@"TrollStore control app v%@ · iOS 15 rootless (/var/jb) · "
+         "installs the tweak + bridge, controls the daemon, shows pairing.", kAppVersion]
+        size:13 weight:UIFontWeightRegular color:kMuted() mono:NO]];
+
+    // Honest-status banner
+    UIStackView *warn = [self cardWithTitle:nil];
+    [warn addArrangedSubview:[self label:
+        @"Not device-proven yet. Root actions use a persona-override spawn; "
+         "if root is denied this app says so and does not fake success. "
+         "Install/Repair restarts callservicesd + mediaserverd (installer does) — "
+         "do not run it during a live call."
+        size:13 weight:UIFontWeightRegular color:kWarn() mono:NO]];
+
+    // Busy line
+    UIStackView *busyRow = [[UIStackView alloc] init];
+    busyRow.axis = UILayoutConstraintAxisHorizontal;
+    busyRow.spacing = 8;
+    busyRow.alignment = UIStackViewAlignmentCenter;
+    self.spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.spinner.color = kAccent();
+    self.busyLabel = [self label:@"Ready." size:13 weight:UIFontWeightRegular
+                           color:kMuted() mono:NO];
+    [busyRow addArrangedSubview:self.spinner];
+    [busyRow addArrangedSubview:self.busyLabel];
+    [self.stack addArrangedSubview:busyRow];
+
+    // Actions
+    UIStackView *actions = [self cardWithTitle:@"ACTIONS"];
+    [actions addArrangedSubview:[self button:@"Install / Repair Gateway"
+                                      action:@selector(installTapped) accent:YES]];
+    [actions addArrangedSubview:[self buttonRow:@[
+        [self button:@"Start Bridge" action:@selector(startTapped) accent:NO],
+        [self button:@"Stop Bridge" action:@selector(stopTapped) accent:NO],
+    ]]];
+    [actions addArrangedSubview:[self buttonRow:@[
+        [self button:@"Restart Bridge" action:@selector(restartTapped) accent:NO],
+        [self button:@"Refresh" action:@selector(refreshTapped) accent:NO],
+    ]]];
+    [actions addArrangedSubview:[self label:
+        @"Socket Ping and Dial Test connect to the tweak control socket, which "
+         "briefly displaces the bridge's control connection. The bridge "
+         "reconnects on its own (~1s). Do not test during a live call."
+        size:12 weight:UIFontWeightRegular color:kMuted() mono:NO]];
+    [actions addArrangedSubview:[self button:@"Socket Ping"
+                                      action:@selector(pingTapped) accent:NO]];
+    self.numberField = [[UITextField alloc] init];
+    self.numberField.placeholder = @"Dial test number, e.g. +923001234567";
+    self.numberField.keyboardType = UIKeyboardTypePhonePad;
+    self.numberField.returnKeyType = UIReturnKeyDone;
+    self.numberField.delegate = self;
+    self.numberField.textColor = kText();
+    self.numberField.font = [UIFont monospacedSystemFontOfSize:16 weight:UIFontWeightRegular];
+    self.numberField.backgroundColor = SRColor(0x22252E);
+    self.numberField.layer.cornerRadius = 10;
+    self.numberField.layer.borderWidth = 1;
+    self.numberField.layer.borderColor = kBorder().CGColor;
+    self.numberField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)];
+    self.numberField.leftViewMode = UITextFieldViewModeAlways;
+    [self.numberField.heightAnchor constraintEqualToConstant:48].active = YES;
+    [actions addArrangedSubview:self.numberField];
+    [actions addArrangedSubview:[self buttonRow:@[
+        [self button:@"Dial Test" action:@selector(dialTapped) accent:NO],
+        [self button:@"Copy Diagnostics" action:@selector(copyDiagnosticsTapped) accent:NO],
+    ]]];
+
+    // Pairing
+    UIStackView *pair = [self cardWithTitle:@"PAIRING (from /var/jb/etc/simrelay/gateway.json)"];
+    self.pairCodeLabel = [self label:@"Code: —" size:26 weight:UIFontWeightBold
+                               color:kText() mono:YES];
+    [pair addArrangedSubview:self.pairCodeLabel];
+    self.pairHostLabel = [self label:@"Host (en0): —" size:14 weight:UIFontWeightRegular
+                               color:kText() mono:YES];
+    [pair addArrangedSubview:self.pairHostLabel];
+    self.pairRelayLabel = [self label:@"Relay: —" size:13 weight:UIFontWeightRegular
+                                color:kMuted() mono:YES];
+    [pair addArrangedSubview:self.pairRelayLabel];
+
+    UIView *qrBox = [[UIView alloc] init];
+    qrBox.backgroundColor = [UIColor whiteColor];
+    qrBox.layer.cornerRadius = 12;
+    [qrBox.heightAnchor constraintEqualToConstant:244].active = YES;
+    self.qrView = [[UIImageView alloc] init];
+    self.qrView.contentMode = UIViewContentModeScaleAspectFit;
+    self.qrView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.qrView.layer.magnificationFilter = kCAFilterNearest;
+    [qrBox addSubview:self.qrView];
+    self.qrPlaceholder = [self label:@"No pairing config yet.\nInstall / Repair, then Start Bridge —\n"
+                                     @"the bridge creates gateway.json on first start."
+                                size:13 weight:UIFontWeightRegular
+                               color:SRColor(0x444444) mono:NO];
+    self.qrPlaceholder.textAlignment = NSTextAlignmentCenter;
+    self.qrPlaceholder.translatesAutoresizingMaskIntoConstraints = NO;
+    [qrBox addSubview:self.qrPlaceholder];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.qrView.centerXAnchor constraintEqualToAnchor:qrBox.centerXAnchor],
+        [self.qrView.centerYAnchor constraintEqualToAnchor:qrBox.centerYAnchor],
+        [self.qrView.widthAnchor constraintEqualToConstant:220],
+        [self.qrView.heightAnchor constraintEqualToConstant:220],
+        [self.qrPlaceholder.centerXAnchor constraintEqualToAnchor:qrBox.centerXAnchor],
+        [self.qrPlaceholder.centerYAnchor constraintEqualToAnchor:qrBox.centerYAnchor],
+        [self.qrPlaceholder.leadingAnchor constraintGreaterThanOrEqualToAnchor:qrBox.leadingAnchor constant:16],
+        [self.qrPlaceholder.trailingAnchor constraintLessThanOrEqualToAnchor:qrBox.trailingAnchor constant:-16],
+    ]];
+    [pair addArrangedSubview:qrBox];
+
+    self.payloadView = [[UITextView alloc] init];
+    self.payloadView.editable = NO;
+    self.payloadView.selectable = YES;
+    self.payloadView.backgroundColor = SRColor(0x0F1013);
+    self.payloadView.textColor = kMuted();
+    self.payloadView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    self.payloadView.layer.cornerRadius = 10;
+    self.payloadView.text = @"QR payload will appear here (contains the pairing secret — "
+                            @"treat it like a password).";
+    [self.payloadView.heightAnchor constraintEqualToConstant:58].active = YES;
+    [pair addArrangedSubview:self.payloadView];
+    [pair addArrangedSubview:[self button:@"Copy Pairing Payload"
+                                   action:@selector(copyPayloadTapped) accent:NO]];
+
+    // Status
+    UIStackView *status = [self cardWithTitle:@"STATUS"];
+    [self addStatusRow:status key:@"jailbreak" title:@"Jailbreak (/var/jb)"];
+    [self addStatusRow:status key:@"python" title:@"Python 3 (/var/jb/usr/bin/python3)"];
+    [self addStatusRow:status key:@"tweak" title:@"Tweak package (dpkg)"];
+    [self addStatusRow:status key:@"ctrl" title:@"Control socket"];
+    [self addStatusRow:status key:@"audio" title:@"Audio socket"];
+    [self addStatusRow:status key:@"bridge" title:@"Bridge daemon (launchctl)"];
+    [self addStatusRow:status key:@"logfresh" title:@"Bridge log freshness"];
+    [self addStatusRow:status key:@"config" title:@"Config (gateway.json)"];
+    [self addStatusRow:status key:@"bundled" title:@"Bundled gateway files (in this app)"];
+    [self addStatusRow:status key:@"app" title:@"This app"];
+
+    // Logs
+    UIStackView *logs = [self cardWithTitle:@"LOGS"];
+    self.logView = [[UITextView alloc] init];
+    self.logView.editable = NO;
+    self.logView.selectable = YES;
+    self.logView.backgroundColor = SRColor(0x0F1013);
+    self.logView.textColor = SRColor(0xD6DAE2);
+    self.logView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    self.logView.layer.cornerRadius = 10;
+    [self.logView.heightAnchor constraintEqualToConstant:340].active = YES;
+    [logs addArrangedSubview:self.logView];
+
+    [self updateLogView];
+    [self refreshStatus];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    return YES;
+}
+
+- (void)setBusy:(BOOL)busy text:(NSString *)text {
+    _busy = busy;
+    for (UIButton *b in self.actionButtons) b.enabled = !busy;
+    if (busy) [self.spinner startAnimating]; else [self.spinner stopAnimating];
+    if (text.length) self.busyLabel.text = text;
+}
+
+- (void)updateLogView {
+    self.logView.text = [NSString stringWithFormat:
+        @"=== Bridge log tail (%@) ===\n%@\n\n=== Last action: %@ ===\n%@",
+        kBridgeLog, self.bridgeLogTail ?: @"(none)",
+        self.lastActionTitle.length ? self.lastActionTitle : @"(none yet)",
+        self.lastActionOutput ?: @""];
+}
+
+- (void)showAlert:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+        style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Run work on a background queue, show its output, optionally refresh after.
+- (void)performAction:(NSString *)title refreshAfter:(BOOL)refresh
+                 work:(NSString *(^)(void))work {
+    if (self.busy) return;
+    [self.view endEditing:YES];
+    [self setBusy:YES text:[NSString stringWithFormat:@"Working: %@ …", title]];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *output = work() ?: @"(no output)";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.lastActionTitle = title;
+            self.lastActionOutput = output;
+            [self updateLogView];
+            [self setBusy:NO text:[NSString stringWithFormat:@"Done: %@. Output in Logs below.", title]];
+            if (refresh) [self refreshStatus];
+        });
+    });
+}
+
+- (NSString *)bundledGatewayDir {
+    return [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"gateway"];
+}
+
+- (NSArray<NSString *> *)bundledFileNames {
+    return @[@"com.simrelay.iphone7gateway.deb", @"simrelay_bridge.py",
+             @"com.simrelay.bridge.plist", @"install-on-phone.sh"];
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+- (void)installTapped {
+    NSString *dir = [self bundledGatewayDir];
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    for (NSString *name in [self bundledFileNames]) {
+        if (![[NSFileManager defaultManager]
+                fileExistsAtPath:[dir stringByAppendingPathComponent:name]]) {
+            [missing addObject:name];
+        }
+    }
+    if (missing.count) {
+        [self showAlert:@"Bundled files missing"
+                message:[NSString stringWithFormat:
+            @"This IPA was packaged without: %@\n\nExpected under gateway/ in the "
+             "app bundle (CI copies them in). Rebuild the IPA; nothing was changed "
+             "on the phone.", [missing componentsJoinedByString:@", "]]];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Install / Repair Gateway?"
+        message:@"Copies the bundled tweak .deb, bridge and LaunchDaemon to "
+                 "/var/jb/tmp/simrelay-app/, then runs install-on-phone.sh as root. "
+                 "That installs the .deb with dpkg, restarts callservicesd + "
+                 "mediaserverd, and (re)starts the bridge. Do not run during a "
+                 "live call. Python 3 + ElleKit must already be installed from Sileo."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Install / Repair"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self runInstall];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)runInstall {
+    NSString *dir = [self bundledGatewayDir];
+    [self performAction:@"Install / Repair Gateway" refreshAfter:YES work:^NSString *{
+        NSMutableString *script = [NSMutableString string];
+        [script appendFormat:@"mkdir -p %@ || exit 11; ", SRShellQuote(kStageDir)];
+        for (NSString *name in [self bundledFileNames]) {
+            [script appendFormat:@"cp -f %@ %@/ || exit 12; ",
+             SRShellQuote([dir stringByAppendingPathComponent:name]),
+             SRShellQuote(kStageDir)];
+        }
+        [script appendFormat:
+            @"chmod 755 %@/install-on-phone.sh %@/simrelay_bridge.py 2>/dev/null; "
+             "echo '== Staged files:'; ls -l %@; "
+             "echo '== Running installer as root'; "
+             "sh %@/install-on-phone.sh %@/com.simrelay.iphone7gateway.deb; "
+             "code=$?; echo \"[installer exit $code]\"; exit $code",
+            SRShellQuote(kStageDir), SRShellQuote(kStageDir), SRShellQuote(kStageDir),
+            SRShellQuote(kStageDir), SRShellQuote(kStageDir)];
+        NSDictionary *r = SRRunRootShell(script, 300);
+        return [NSString stringWithFormat:@"%@\n[app] exit=%@ personaUsed=%@%@",
+                r[@"output"], r[@"exit"], [r[@"personaUsed"] boolValue] ? @"YES" : @"NO (plain fallback)",
+                [r[@"exit"] intValue] == 0
+                    ? @"\n[app] Installer reported success. Check STATUS + pairing above; "
+                      @"that, not this line, is the proof."
+                    : @"\n[app] Installer did NOT succeed. Read the output above; "
+                      @"nothing is claimed installed."];
+    }];
+}
+
+- (void)bridgeAction:(NSString *)title script:(NSString *)script {
+    [self performAction:title refreshAfter:YES work:^NSString *{
+        NSDictionary *r = SRRunRootShell(script, 60);
+        return [NSString stringWithFormat:@"%@\n[app] exit=%@ personaUsed=%@",
+                r[@"output"], r[@"exit"],
+                [r[@"personaUsed"] boolValue] ? @"YES" : @"NO (plain fallback)"];
+    }];
+}
+
+- (void)startTapped {
+    [self bridgeAction:@"Start Bridge" script:[NSString stringWithFormat:
+        @"if [ ! -f %@ ]; then echo 'ERROR: %@ missing. Run Install / Repair first.'; exit 21; fi; "
+         "echo '== bootstrap (error is fine if already loaded)'; "
+         "launchctl bootstrap system %@ 2>&1; "
+         "echo '== kickstart'; launchctl kickstart -k %@ 2>&1; "
+         "sleep 2; echo '== launchctl print'; launchctl print %@ 2>&1 | head -n 30; "
+         "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* 2>&1; "
+         "echo '== log tail'; tail -n 15 %@ 2>&1",
+        SRShellQuote(kDaemonPlist), kDaemonPlist, SRShellQuote(kDaemonPlist),
+        kDaemonLabel, kDaemonLabel, SRShellQuote(kBridgeLog)]];
+}
+
+- (void)stopTapped {
+    [self bridgeAction:@"Stop Bridge" script:[NSString stringWithFormat:
+        @"echo '== bootout'; launchctl bootout %@ 2>&1; echo \"[bootout exit $?]\"; "
+         "sleep 1; "
+         "if launchctl print %@ >/dev/null 2>&1; then "
+         "echo 'STILL LOADED - stop did not take.'; launchctl print %@ 2>&1 | head -n 20; exit 1; "
+         "else echo 'Bridge daemon unloaded (stopped). It will return on reboot / Start.'; exit 0; fi",
+        kDaemonLabel, kDaemonLabel, kDaemonLabel]];
+}
+
+- (void)restartTapped {
+    [self bridgeAction:@"Restart Bridge" script:[NSString stringWithFormat:
+        @"if [ ! -f %@ ]; then echo 'ERROR: %@ missing. Run Install / Repair first.'; exit 21; fi; "
+         "echo '== bootout'; launchctl bootout %@ 2>&1; sleep 1; "
+         "echo '== bootstrap'; launchctl bootstrap system %@ 2>&1; "
+         "echo '== kickstart'; launchctl kickstart -k %@ 2>&1; "
+         "sleep 2; echo '== launchctl print'; launchctl print %@ 2>&1 | head -n 30; "
+         "echo '== log tail'; tail -n 15 %@ 2>&1",
+        SRShellQuote(kDaemonPlist), kDaemonPlist, kDaemonLabel,
+        SRShellQuote(kDaemonPlist), kDaemonLabel, kDaemonLabel,
+        SRShellQuote(kBridgeLog)]];
+}
+
+- (void)refreshTapped { [self refreshStatus]; }
+
+- (void)pingTapped {
+    [self performAction:@"Socket Ping" refreshAfter:NO work:^NSString *{
+        NSMutableString *out = [NSMutableString stringWithString:
+            @"Note: this briefly displaces the bridge's control connection; "
+             "the bridge reconnects on its own.\n"];
+        __block BOOL gotPong = NO;
+        NSDictionary *r = SRSocketExchange(kCtrlSock, @"{\"cmd\":\"ping\"}", 3.0,
+            ^BOOL(NSDictionary *json, NSString *line) {
+                if ([json[@"event"] isEqualToString:@"pong"]) { gotPong = YES; return YES; }
+                return NO;
+            });
+        if (![r[@"connected"] boolValue]) {
+            [out appendFormat:@"FAIL leg 1 (no socket): %@\n"
+             "The tweak control hook is not listening - tweak not loaded in "
+             "callservicesd, or the phone is not jailbroken. Check STATUS rows.",
+             r[@"error"]];
+            return out;
+        }
+        [out appendString:@"Connected. Lines received:\n"];
+        for (NSString *line in r[@"lines"]) [out appendFormat:@"  %@\n", line];
+        if (gotPong) {
+            [out appendString:@"OK: pong received - control hook alive (detail line "
+                              @"above names TUCallCenter/TUDialRequest/TUHandle/dial selector)."];
+        } else {
+            [out appendString:@"FAIL leg 2 (no pong): connected but no pong in 3s. "
+                              @"A call_status line alone only proves the accept loop; "
+                              @"the ping handler (main queue in callservicesd) did not answer."];
+        }
+        return out;
+    }];
+}
+
+- (void)dialTapped {
+    NSString *number = [self.numberField.text
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"+0123456789*#"];
+    BOOL valid = number.length >= 3 &&
+        [number rangeOfCharacterFromSet:allowed.invertedSet].location == NSNotFound;
+    if (!valid) {
+        [self showAlert:@"Enter a number"
+                message:@"Dial Test needs a number like +923001234567 (digits, +, *, # only). "
+                         "This places a real cellular call from the iPhone 7 SIM."];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Dial test?"
+        message:[NSString stringWithFormat:
+            @"Places a real call to %@ from the iPhone 7 SIM via the tweak socket, "
+             "and listens ~6s for dial_ack / call_status. This briefly displaces "
+             "the bridge's control connection (it reconnects).", number]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Dial"
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            [self runDialTest:number];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)runDialTest:(NSString *)number {
+    [self performAction:@"Dial Test" refreshAfter:NO work:^NSString *{
+        NSMutableString *out = [NSMutableString stringWithFormat:
+            @"Dialing %@ via %@ (listening up to ~6s)…\n", number, kCtrlSock];
+        NSData *reqData = [NSJSONSerialization dataWithJSONObject:
+            @{@"cmd": @"dial", @"number": number} options:0 error:nil];
+        NSString *req = [[NSString alloc] initWithData:reqData encoding:NSUTF8StringEncoding];
+        __block NSDictionary *ack = nil;
+        __block NSDictionary *lastStatus = nil;
+        NSDictionary *r = SRSocketExchange(kCtrlSock, req, 6.0,
+            ^BOOL(NSDictionary *json, NSString *line) {
+                NSString *event = json[@"event"];
+                if ([event isEqualToString:@"dial_ack"]) {
+                    ack = json;
+                    if (![json[@"ok"] boolValue]) return YES; // failing leg named below
+                } else if ([event isEqualToString:@"call_status"]) {
+                    lastStatus = json;
+                    int s = [json[@"status"] intValue];
+                    if (s == 1 || s == 6 || s == 7) return YES; // active/ended/missed
+                }
+                return NO;
+            });
+        if (![r[@"connected"] boolValue]) {
+            [out appendFormat:@"FAIL leg 1 (no socket): %@\n"
+             "Tweak control hook is not listening - tweak not loaded in "
+             "callservicesd, or not jailbroken. No call was placed by this test.",
+             r[@"error"]];
+            return out;
+        }
+        [out appendString:@"Lines received:\n"];
+        for (NSString *line in r[@"lines"]) [out appendFormat:@"  %@\n", line];
+        if (!ack) {
+            [out appendString:@"FAIL leg 2 (no ack): connected, dial sent, but no "
+                              @"dial_ack within ~6s. The hook's command handler did "
+                              @"not answer; whether a call started is unknown - "
+                              @"check the iPhone 7 screen / bridge log."];
+        } else if (![ack[@"ok"] boolValue]) {
+            [out appendFormat:@"FAIL leg 3 (dial_ack ok=false): detail=%@\n"
+             "Note: on failure the hook also tries a tel: URL fallback, so watch "
+             "the iPhone 7 screen before assuming no call started.",
+             ack[@"detail"] ?: @"(no detail)"];
+        } else if (!lastStatus) {
+            [out appendFormat:@"PARTIAL: dial_ack ok=true (detail=%@) but no "
+             @"call_status within ~6s. Dial was accepted; call progress is "
+             @"unproven - check the phone / bridge log.", ack[@"detail"] ?: @""];
+        } else {
+            static NSDictionary *names = nil;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                names = @{@0: @"none/idle", @1: @"active", @2: @"holding",
+                          @3: @"dialing", @4: @"ringing (incoming)",
+                          @6: @"ended", @7: @"missed"};
+            });
+            NSNumber *s = lastStatus[@"status"];
+            [out appendFormat:@"OK: dial_ack ok=true, call_status %@ (%@) number=%@ uuid=%@. "
+             @"Audio is NOT proven by this test - that needs a paired handset call.",
+             s, names[s] ?: @"unknown", lastStatus[@"number"] ?: @"",
+             lastStatus[@"uuid"] ?: @""];
+        }
+        return out;
+    }];
+}
+
+- (void)copyPayloadTapped {
+    if (!self.pairingPayload.length) {
+        [self showAlert:@"No pairing payload yet"
+                message:@"Install / Repair and Start Bridge first, then Refresh. "
+                         "The payload comes from gateway.json."];
+        return;
+    }
+    [UIPasteboard generalPasteboard].string = self.pairingPayload;
+    [self showAlert:@"Copied"
+            message:@"Pairing payload copied (it contains the pairing secret - "
+                     "paste it only into your own SIM Relay client)."];
+}
+
+- (void)copyDiagnosticsTapped {
+    NSMutableString *diag = [NSMutableString stringWithFormat:
+        @"SIM Relay iPhone 7 Gateway app v%@ diagnostics\n"
+         "Generated: %@\nApp uid: %d  Bundle: %@\n\nSTATUS\n",
+        kAppVersion, [NSDate date], (int)getuid(), [NSBundle mainBundle].bundlePath];
+    for (NSDictionary *e in self.statusEntries ?: @[]) {
+        [diag appendFormat:@"- %@: %@\n", e[@"title"], e[@"value"]];
+    }
+    [diag appendFormat:@"\nPAIRING (secret redacted)\nCode: %@\nHost: %@\nRelay: %@\n"
+     "Payload: simrelay://pair?code=%@&host=%@&relay=<redacted-in-diagnostics>&s=<redacted>\n",
+     self.pairingCode ?: @"—", self.pairingHost ?: @"—", self.pairingRelay ?: @"—",
+     self.pairingCode ?: @"", self.pairingHost ?: @""];
+    [diag appendFormat:@"\nLAST ACTION: %@\n%@\n\nBRIDGE LOG TAIL\n%@\n",
+     self.lastActionTitle ?: @"", self.lastActionOutput ?: @"",
+     self.bridgeLogTail ?: @""];
+    [UIPasteboard generalPasteboard].string = diag;
+    [self showAlert:@"Copied"
+            message:@"Diagnostics copied to the clipboard (pairing secret redacted)."];
+}
+
+// ---------------------------------------------------------------------------
+// Status refresh
+// ---------------------------------------------------------------------------
+
+- (NSDictionary *)entry:(NSString *)key title:(NSString *)title
+                  value:(NSString *)value state:(SRState)state {
+    return @{@"key": key, @"title": title, @"value": value ?: @"", @"state": @(state)};
+}
+
+- (NSString *)readTail:(NSString *)path maxBytes:(NSUInteger)maxBytes {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return nil;
+    @try {
+        unsigned long long size = [fh seekToEndOfFile];
+        unsigned long long start = size > maxBytes ? size - maxBytes : 0;
+        [fh seekToFileOffset:start];
+        NSData *data = [fh readDataToEndOfFile];
+        [fh closeFile];
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+            ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+        if (start > 0 && text.length) {
+            NSRange nl = [text rangeOfString:@"\n"];
+            if (nl.location != NSNotFound) text = [text substringFromIndex:nl.location + 1];
+            text = [@"…(truncated)…\n" stringByAppendingString:text];
+        }
+        return text;
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+- (void)refreshStatus {
+    if (self.busy) return;
+    [self setBusy:YES text:@"Refreshing status …"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+
+        // Jailbreak
+        BOOL isDir = NO;
+        BOOL jb = SRPathExists(kJB, &isDir, NULL) && isDir;
+        [entries addObject:[self entry:@"jailbreak" title:@"Jailbreak (/var/jb)"
+            value:jb ? @"/var/jb present (rootless). Re-jailbreak with Dopamine after every reboot."
+                     : @"/var/jb MISSING - jailbreak with Dopamine (rootless) first."
+            state:jb ? SRStateOK : SRStateBad]];
+
+        // Python
+        NSString *py = @"/var/jb/usr/bin/python3";
+        if (access(py.fileSystemRepresentation, X_OK) == 0) {
+            NSDictionary *r = SRSpawnCapture(py, @[@"--version"], NO, 5);
+            NSString *v = [r[@"output"] stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            [entries addObject:[self entry:@"python" title:@"Python 3"
+                value:v.length ? [NSString stringWithFormat:@"%@ (%@)", py, v]
+                               : [NSString stringWithFormat:@"%@ exists; --version probe gave no output (exit %@)",
+                                  py, r[@"exit"]]
+                state:v.length ? SRStateOK : SRStateWarn]];
+        } else {
+            [entries addObject:[self entry:@"python" title:@"Python 3"
+                value:[NSString stringWithFormat:@"%@ MISSING - install 'Python 3' in Sileo.", py]
+                state:SRStateBad]];
+        }
+
+        // Tweak package: dpkg status file first, root dpkg-query fallback.
+        NSString *tweakValue = nil;
+        SRState tweakState = SRStateBad;
+        NSString *statusText = [NSString stringWithContentsOfFile:
+            @"/var/jb/var/lib/dpkg/status" encoding:NSUTF8StringEncoding error:nil];
+        if (statusText.length) {
+            for (NSString *stanza in [statusText componentsSeparatedByString:@"\n\n"]) {
+                if (![stanza containsString:
+                        [NSString stringWithFormat:@"Package: %@\n", kTweakPackage]] &&
+                    ![stanza hasPrefix:[NSString stringWithFormat:@"Package: %@", kTweakPackage]]) {
+                    continue;
+                }
+                NSString *version = @"?", *status = @"?";
+                for (NSString *line in [stanza componentsSeparatedByString:@"\n"]) {
+                    if ([line hasPrefix:@"Version: "]) version = [line substringFromIndex:9];
+                    if ([line hasPrefix:@"Status: "]) status = [line substringFromIndex:8];
+                }
+                BOOL installed = [status containsString:@"installed"] &&
+                                 ![status containsString:@"not-installed"] &&
+                                 ![status containsString:@"deinstall"];
+                tweakValue = [NSString stringWithFormat:@"%@ %@ - dpkg status: %@",
+                              kTweakPackage, version, status];
+                tweakState = installed ? SRStateOK : SRStateWarn;
+                break;
+            }
+            if (!tweakValue) {
+                tweakValue = [NSString stringWithFormat:
+                    @"%@ not in /var/jb/var/lib/dpkg/status - not installed. "
+                     "Run Install / Repair.", kTweakPackage];
+            }
+        } else {
+            NSDictionary *r = SRRunRootShell([NSString stringWithFormat:
+                @"/var/jb/usr/bin/dpkg-query -W -f='${Status} ${Version}\\n' %@ 2>&1; "
+                 "echo \"[dpkg-query exit $?]\"", kTweakPackage], 20);
+            NSString *body = [SRStripRootCheck(r[@"output"])
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            tweakValue = [NSString stringWithFormat:
+                @"dpkg status file unreadable; root dpkg-query said:\n%@", body];
+            tweakState = [body containsString:@"install ok installed"] ? SRStateOK : SRStateWarn;
+        }
+        [entries addObject:[self entry:@"tweak" title:@"Tweak package (dpkg)"
+                                 value:tweakValue state:tweakState]];
+
+        // Sockets
+        for (NSArray *spec in @[@[@"ctrl", @"Control socket", kCtrlSock],
+                                @[@"audio", @"Audio socket", kAudioSock]]) {
+            BOOL sock = NO;
+            BOOL exists = SRPathExists(spec[2], NULL, &sock);
+            [entries addObject:[self entry:spec[0] title:spec[1]
+                value:exists ? [NSString stringWithFormat:@"%@ %@\nmodified %@",
+                                spec[2], sock ? @"(socket)" : @"(exists, NOT a socket!)",
+                                SRAgeString(spec[2])]
+                             : [NSString stringWithFormat:@"%@ missing - tweak not loaded "
+                                @"in %@ yet (install + restart daemons / userspace reboot).",
+                                spec[2],
+                                [spec[0] isEqualToString:@"ctrl"] ? @"callservicesd" : @"mediaserverd"]
+                state:exists && sock ? SRStateOK : SRStateBad]];
+        }
+
+        // Bridge daemon via launchctl (root, plain fallback for reading).
+        NSDictionary *lc = SRRunRootShell([NSString stringWithFormat:
+            @"launchctl print %@ 2>&1 | head -n 25; echo \"[launchctl done]\"",
+            kDaemonLabel], 20);
+        NSString *lcOut = lc[@"output"] ?: @"";
+        BOOL rootDenied = [lc[@"exit"] intValue] == 97;
+        if (rootDenied && access("/bin/launchctl", X_OK) == 0) {
+            NSDictionary *plain = SRSpawnCapture(@"/bin/launchctl",
+                @[@"print", kDaemonLabel], NO, 10);
+            lcOut = [NSString stringWithFormat:
+                @"(root denied for launchctl; read without root instead)\n%@",
+                plain[@"output"] ?: @""];
+        }
+        NSString *lcTrim = [lcOut stringByTrimmingCharactersInSet:
+                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        BOOL daemonLoaded = [lcOut containsString:@"com.simrelay.bridge"] &&
+                            ([lcOut containsString:@"state ="] ||
+                             [lcOut containsString:@"pid ="] ||
+                             [lcOut containsString:@"program ="]);
+        BOOL daemonRunning = [lcOut containsString:@"state = running"] ||
+                             [lcOut containsString:@"pid ="];
+        [entries addObject:[self entry:@"bridge" title:@"Bridge daemon (launchctl)"
+            value:lcTrim.length ? lcTrim
+                                : @"launchctl gave no output - daemon not loaded? Run Install / Repair, then Start Bridge."
+            state:daemonRunning ? SRStateOK : (daemonLoaded ? SRStateWarn : SRStateBad)]];
+
+        // Log freshness + tail (direct read, root tail fallback).
+        BOOL logExists = SRPathExists(kBridgeLog, NULL, NULL);
+        [entries addObject:[self entry:@"logfresh" title:@"Bridge log freshness"
+            value:logExists ? [NSString stringWithFormat:@"%@\nmodified %@\nstdout log %@",
+                               kBridgeLog, SRAgeString(kBridgeLog), SRAgeString(kBridgeOutLog)]
+                            : [NSString stringWithFormat:@"%@ missing - bridge has not run yet "
+                               @"(or cannot write /var/jb/tmp).", kBridgeLog]
+            state:logExists ? SRStateOK : SRStateWarn]];
+        NSString *tail = [self readTail:kBridgeLog maxBytes:32768];
+        if (!tail && logExists) {
+            NSDictionary *r = SRRunRootShell([NSString stringWithFormat:
+                @"tail -n 80 %@ 2>&1", SRShellQuote(kBridgeLog)], 15);
+            tail = SRStripRootCheck(r[@"output"]);
+        }
+        if (tail.length > 12000) {
+            tail = [@"…(truncated)…\n" stringByAppendingString:
+                    [tail substringFromIndex:tail.length - 12000]];
+        }
+
+        // Config + pairing (direct read, root cat fallback; file is mode 600).
+        NSDictionary *config = nil;
+        NSString *configNote = nil;
+        NSData *cfgData = [NSData dataWithContentsOfFile:kConfigPath];
+        if (!cfgData) {
+            NSDictionary *r = SRRunRootShell([NSString stringWithFormat:
+                @"cat %@ 2>&1", SRShellQuote(kConfigPath)], 15);
+            NSString *body = SRStripRootCheck(r[@"output"] ?: @"");
+            NSRange brace = [body rangeOfString:@"{"];
+            if (brace.location != NSNotFound) {
+                cfgData = [[body substringFromIndex:brace.location]
+                           dataUsingEncoding:NSUTF8StringEncoding];
+                configNote = @"read as root (file is mode 600)";
+            } else {
+                configNote = [NSString stringWithFormat:
+                    @"unreadable directly and as root. Root attempt said:\n%@",
+                    [body stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]]];
+            }
+        }
+        if (cfgData) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:cfgData options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) config = parsed;
+        }
+        NSString *code = [config[@"code"] isKindOfClass:[NSString class]] ? config[@"code"] : nil;
+        NSString *secret = [config[@"secret"] isKindOfClass:[NSString class]] ? config[@"secret"] : nil;
+        NSString *relay = [config[@"relay"] isKindOfClass:[NSString class]] ? config[@"relay"] : nil;
+        NSString *host = SRLocalIP();
+        if (config && code.length) {
+            [entries addObject:[self entry:@"config" title:@"Config (gateway.json)"
+                value:[NSString stringWithFormat:@"%@\ncode=%@ relay=%@ secret=%@%@",
+                       kConfigPath, code, relay ?: @"(none)",
+                       secret.length ? @"present (hidden here)" : @"MISSING",
+                       configNote ? [NSString stringWithFormat:@"\n(%@)", configNote] : @""]
+                state:secret.length ? SRStateOK : SRStateWarn]];
+        } else {
+            [entries addObject:[self entry:@"config" title:@"Config (gateway.json)"
+                value:[NSString stringWithFormat:
+                    @"%@ not readable / no code yet. The bridge creates it on first "
+                     "start - Install / Repair, then Start Bridge, then Refresh.%@",
+                    kConfigPath,
+                    configNote ? [NSString stringWithFormat:@"\n%@", configNote] : @""]
+                state:SRStateWarn]];
+        }
+
+        // Bundled files
+        NSMutableString *bundled = [NSMutableString string];
+        BOOL allBundled = YES;
+        for (NSString *name in [self bundledFileNames]) {
+            NSString *p = [[self bundledGatewayDir] stringByAppendingPathComponent:name];
+            struct stat st;
+            if (stat(p.fileSystemRepresentation, &st) == 0) {
+                [bundled appendFormat:@"gateway/%@ (%lld bytes)\n", name, (long long)st.st_size];
+            } else {
+                allBundled = NO;
+                [bundled appendFormat:@"gateway/%@ MISSING from IPA\n", name];
+            }
+        }
+        [entries addObject:[self entry:@"bundled" title:@"Bundled gateway files"
+            value:[bundled stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            state:allBundled ? SRStateOK : SRStateBad]];
+
+        [entries addObject:[self entry:@"app" title:@"This app"
+            value:[NSString stringWithFormat:
+                @"v%@ uid=%d gid=%d bundle=%@\nRoot actions spawn via persona 99 -> uid 0; "
+                 "the [root-check] line in action output proves which uid actually ran.",
+                kAppVersion, (int)getuid(), (int)getgid(), [NSBundle mainBundle].bundlePath]
+            state:SRStateNeutral]];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.statusEntries = entries;
+            for (NSDictionary *e in entries) {
+                UILabel *label = self.rowValues[e[@"key"]];
+                if (!label) continue;
+                label.text = e[@"value"];
+                switch ((SRState)[e[@"state"] integerValue]) {
+                    case SRStateOK: label.textColor = kText(); break;
+                    case SRStateWarn: label.textColor = kWarn(); break;
+                    case SRStateBad: label.textColor = kBad(); break;
+                    default: label.textColor = kMuted(); break;
+                }
+            }
+            self.bridgeLogTail = tail.length ? tail : @"(bridge log empty or unreadable)";
+            [self updatePairingWithCode:code secret:secret relay:relay host:host];
+            [self updateLogView];
+            [self setBusy:NO text:@"Ready. Status refreshed."];
+        });
+    });
+}
+
+- (void)updatePairingWithCode:(NSString *)code secret:(NSString *)secret
+                        relay:(NSString *)relay host:(NSString *)host {
+    self.pairingCode = code;
+    self.pairingHost = host;
+    self.pairingRelay = relay;
+    self.pairCodeLabel.text = [NSString stringWithFormat:@"Code: %@", code ?: @"—"];
+    self.pairHostLabel.text = [NSString stringWithFormat:@"Host (en0): %@",
+                               host ?: @"no Wi-Fi IP found"];
+    self.pairRelayLabel.text = [NSString stringWithFormat:@"Relay: %@", relay ?: @"—"];
+    if (code.length && secret.length) {
+        NSMutableCharacterSet *allowed = [NSMutableCharacterSet alphanumericCharacterSet];
+        [allowed addCharactersInString:@"-._~"];
+        NSString *relayEnc = [(relay ?: @"")
+            stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+        self.pairingPayload = [NSString stringWithFormat:
+            @"simrelay://pair?code=%@&host=%@&relay=%@&s=%@",
+            code, host ?: @"", relayEnc ?: @"", secret];
+        self.payloadView.text = self.pairingPayload;
+        self.qrView.image = SRQRImage(self.pairingPayload, 660);
+        self.qrPlaceholder.hidden = self.qrView.image != nil;
+        if (!self.qrView.image) {
+            self.qrPlaceholder.text = @"QR generation failed - use the payload text below.";
+            self.qrPlaceholder.hidden = NO;
+        }
+    } else {
+        self.pairingPayload = nil;
+        self.qrView.image = nil;
+        self.qrPlaceholder.hidden = NO;
+        self.payloadView.text = @"QR payload will appear here once gateway.json exists "
+                                @"(Install / Repair, then Start Bridge, then Refresh).";
+    }
+}
+
+@end
+
+// ---------------------------------------------------------------------------
+// App entry
+// ---------------------------------------------------------------------------
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)application
+    didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    self.window.backgroundColor = kBG();
+    self.window.rootViewController = [[GatewayViewController alloc] init];
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+    }
+}

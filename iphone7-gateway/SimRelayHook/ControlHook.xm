@@ -4,7 +4,9 @@
 //   Commands IN : {"cmd":"dial","number":"+92..."}
 //                 {"cmd":"answer"} {"cmd":"reject"} {"cmd":"hangup"}
 //                 {"cmd":"dtmf","digit":"5"} {"cmd":"status"}
-//   Events OUT  : {"event":"call_status","uuid":"...","status":N,
+//   Events OUT  : {"event":"pong","detail":"..."} for {"cmd":"ping"}
+//                 {"event":"dial_ack","ok":true/false,"detail":"..."}
+//                 {"event":"call_status","uuid":"...","status":N,
 //                  "number":"...","name":"..."}
 //   status codes: 1 active, 2 holding, 3 dialing, 4 incoming ringing,
 //                 6 ended, 7 missed. (5 is unused; the bridge maps 2/5
@@ -134,6 +136,11 @@ static void sr_emit_status(int status, NSString *uuid, NSString *number, NSStrin
     sr_send_line([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
 }
 
+static void sr_emit_event(NSDictionary *o) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+    if (json) sr_send_line([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+}
+
 static void sr_send_status_now(NSString *why) {
     id call = nil;
     @try { call = [sr_call_center() valueForKey:@"currentCall"]; } @catch (NSException *e) { }
@@ -180,34 +187,95 @@ static NSArray *sr_all_calls(void) {
     return @[];
 }
 
-static BOOL sr_dial(NSString *number) {
-    if (number.length == 0) return NO;
+// Properly-typed invocation helpers: performSelector:withObject: cannot
+// pass an NSInteger, which is how the old TUHandle construction broke.
+static id sr_invoke_id(id target, SEL sel, void *a1, void *a2, int nargs) {
+    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+    if (!sig) return nil;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = target; inv.selector = sel;
+    if (nargs >= 1) [inv setArgument:a1 atIndex:2];
+    if (nargs >= 2) [inv setArgument:a2 atIndex:3];
+    [inv invoke];
+    const char *rt = sig.methodReturnType;
+    if (rt[0] == '@' || rt[0] == '#') {
+        __unsafe_unretained id ret = nil;
+        [inv getReturnValue:&ret];
+        return ret;
+    }
+    return nil;
+}
+
+static BOOL sr_dial(NSString *number, NSString **detailOut) {
+    NSMutableString *detail = [NSMutableString string];
+    if (number.length == 0) { *detailOut = @"empty number"; return NO; }
     id center = sr_call_center();
     Class reqCls = NSClassFromString(@"TUDialRequest");
     Class handleCls = NSClassFromString(@"TUHandle");
-    if (!center || !reqCls || !handleCls) return NO;
+    if (!center) { *detailOut = @"TUCallCenter sharedInstance nil (class/selector missing in callservicesd)"; return NO; }
+    if (!reqCls) { *detailOut = @"TUDialRequest class missing"; return NO; }
+    if (!handleCls) { *detailOut = @"TUHandle class missing"; return NO; }
     @try {
-        id handle = [[handleCls alloc] performSelector:@selector(initWithType:value:)
-                                          withObject:(__bridge id)(void *)(intptr_t)2
-                                          withObject:number];
-        // TUDialRequest has no public initializer we can call directly;
-        // alloc/init then set the handle and suppress the call prompt.
-        id req = [[reqCls alloc] init];
-        if (!req) return NO;
-        [req setValue:handle forKey:@"handle"];
-        [req setValue:@(NO) forKey:@"showUIPrompt"];
+        // TUHandleType: 1 normal, 2 phone number, 3 email (iOS 15).
+        id handle = nil;
+        SEL hSel = NSSelectorFromString(@"initWithType:value:");
+        if ([handleCls instancesRespondToSelector:hSel]) {
+            NSInteger type = 2;
+            NSString *val = number;
+            handle = sr_invoke_id([handleCls alloc], hSel, &type, &val, 2);
+            [detail appendFormat:@"TUHandle initWithType:value: -> %@; ", handle ? @"ok" : @"nil"];
+        } else {
+            [detail appendString:@"TUHandle initWithType:value: missing; "];
+        }
+        if (!handle) { *detailOut = detail; return NO; }
+
+        // Probe TUDialRequest constructors in order of likelihood.
+        id req = nil;
+        SEL r1 = NSSelectorFromString(@"initWithHandle:");
+        SEL r2 = NSSelectorFromString(@"dialRequestWithHandle:");
+        if ([reqCls instancesRespondToSelector:r1]) {
+            req = sr_invoke_id([reqCls alloc], r1, &handle, NULL, 1);
+            [detail appendFormat:@"TUDialRequest initWithHandle: -> %@; ", req ? @"ok" : @"nil"];
+        }
+        if (!req && [reqCls respondsToSelector:r2]) {
+            req = sr_invoke_id(reqCls, r2, &handle, NULL, 1);
+            [detail appendFormat:@"dialRequestWithHandle: -> %@; ", req ? @"ok" : @"nil"];
+        }
+        if (!req) {
+            req = [[reqCls alloc] init];
+            [detail appendFormat:@"alloc/init -> %@; ", req ? @"ok" : @"nil"];
+            if (req) {
+                @try { [req setValue:handle forKey:@"handle"]; [detail appendString:@"set handle ok; "]; }
+                @catch (NSException *e) { [detail appendFormat:@"set handle threw %@: %@; ", e.name, e.reason]; }
+            }
+        }
+        if (!req) { *detailOut = detail; return NO; }
+        @try { [req setValue:@(NO) forKey:@"showUIPrompt"]; }
+        @catch (NSException *e) { [detail appendFormat:@"showUIPrompt threw %@; ", e.name]; }
+
         SEL dialSel = NSSelectorFromString(@"dialWithRequest:error:");
-        if (![center respondsToSelector:dialSel]) return NO;
+        if (![center respondsToSelector:dialSel]) {
+            [detail appendString:@"TUCallCenter dialWithRequest:error: missing"];
+            *detailOut = detail; return NO;
+        }
         NSMethodSignature *sig = [center methodSignatureForSelector:dialSel];
         NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-        inv.target = center;
-        inv.selector = dialSel;
-        id nullErr = nil;
+        inv.target = center; inv.selector = dialSel;
+        NSError *err = nil;
         [inv setArgument:&req atIndex:2];
-        [inv setArgument:&nullErr atIndex:3];
+        [inv setArgument:&err atIndex:3];
         [inv invoke];
-        return YES;
+        const char *rt = sig.methodReturnType;
+        BOOL ok = YES;
+        if (rt[0] == 'B' || rt[0] == 'c') { BOOL r = NO; [inv getReturnValue:&r]; ok = r; }
+        else if (rt[0] == '@') { __unsafe_unretained id r = nil; [inv getReturnValue:&r]; ok = (r != nil); [detail appendFormat:@"returned %@; ", r ?: @"nil"]; }
+        if (err) { ok = NO; [detail appendFormat:@"NSError %@ %ld %@; ", err.domain, (long)err.code, err.localizedDescription]; }
+        [detail appendFormat:@"dialWithRequest:error: ok=%@", ok ? @"YES" : @"NO"];
+        *detailOut = detail;
+        return ok;
     } @catch (NSException *e) {
+        [detail appendFormat:@"exception %@: %@", e.name, e.reason];
+        *detailOut = detail;
         return NO;
     }
 }
@@ -219,10 +287,24 @@ static void sr_handle_command(NSString *line) {
     NSString *cmd = o[@"cmd"];
     if (![cmd isKindOfClass:[NSString class]]) return;
 
-    if ([cmd isEqualToString:@"dial"]) {
+    if ([cmd isEqualToString:@"ping"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id center = sr_call_center();
+            sr_emit_event(@{ @"event": @"pong",
+                @"detail": [NSString stringWithFormat:@"ctrl hook alive; TUCallCenter=%@ TUDialRequest=%@ TUHandle=%@ dialSel=%@",
+                    center ? @"ok" : @"nil",
+                    NSClassFromString(@"TUDialRequest") ? @"ok" : @"missing",
+                    NSClassFromString(@"TUHandle") ? @"ok" : @"missing",
+                    (center && [center respondsToSelector:NSSelectorFromString(@"dialWithRequest:error:")]) ? @"ok" : @"missing"] });
+        });
+    } else if ([cmd isEqualToString:@"dial"]) {
         NSString *number = [o[@"number"] description] ?: @"";
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!sr_dial(number)) {
+            NSString *detail = @"";
+            BOOL dialOk = sr_dial(number, &detail);
+            sr_emit_event(@{ @"event": @"dial_ack", @"ok": @(dialOk),
+                             @"number": number, @"detail": detail ?: @"" });
+            if (!dialOk) {
                 // Best effort: the coretelephony URL scheme also starts a
                 // cellular call from the system's own dialer.
                 NSURL *url = [NSURL URLWithString:

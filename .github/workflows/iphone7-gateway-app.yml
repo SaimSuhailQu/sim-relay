@@ -1,0 +1,170 @@
+name: Build iPhone 7 gateway app (TrollStore IPA)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'iphone7-gateway/GatewayApp/**'
+      - 'iphone7-gateway/SimRelayHook/**'
+      - 'iphone7-gateway/bridge/**'
+      - 'iphone7-gateway/scripts/install-on-phone.sh'
+      - '.github/workflows/iphone7-gateway-app.yml'
+  pull_request:
+    paths:
+      - 'iphone7-gateway/GatewayApp/**'
+      - 'iphone7-gateway/SimRelayHook/**'
+      - 'iphone7-gateway/bridge/**'
+      - 'iphone7-gateway/scripts/install-on-phone.sh'
+      - '.github/workflows/iphone7-gateway-app.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iphone7-gateway-app-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gateway-app:
+    name: Build tweak .deb + TrollStore IPA
+    runs-on: macos-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      APP_NAME: SimRelayGateway
+      IPA_NAME: SimRelayGateway-0.1.0.ipa
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          ref: master
+          submodules: recursive
+          path: theos
+
+      - name: Checkout iOS 15.6 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: theos/sdks
+          ref: master
+          sparse-checkout: iPhoneOS15.6.sdk
+          path: theos/sdks
+
+      - name: Install build tools
+        run: brew install make ldid xz
+
+      - name: Build rootless tweak package (.deb)
+        id: deb
+        working-directory: iphone7-gateway/SimRelayHook
+        shell: bash
+        run: |
+          set -o pipefail
+          gmake clean package FINALPACKAGE=1 2>&1 | tee "$RUNNER_TEMP/deb-build.log"
+          ls -l packages
+
+      - name: Show .deb build errors
+        if: failure() && steps.deb.outcome == 'failure'
+        shell: bash
+        run: |
+          ERR=$(grep -E "error:|Undefined symbols|ld: |Error [0-9]" "$RUNNER_TEMP/deb-build.log" 2>/dev/null | head -n 8 | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          if [ -z "$ERR" ]; then
+            ERR=$(tail -n 8 "$RUNNER_TEMP/deb-build.log" 2>/dev/null | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          fi
+          echo "::error title=Tweak .deb build failed::$ERR"
+          exit 1
+
+      - name: Compile GatewayApp and assemble IPA
+        id: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "iPhoneOS SDK: $SDK"
+          APP="build/Payload/${APP_NAME}.app"
+          mkdir -p "$APP/gateway"
+
+          # Compile the single-file UIKit app (arm64, iOS 15+).
+          clang -target arm64-apple-ios15.0 -arch arm64 \
+            -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter \
+            iphone7-gateway/GatewayApp/main.m \
+            -o "$APP/GatewayApp" \
+            -framework UIKit -framework Foundation \
+            -framework CoreImage -framework CoreGraphics \
+            2>&1 | tee "$RUNNER_TEMP/app-build.log"
+
+          cp iphone7-gateway/GatewayApp/Info.plist "$APP/Info.plist"
+          if [ -f icon.png ]; then
+            cp icon.png "$APP/AppIcon60x60@2x.png"
+            cp icon.png "$APP/AppIcon60x60@3x.png"
+          fi
+
+          # Bundle the gateway payload the app installs from. The .deb is
+          # renamed to the fixed name the app expects.
+          DEB="$(ls iphone7-gateway/SimRelayHook/packages/*.deb | head -n 1)"
+          echo "Bundling tweak package: $DEB"
+          cp "$DEB" "$APP/gateway/com.simrelay.iphone7gateway.deb"
+          cp iphone7-gateway/bridge/simrelay_bridge.py "$APP/gateway/"
+          cp iphone7-gateway/bridge/com.simrelay.bridge.plist "$APP/gateway/"
+          cp iphone7-gateway/scripts/install-on-phone.sh "$APP/gateway/"
+          chmod +x "$APP/GatewayApp" \
+                   "$APP/gateway/install-on-phone.sh" \
+                   "$APP/gateway/simrelay_bridge.py"
+
+          # Fake-sign with TrollStore entitlements (platform app, no
+          # sandbox/container, persona management for root spawn).
+          ldid -Siphone7-gateway/GatewayApp/entitlements.plist "$APP/GatewayApp"
+          echo "== Entitlements in signed binary:"
+          ldid -e "$APP/GatewayApp" || true
+          echo "== Binary:"
+          file "$APP/GatewayApp"
+          otool -L "$APP/GatewayApp" | head -n 20
+
+          # Package the IPA (Payload/*.app zipped at the root).
+          (cd build && zip -r "../${IPA_NAME}" Payload)
+          echo "== IPA contents:"
+          unzip -l "${IPA_NAME}"
+          shasum -a 256 "${IPA_NAME}"
+          ls -lh "${IPA_NAME}"
+
+      - name: Show app build errors
+        if: failure() && steps.app.outcome == 'failure'
+        shell: bash
+        run: |
+          ERR=$(grep -E "error:|Undefined symbols|ld: |clang: error" "$RUNNER_TEMP/app-build.log" 2>/dev/null | head -n 8 | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          if [ -z "$ERR" ]; then
+            ERR=$(tail -n 8 "$RUNNER_TEMP/app-build.log" 2>/dev/null | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          fi
+          echo "::error title=Gateway app build failed::$ERR"
+          exit 1
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: simrelay-iphone7-gateway-app-ipa
+          path: SimRelayGateway-0.1.0.ipa
+          if-no-files-found: error
+
+      - name: Publish release asset
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: iphone7-gateway-app-v0.1.0
+          name: iPhone 7 gateway app v0.1.0 (TrollStore IPA)
+          body: |
+            SIM Relay iPhone 7 gateway control app for iOS 15 (rootless
+            Dopamine + TrollStore).
+
+            The IPA bundles the tweak .deb, the Python bridge, the
+            LaunchDaemon plist and the on-phone installer. Install it with
+            TrollStore, open **SIM Relay GW**, tap **Install / Repair
+            Gateway**, then pair with the QR it shows. ElleKit and Python 3
+            must already be installed from Sileo.
+
+            Note: built by CI but not yet run on a real iPhone 7. If root
+            is denied, the app says so instead of faking success.
+          files: SimRelayGateway-0.1.0.ipa
+          make_latest: false

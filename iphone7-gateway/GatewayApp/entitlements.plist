@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- TrollStore / ldid entitlements for the SIM Relay iPhone 7 gateway app.
+     Signed in CI with: ldid -Sentitlements.plist GatewayApp
+     platform-application + no-sandbox + no-container let the app read
+     /var/jb paths and the tweak sockets; persona-mgmt is what allows the
+     posix_spawn persona override to uid 0 for root install/launchctl work.
+     If root is still denied on device, the app reports it (exit 97) instead
+     of faking success — check these entitlements survived signing first. -->
+<plist version="1.0">
+<dict>
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+	<key>com.apple.private.security.no-container</key>
+	<true/>
+	<key>com.apple.private.security.persona-mgmt</key>
+	<true/>
+	<key>com.apple.private.security.system-application</key>
+	<true/>
+	<key>com.apple.private.skip-library-validation</key>
+	<true/>
+	<key>get-task-allow</key>
+	<true/>
+</dict>
+</plist>
