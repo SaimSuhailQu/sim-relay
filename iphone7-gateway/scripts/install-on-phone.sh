@@ -43,6 +43,11 @@ chmod 700 "$JB/etc/simrelay" 2>/dev/null || true
 install -m 755 "$DIR/simrelay_bridge.py" "$JB/usr/local/bin/simrelay_bridge.py"
 install -m 644 "$DIR/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist"
 
+echo "== Helper daemon"
+launchctl bootout system/com.simrelay.helper 2>/dev/null || true
+launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
+launchctl kickstart -k system/com.simrelay.helper 2>/dev/null || true
+
 echo "== Reloading tweak daemons"
 killall -9 callservicesd mediaserverd 2>/dev/null || true
 
@@ -58,5 +63,7 @@ echo "--- config: $JB/etc/simrelay/gateway.json"
 cat "$JB/etc/simrelay/gateway.json" 2>/dev/null || echo "(config not created yet)"
 echo "--- log: $JB/tmp/simrelay_bridge.log"
 tail -n 15 "$JB/tmp/simrelay_bridge.log" 2>/dev/null || true
+echo "--- hook log"
+tail -n 20 "$JB/tmp/simrelay_hook.log" 2>/dev/null || true
 echo
 echo "Done. Pair with the 'QR payload' line above (and read $JB/etc/simrelay/gateway.json)."

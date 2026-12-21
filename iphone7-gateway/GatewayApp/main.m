@@ -50,8 +50,10 @@ static NSString *const kBridgeOutLog = @"/var/jb/tmp/simrelay_bridge.out.log";
 static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist";
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
+static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.4.0/com.simrelay.iphone7gateway_0.4.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.1.0";
+static NSString *const kAppVersion = @"0.2.0";
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -392,7 +394,7 @@ static NSDictionary *SRSocketExchange(NSString *path, NSString *jsonLine,
             if ([parsed isKindOfClass:[NSDictionary class]]) json = parsed;
             if (stop && stop(json, line)) { done = YES; break; }
         }
-        if (pending.length > 65536) [pending setLength:0];
+        if (pending.length > 1048576) [pending setLength:0]; // helper status line can be large
     }
     close(fd);
     return @{@"connected": @YES, @"lines": lines, @"error": @""};
@@ -422,6 +424,39 @@ static UIColor *kAccent(void)  { return SRColor(0x8FB8FF); }
 static UIColor *kGood(void)    { return SRColor(0x4ADE80); }
 static UIColor *kWarn(void)    { return SRColor(0xFACC15); }
 static UIColor *kBad(void)     { return SRColor(0xF87171); }
+
+
+// Root helper daemon client. Persona spawn is denied on device
+// (2026-12-22 screenshot: Operation not permitted, uid 501), so root work
+// goes to simrelay-helper (LaunchDaemon in the .deb, uid 0).
+static NSDictionary *SRHelperRequest(NSDictionary *req, NSTimeInterval seconds) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
+    if (!json) return nil;
+    NSString *line = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    __block NSDictionary *resp = nil;
+    NSDictionary *r = SRSocketExchange(kHelperSock, line, seconds,
+        ^BOOL(NSDictionary *j, NSString *l) {
+            if (j[@"ok"] != nil) { resp = j; return YES; }
+            return NO;
+        });
+    if (![r[@"connected"] boolValue] || !resp) return nil;
+    return resp;
+}
+static NSString *SRHelperMissingText(void) {
+    return [NSString stringWithFormat:
+        @"Root helper not reachable (%@ missing/refused).\n\n"
+         "ONE-TIME, no laptop: install the new .deb once - it contains the "
+         "helper daemon + fixed tweak filter.\n"
+         "1. Download in Safari on iPhone 7:\n%@\n"
+         "2. Open it with Filza (or Sileo) -> Install. ElleKit + Python 3 "
+         "must be in Sileo first.\n"
+         "3. Userspace reboot / re-jailbreak in Dopamine if asked.\n"
+         "4. Reopen this app -> Refresh. Helper row must say alive; after "
+         "that Install/Repair, Start/Stop, config and logs all work from "
+         "this app with no terminal.\n\n"
+         "Persona-spawn root was proven denied on this phone, so the app "
+         "no longer pretends that route works.", kHelperSock, kDebURL];
+}
 
 typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStateNeutral };
 
@@ -574,8 +609,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     // Honest-status banner
     UIStackView *warn = [self cardWithTitle:nil];
     [warn addArrangedSubview:[self label:
-        @"Not device-proven yet. Root actions use a persona-override spawn; "
-         "if root is denied this app says so and does not fake success. "
+        @"Not device-proven yet. Root actions go through the simrelay-helper "
+         "daemon in the .deb (persona spawn was denied on device). If the "
+         "helper is missing, Install shows the one-time .deb steps. "
          "Install/Repair restarts callservicesd + mediaserverd (installer does) — "
          "do not run it during a live call."
         size:13 weight:UIFontWeightRegular color:kWarn() mono:NO]];
@@ -694,6 +730,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self addStatusRow:status key:@"tweak" title:@"Tweak package (dpkg)"];
     [self addStatusRow:status key:@"ctrl" title:@"Control socket"];
     [self addStatusRow:status key:@"audio" title:@"Audio socket"];
+    [self addStatusRow:status key:@"helper" title:@"Root helper daemon"];
     [self addStatusRow:status key:@"bridge" title:@"Bridge daemon (launchctl)"];
     [self addStatusRow:status key:@"logfresh" title:@"Bridge log freshness"];
     [self addStatusRow:status key:@"config" title:@"Config (gateway.json)"];
@@ -794,8 +831,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"Install / Repair Gateway?"
-        message:@"Copies the bundled tweak .deb, bridge and LaunchDaemon to "
-                 "/var/jb/tmp/simrelay-app/, then runs install-on-phone.sh as root. "
+        message:@"Asks the root helper daemon to install the bundled tweak "
+                 ".deb, bridge and LaunchDaemon. If helper is not installed yet, "
+                 "you get one-time .deb steps (Filza/Sileo, no laptop). "
                  "That installs the .deb with dpkg, restarts callservicesd + "
                  "mediaserverd, and (re)starts the bridge. Do not run during a "
                  "live call. Python 3 + ElleKit must already be installed from Sileo."
@@ -812,76 +850,33 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)runInstall {
     NSString *dir = [self bundledGatewayDir];
     [self performAction:@"Install / Repair Gateway" refreshAfter:YES work:^NSString *{
-        NSMutableString *script = [NSMutableString string];
-        [script appendFormat:@"mkdir -p %@ || exit 11; ", SRShellQuote(kStageDir)];
-        for (NSString *name in [self bundledFileNames]) {
-            [script appendFormat:@"cp -f %@ %@/ || exit 12; ",
-             SRShellQuote([dir stringByAppendingPathComponent:name]),
-             SRShellQuote(kStageDir)];
-        }
-        [script appendFormat:
-            @"chmod 755 %@/install-on-phone.sh %@/simrelay_bridge.py 2>/dev/null; "
-             "echo '== Staged files:'; ls -l %@; "
-             "echo '== Running installer as root'; "
-             "sh %@/install-on-phone.sh %@/com.simrelay.iphone7gateway.deb; "
-             "code=$?; echo \"[installer exit $code]\"; exit $code",
-            SRShellQuote(kStageDir), SRShellQuote(kStageDir), SRShellQuote(kStageDir),
-            SRShellQuote(kStageDir), SRShellQuote(kStageDir)];
-        NSDictionary *r = SRRunRootShell(script, 300);
-        return [NSString stringWithFormat:@"%@\n[app] exit=%@ personaUsed=%@%@",
-                r[@"output"], r[@"exit"], [r[@"personaUsed"] boolValue] ? @"YES" : @"NO (plain fallback)",
-                [r[@"exit"] intValue] == 0
-                    ? @"\n[app] Installer reported success. Check STATUS + pairing above; "
-                      @"that, not this line, is the proof."
-                    : @"\n[app] Installer did NOT succeed. Read the output above; "
-                      @"nothing is claimed installed."];
+        NSDictionary *r = SRHelperRequest(@{
+            @"cmd": @"install_repair",
+            @"deb": [dir stringByAppendingPathComponent:@"com.simrelay.iphone7gateway.deb"],
+            @"bridge": [dir stringByAppendingPathComponent:@"simrelay_bridge.py"],
+            @"plist": [dir stringByAppendingPathComponent:@"com.simrelay.bridge.plist"],
+            @"script": [dir stringByAppendingPathComponent:@"install-on-phone.sh"],
+        }, 300);
+        if (!r) return SRHelperMissingText();
+        return [NSString stringWithFormat:@"%@\n[app] helper ok=%@%@",
+                r[@"output"] ?: @"", [r[@"ok"] boolValue] ? @"YES" : @"NO",
+                [r[@"ok"] boolValue]
+                    ? @"\n[app] Installer reported success via helper. STATUS + pairing are the proof."
+                    : @"\n[app] Installer did NOT succeed. Nothing claimed installed."];
     }];
 }
 
-- (void)bridgeAction:(NSString *)title script:(NSString *)script {
+- (void)bridgeHelperAction:(NSString *)title cmd:(NSString *)cmd {
     [self performAction:title refreshAfter:YES work:^NSString *{
-        NSDictionary *r = SRRunRootShell(script, 60);
-        return [NSString stringWithFormat:@"%@\n[app] exit=%@ personaUsed=%@",
-                r[@"output"], r[@"exit"],
-                [r[@"personaUsed"] boolValue] ? @"YES" : @"NO (plain fallback)"];
+        NSDictionary *r = SRHelperRequest(@{@"cmd": cmd}, 90);
+        if (!r) return SRHelperMissingText();
+        return [NSString stringWithFormat:@"%@\n[app] helper ok=%@",
+                r[@"output"] ?: @"", [r[@"ok"] boolValue] ? @"YES" : @"NO"];
     }];
 }
-
-- (void)startTapped {
-    [self bridgeAction:@"Start Bridge" script:[NSString stringWithFormat:
-        @"if [ ! -f %@ ]; then echo 'ERROR: %@ missing. Run Install / Repair first.'; exit 21; fi; "
-         "echo '== bootstrap (error is fine if already loaded)'; "
-         "launchctl bootstrap system %@ 2>&1; "
-         "echo '== kickstart'; launchctl kickstart -k %@ 2>&1; "
-         "sleep 2; echo '== launchctl print'; launchctl print %@ 2>&1 | head -n 30; "
-         "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* 2>&1; "
-         "echo '== log tail'; tail -n 15 %@ 2>&1",
-        SRShellQuote(kDaemonPlist), kDaemonPlist, SRShellQuote(kDaemonPlist),
-        kDaemonLabel, kDaemonLabel, SRShellQuote(kBridgeLog)]];
-}
-
-- (void)stopTapped {
-    [self bridgeAction:@"Stop Bridge" script:[NSString stringWithFormat:
-        @"echo '== bootout'; launchctl bootout %@ 2>&1; echo \"[bootout exit $?]\"; "
-         "sleep 1; "
-         "if launchctl print %@ >/dev/null 2>&1; then "
-         "echo 'STILL LOADED - stop did not take.'; launchctl print %@ 2>&1 | head -n 20; exit 1; "
-         "else echo 'Bridge daemon unloaded (stopped). It will return on reboot / Start.'; exit 0; fi",
-        kDaemonLabel, kDaemonLabel, kDaemonLabel]];
-}
-
-- (void)restartTapped {
-    [self bridgeAction:@"Restart Bridge" script:[NSString stringWithFormat:
-        @"if [ ! -f %@ ]; then echo 'ERROR: %@ missing. Run Install / Repair first.'; exit 21; fi; "
-         "echo '== bootout'; launchctl bootout %@ 2>&1; sleep 1; "
-         "echo '== bootstrap'; launchctl bootstrap system %@ 2>&1; "
-         "echo '== kickstart'; launchctl kickstart -k %@ 2>&1; "
-         "sleep 2; echo '== launchctl print'; launchctl print %@ 2>&1 | head -n 30; "
-         "echo '== log tail'; tail -n 15 %@ 2>&1",
-        SRShellQuote(kDaemonPlist), kDaemonPlist, kDaemonLabel,
-        SRShellQuote(kDaemonPlist), kDaemonLabel, kDaemonLabel,
-        SRShellQuote(kBridgeLog)]];
-}
+- (void)startTapped { [self bridgeHelperAction:@"Start Bridge" cmd:@"start_bridge"]; }
+- (void)stopTapped { [self bridgeHelperAction:@"Stop Bridge" cmd:@"stop_bridge"]; }
+- (void)restartTapped { [self bridgeHelperAction:@"Restart Bridge" cmd:@"restart_bridge"]; }
 
 - (void)refreshTapped { [self refreshStatus]; }
 
@@ -1077,6 +1072,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self setBusy:YES text:@"Refreshing status …"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        // Root helper: one status call covers launchctl, hook log, config.
+        NSDictionary *helper = SRHelperRequest(@{@"cmd": @"status"}, 30);
+        NSString *helperOut = [helper[@"output"] isKindOfClass:[NSString class]]
+            ? helper[@"output"] : nil;
 
         // Jailbreak
         BOOL isDir = NO;
@@ -1133,15 +1132,15 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                     @"%@ not in /var/jb/var/lib/dpkg/status - not installed. "
                      "Run Install / Repair.", kTweakPackage];
             }
-        } else {
-            NSDictionary *r = SRRunRootShell([NSString stringWithFormat:
-                @"/var/jb/usr/bin/dpkg-query -W -f='${Status} ${Version}\\n' %@ 2>&1; "
-                 "echo \"[dpkg-query exit $?]\"", kTweakPackage], 20);
-            NSString *body = [SRStripRootCheck(r[@"output"])
-                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        } else if (helperOut) {
             tweakValue = [NSString stringWithFormat:
-                @"dpkg status file unreadable; root dpkg-query said:\n%@", body];
-            tweakState = [body containsString:@"install ok installed"] ? SRStateOK : SRStateWarn;
+                @"dpkg status file unreadable; helper said:\n%@", helperOut];
+            tweakState = [helperOut containsString:@"install ok installed"]
+                ? SRStateOK : SRStateWarn;
+        } else {
+            tweakValue = @"dpkg status unreadable and helper not reachable - "
+                          "install the .deb once via Filza/Sileo (helper row).";
+            tweakState = SRStateWarn;
         }
         [entries addObject:[self entry:@"tweak" title:@"Tweak package (dpkg)"
                                  value:tweakValue state:tweakState]];
@@ -1162,30 +1161,44 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 state:exists && sock ? SRStateOK : SRStateBad]];
         }
 
-        // Bridge daemon via launchctl (root, plain fallback for reading).
-        NSDictionary *lc = SRRunRootShell([NSString stringWithFormat:
-            @"launchctl print %@ 2>&1 | head -n 25; echo \"[launchctl done]\"",
-            kDaemonLabel], 20);
-        NSString *lcOut = lc[@"output"] ?: @"";
-        BOOL rootDenied = [lc[@"exit"] intValue] == 97;
-        if (rootDenied && access("/bin/launchctl", X_OK) == 0) {
-            NSDictionary *plain = SRSpawnCapture(@"/bin/launchctl",
-                @[@"print", kDaemonLabel], NO, 10);
-            lcOut = [NSString stringWithFormat:
-                @"(root denied for launchctl; read without root instead)\n%@",
-                plain[@"output"] ?: @""];
+        // Helper + bridge via helper daemon (persona route proven denied).
+        [entries addObject:[self entry:@"helper" title:@"Root helper daemon"
+            value:helper ? [NSString stringWithFormat:@"alive via %@\n%@",
+                            kHelperSock,
+                            [helperOut componentsSeparatedByString:@"\n"].firstObject ?: @""]
+                         : SRHelperMissingText()
+            state:helper ? SRStateOK : SRStateBad]];
+        BOOL daemonRunning = helperOut &&
+            ([helperOut containsString:@"state = running"] ||
+             [helperOut containsString:@"pid ="]);
+        BOOL daemonLoaded = helperOut &&
+            [helperOut containsString:@"== bridge launchctl"] &&
+            ![helperOut containsString:@"Could not find service"];
+        NSString *bridgeValue = @"helper not reachable - bridge state unknown. "
+                                 "Install the .deb once (see helper row).";
+        if (helperOut) {
+            NSRange r1 = [helperOut rangeOfString:@"== bridge launchctl"];
+            NSRange r2 = [helperOut rangeOfString:@"== helper launchctl"];
+            if (r1.location != NSNotFound && r2.location != NSNotFound &&
+                r2.location > r1.location) {
+                bridgeValue = [[helperOut substringWithRange:
+                    NSMakeRange(r1.location, r2.location - r1.location)]
+                    stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            } else bridgeValue = helperOut;
+            // Hook injection proof rides along in helper status.
+            NSRange h1 = [helperOut rangeOfString:@"== hook log"];
+            NSRange h2 = [helperOut rangeOfString:@"== bridge launchctl"];
+            if (h1.location != NSNotFound && h2.location > h1.location) {
+                bridgeValue = [bridgeValue stringByAppendingFormat:@"\n\n%@",
+                    [[helperOut substringWithRange:
+                        NSMakeRange(h1.location, h2.location - h1.location)]
+                     stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceAndNewlineCharacterSet]]];
+            }
         }
-        NSString *lcTrim = [lcOut stringByTrimmingCharactersInSet:
-                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        BOOL daemonLoaded = [lcOut containsString:@"com.simrelay.bridge"] &&
-                            ([lcOut containsString:@"state ="] ||
-                             [lcOut containsString:@"pid ="] ||
-                             [lcOut containsString:@"program ="]);
-        BOOL daemonRunning = [lcOut containsString:@"state = running"] ||
-                             [lcOut containsString:@"pid ="];
         [entries addObject:[self entry:@"bridge" title:@"Bridge daemon (launchctl)"
-            value:lcTrim.length ? lcTrim
-                                : @"launchctl gave no output - daemon not loaded? Run Install / Repair, then Start Bridge."
+            value:bridgeValue
             state:daemonRunning ? SRStateOK : (daemonLoaded ? SRStateWarn : SRStateBad)]];
 
         // Log freshness + tail (direct read, root tail fallback).
@@ -1197,39 +1210,31 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                                @"(or cannot write /var/jb/tmp).", kBridgeLog]
             state:logExists ? SRStateOK : SRStateWarn]];
         NSString *tail = [self readTail:kBridgeLog maxBytes:32768];
-        if (!tail && logExists) {
-            NSDictionary *r = SRRunRootShell([NSString stringWithFormat:
-                @"tail -n 80 %@ 2>&1", SRShellQuote(kBridgeLog)], 15);
-            tail = SRStripRootCheck(r[@"output"]);
-        }
+        if (!tail.length && helperOut) tail = helperOut;
         if (tail.length > 12000) {
             tail = [@"…(truncated)…\n" stringByAppendingString:
                     [tail substringFromIndex:tail.length - 12000]];
         }
 
-        // Config + pairing (direct read, root cat fallback; file is mode 600).
+        // Config + pairing via helper (gateway.json is root mode 600;
+        // direct app read fails - that was the Code: - screenshot).
         NSDictionary *config = nil;
         NSString *configNote = nil;
-        NSData *cfgData = [NSData dataWithContentsOfFile:kConfigPath];
-        if (!cfgData) {
-            NSDictionary *r = SRRunRootShell([NSString stringWithFormat:
-                @"cat %@ 2>&1", SRShellQuote(kConfigPath)], 15);
-            NSString *body = SRStripRootCheck(r[@"output"] ?: @"");
-            NSRange brace = [body rangeOfString:@"{"];
-            if (brace.location != NSNotFound) {
-                cfgData = [[body substringFromIndex:brace.location]
-                           dataUsingEncoding:NSUTF8StringEncoding];
-                configNote = @"read as root (file is mode 600)";
-            } else {
-                configNote = [NSString stringWithFormat:
-                    @"unreadable directly and as root. Root attempt said:\n%@",
-                    [body stringByTrimmingCharactersInSet:
-                     [NSCharacterSet whitespaceAndNewlineCharacterSet]]];
+        if ([helper[@"config"] isKindOfClass:[NSDictionary class]]) {
+            config = helper[@"config"];
+            configNote = @"read by root helper";
+        }
+        if (!config) {
+            NSData *cfgData = [NSData dataWithContentsOfFile:kConfigPath];
+            if (cfgData) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:cfgData options:0 error:nil];
+                if ([parsed isKindOfClass:[NSDictionary class]]) config = parsed;
             }
         }
-        if (cfgData) {
-            id parsed = [NSJSONSerialization JSONObjectWithData:cfgData options:0 error:nil];
-            if ([parsed isKindOfClass:[NSDictionary class]]) config = parsed;
+        if (!config) {
+            configNote = helper
+                ? @"helper reachable but gateway.json missing - Start Bridge, then Refresh"
+                : @"helper not reachable and direct read denied (root mode 600)";
         }
         NSString *code = [config[@"code"] isKindOfClass:[NSString class]] ? config[@"code"] : nil;
         NSString *secret = [config[@"secret"] isKindOfClass:[NSString class]] ? config[@"secret"] : nil;
@@ -1272,8 +1277,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
         [entries addObject:[self entry:@"app" title:@"This app"
             value:[NSString stringWithFormat:
-                @"v%@ uid=%d gid=%d bundle=%@\nRoot actions spawn via persona 99 -> uid 0; "
-                 "the [root-check] line in action output proves which uid actually ran.",
+                @"v%@ uid=%d gid=%d bundle=%@\nRoot actions go through simrelay-helper "
+                 "(uid 0 daemon in the .deb); persona spawn was denied on device.",
                 kAppVersion, (int)getuid(), (int)getgid(), [NSBundle mainBundle].bundlePath]
             state:SRStateNeutral]];
 
