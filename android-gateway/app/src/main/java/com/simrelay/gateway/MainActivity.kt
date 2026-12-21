@@ -37,6 +37,11 @@ class MainActivity : Activity() {
     private lateinit var revokeBox: LinearLayout
     private lateinit var auditView: TextView
     private lateinit var codeView: TextView
+    private lateinit var healthView: TextView
+    private lateinit var healthFixRow: LinearLayout
+    private lateinit var ipView: TextView
+    private lateinit var answerBtn: Button
+    private lateinit var endBtn: Button
     private var lastRevokeSig = ""
     private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
@@ -72,26 +77,34 @@ class MainActivity : Activity() {
         fun tv(t: String, size: Float, color: String = "#F5F5F4") = TextView(this).apply {
             text = t; textSize = size; setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER }
         root.addView(tv("SIM Relay Gateway", 26f))
-        root.addView(tv("v1.6.0 · protocol v2 encrypted", 13f, "#8E8E93"))
-        root.addView(tv("Pairing code", 14f, "#8E8E93"))
+        root.addView(tv("v" + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }) + " · encrypted · this phone holds the SIM", 13f, "#8E8E93"))
+        root.addView(tv("1 · Check everything is ready", 18f, "#3CDC78"))
+        healthView = tv("Checking…", 14f, "#F5F5F4").apply { gravity = Gravity.START }
+        root.addView(healthView)
+        healthFixRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        root.addView(healthFixRow)
+        root.addView(tv("2 · Pair your iPhone", 18f, "#3CDC78"))
+        root.addView(tv("Scan this QR with the iPhone (Settings → Scan to pair). Anyone who can see this QR can pair — treat it like a password.", 13f, "#8E8E93"))
+        root.addView(tv("Pairing code — type this on the iPhone only if you can't scan (weaker than QR)", 14f, "#8E8E93"))
         codeView = tv(code, 40f); root.addView(codeView)
-        root.addView(tv("Local address: $ip:${GatewayService.PORT}", 15f, "#8E8E93"))
-        root.addView(tv("Scan with iPhone: Settings → Scan to pair", 14f, "#3CDC78"))
+        ipView = tv("Same-Wi-Fi address: $ip:${GatewayService.PORT} (only needed for manual pairing)", 14f, "#8E8E93"); root.addView(ipView)
         qrView = ImageView(this).apply {
             contentDescription = "Pairing QR code — scan with the iPhone or web client" }
         refreshQr()
         root.addView(qrView, LinearLayout.LayoutParams(560, 560).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
-        root.addView(tv("Call control (answer / end)", 16f))
+        root.addView(tv("3 · Call controls on this phone", 18f, "#3CDC78"))
         callView = tv("Checking…", 14f, "#8E8E93"); root.addView(callView)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
             text = "Set as default phone app (needed for answer/end)"
             setOnClickListener { requestDefaultDialer() } })
         callRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        callRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
-            text = "Answer"; setOnClickListener { GatewayService.instance?.localAnswer(); refreshCall() } })
-        callRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#FF5A5A"))
-            text = "End / Reject"; setOnClickListener { GatewayService.instance?.localHangup(); refreshCall() } })
+        answerBtn = Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Answer"; setOnClickListener { GatewayService.instance?.localAnswer(); refreshCall() } }
+        callRow.addView(answerBtn)
+        endBtn = Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#FF5A5A"))
+            text = "Reject"; setOnClickListener { GatewayService.instance?.localHangup(); refreshCall() } }
+        callRow.addView(endBtn)
         root.addView(callRow)
         // Shown instead of Answer/End while the control lock is on: the S8
         // displays call status only, with no way to cut the iPhone's call.
@@ -99,7 +112,7 @@ class MainActivity : Activity() {
             text = "🔒 Call controls locked — tap to unlock with PIN"
             setOnClickListener { unlockFlow() } }
         root.addView(unlockBtn)
-        root.addView(tv("Call-control lock", 16f))
+        root.addView(tv("Lock Answer/End on this phone (default: ON)", 16f))
         lockSwitch = Switch(this).apply {
             text = "Lock call controls on this phone"
             setTextColor(Color.parseColor("#F5F5F4")); textSize = 15f
@@ -139,7 +152,7 @@ class MainActivity : Activity() {
         root.addView(tv("While locked, this phone only shows call status — nobody can " +
             "answer, reject or end the call from the S8. Your iPhone keeps full control. " +
             "Unlocking lasts until the call ends or 2 minutes, then it re-locks itself.", 13f, "#8E8E93"))
-        root.addView(tv("Pairing security (encrypted protocol v2)", 16f))
+        root.addView(tv("Pairing security", 16f))
         root.addView(tv("Scan the QR above to pair with strong encryption. " +
             "Typing the code only also works, but is weaker — the relay can see the code. " +
             "Rotating generates a new code + secret and cuts off every paired phone until it re-scans.",
@@ -152,7 +165,7 @@ class MainActivity : Activity() {
                     .setTitle("Rotate pairing code?")
                     .setMessage("Old code stops working immediately. Every iPhone must scan the new QR to reconnect.")
                     .setPositiveButton("Rotate") { _, _ ->
-                        gatedBlockEdit {
+                        gatedBlockEdit("rotate the pairing code") {
                             GatewayService.instance?.rotatePairing()
                                 ?: run { Prefs.rotatePairing(this@MainActivity)
                                     Prefs.audit(this@MainActivity, "Pairing code ROTATED (service was stopped)") }
@@ -164,12 +177,12 @@ class MainActivity : Activity() {
                     }
                     .setNegativeButton("Cancel", null).show()
             } })
-        root.addView(tv("Paired devices (revoke a lost phone)", 16f))
+        root.addView(tv("4 · Paired phones — revoke a lost phone", 18f, "#3CDC78"))
         revokeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(revokeBox)
-        root.addView(tv("Blocked numbers (auto-rejected)", 16f))
+        root.addView(tv("Blocked numbers — auto-rejected, never ring iPhone", 16f))
         blockListView = tv("No blocked numbers", 14f, "#8E8E93"); root.addView(blockListView)
-        val blockInput = EditText(this).apply { hint = "Number to block"
+        val blockInput = EditText(this).apply { hint = "Number to block, e.g. 03xx-xxxxxxx"
             inputType = InputType.TYPE_CLASS_PHONE
             background = cardBg(); setTextColor(Color.parseColor("#F5F5F4"))
             setHintTextColor(Color.parseColor("#6E6E72")) }
@@ -178,7 +191,7 @@ class MainActivity : Activity() {
         blockRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#FF5A5A"))
             text = "Block number"; setOnClickListener {
                 val n = blockInput.text.toString().trim()
-                if (n.isBlank()) return@setOnClickListener
+                if (n.isBlank()) { Toast.makeText(this@MainActivity, "Type a number first", Toast.LENGTH_SHORT).show(); return@setOnClickListener }
                 gatedBlockEdit {
                     Prefs.addBlocked(this@MainActivity, n); blockInput.text.clear()
                     GatewayService.instance?.diag("Blocked number added on S8: $n")
@@ -187,7 +200,7 @@ class MainActivity : Activity() {
         blockRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
             text = "Unblock number"; setOnClickListener {
                 val n = blockInput.text.toString().trim()
-                if (n.isBlank()) return@setOnClickListener
+                if (n.isBlank()) { Toast.makeText(this@MainActivity, "Type a number first", Toast.LENGTH_SHORT).show(); return@setOnClickListener }
                 gatedBlockEdit {
                     Prefs.removeBlocked(this@MainActivity, n); blockInput.text.clear()
                     GatewayService.instance?.diag("Blocked number removed on S8: $n")
@@ -197,20 +210,21 @@ class MainActivity : Activity() {
         root.addView(tv("Blocked callers are rejected automatically and never ring your iPhone. " +
             "Editing this list on the S8 needs the PIN while the lock is on.", 13f, "#8E8E93"))
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
-            text = "Grant permissions again"; setOnClickListener { requestPermissions(permsList, 1) } })
+            text = "Grant missing permissions"; setOnClickListener { requestPermissions(permsList, 1) } })
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
-            text = "Open app settings (permissions)"; setOnClickListener {
+            text = "Open app settings (if Grant shows nothing, allow there)"; setOnClickListener {
                 try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
-            text = "Send test ring to iPhones"
+            text = "Send test ring"
             setOnClickListener {
                 val svc = GatewayService.instance
                 if (svc == null) { startGateway(); Toast.makeText(this@MainActivity, "Gateway starting — tap again in a few seconds", Toast.LENGTH_LONG).show() }
                 else { svc.sendTestRing(); Toast.makeText(this@MainActivity, "Test ring sent — iPhone should ring 'Test ring'", Toast.LENGTH_LONG).show() }
                 refreshCall() } })
-        root.addView(tv("Test ring isolates the fault: if the iPhone rings, transport is fine and only SIM-call detection/default-phone-app needs fixing; if it does not ring, the connection/path is the problem.", 13f, "#8E8E93"))
-        root.addView(tv("Diagnostics (call commands)", 16f))
+        root.addView(tv("Checks the connection only: if the iPhone rings \"Test ring\", pairing is fine and only call detection needs fixing. If it does not ring, the connection is the problem.", 13f, "#8E8E93"))
+        root.addView(tv("5 · Help & diagnostics", 18f, "#3CDC78"))
+        root.addView(tv("Diagnostics log — share this when reporting a problem", 16f))
         diagView = tv("No call commands yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
         root.addView(diagView)
         root.addView(Button(this).apply { background = cardBg()
@@ -233,16 +247,17 @@ class MainActivity : Activity() {
                     Toast.makeText(this@MainActivity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
                 }
             } })
-        root.addView(tv("Call recording (v1.5.0)", 16f))
+        root.addView(tv("Call settings", 18f, "#3CDC78"))
+        root.addView(tv("Record calls on this phone (default: OFF)", 16f))
         root.addView(tv("When ON, active calls record on THIS phone only (mixed both sides, WAV). " +
             "Recording calls may need the other person's consent — check your local law and tell the caller. " +
             "Files never leave the S8 unless you share them below.", 13f, "#8E8E93"))
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
-            text = "Call recording: ${if (Prefs.recordingEnabled(this@MainActivity)) "ON" else "OFF"} (tap to toggle)"
+            text = "Record calls: ${if (Prefs.recordingEnabled(this@MainActivity)) "ON" else "OFF"} (tap to change)"
             setOnClickListener {
                 val next = !Prefs.recordingEnabled(this@MainActivity)
                 Prefs.setRecordingEnabled(this@MainActivity, next)
-                text = "Call recording: ${if (next) "ON" else "OFF"} (tap to toggle)"
+                text = "Record calls: ${if (next) "ON" else "OFF"} (tap to change)"
                 GatewayService.instance?.audit("Call recording turned ${if (next) "ON" else "OFF"} on S8")
                 GatewayService.instance?.broadcastStatus()
             } })
@@ -267,25 +282,26 @@ class MainActivity : Activity() {
                 }
             } })
         root.addView(tv("Smart rules, silent hours, VIP, shop call-backs and scheduled SMS are set from the iPhone app (Settings → Smart rules) and enforced here on the gateway, even while the iPhone is offline.", 13f, "#8E8E93"))
-        root.addView(tv("Audit log (pair / revoke / lock / answer / end)", 16f))
+        root.addView(tv("Audit log — pairing, lock and call actions", 16f))
         auditView = tv("No audit events yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
         root.addView(auditView)
-        root.addView(tv("Connected devices", 16f))
+        root.addView(tv("Phones online now", 16f))
         devicesView = tv("No clients paired yet", 14f, "#8E8E93"); root.addView(devicesView)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Refresh device list"; setOnClickListener { refreshDevices() } })
-        val relayInput = EditText(this).apply { hint = "Internet relay URL (wss://…) — optional"
+        root.addView(tv("Internet relay — for calls away from home Wi-Fi. Prefilled and working; leave as is unless you run your own. Clearing it turns internet mode off.", 13f, "#8E8E93"))
+        val relayInput = EditText(this).apply { hint = "Internet relay URL (wss://…)"
             setText(Prefs.relayUrl(this@MainActivity)); background = cardBg(); setTextColor(Color.parseColor("#F5F5F4")); setHintTextColor(Color.parseColor("#6E6E72")) }
         root.addView(relayInput)
-        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Save relay URL + restart service"; setOnClickListener {
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Save relay + restart gateway (phones reconnect in a few seconds)"; setOnClickListener {
             Prefs.setRelayUrl(this@MainActivity, relayInput.text.toString().trim())
             stopService(Intent(this@MainActivity, GatewayService::class.java)); startGateway() } })
-        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Audio mode: ${Prefs.audioMode(this@MainActivity)} (tap to toggle)"; setOnClickListener {
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = if (Prefs.audioMode(this@MainActivity) == "voicecall") "Gateway pickup: Normal (recommended)" else "Gateway pickup: Speaker pickup (use only if call audio is silent)"; setOnClickListener {
             val next = if (Prefs.audioMode(this@MainActivity) == "voicecall") "acoustic" else "voicecall"
-            Prefs.setAudioMode(this@MainActivity, next); text = "Audio mode: $next (tap to toggle)" } })
-        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background / battery exemption"; setOnClickListener {
+            Prefs.setAudioMode(this@MainActivity, next); text = if (next == "voicecall") "Gateway pickup: Normal (recommended)" else "Gateway pickup: Speaker pickup (use only if call audio is silent)"; Toast.makeText(this@MainActivity, "Applies from the next call", Toast.LENGTH_SHORT).show() } })
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background running (battery exemption)"; setOnClickListener {
             try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
-        root.addView(tv("Web client (browser handset): saimsuhailqu.github.io/sim-relay-source — pair it with this QR payload or code + secret.", 13f, "#2DD4BF"))
+        root.addView(tv("Web client (browser handset): saimsuhailqu.github.io/sim-relay-source — scan this QR there to pair.", 13f, "#2DD4BF"))
         root.addView(tv("Keep this phone charged, SIM inside, Wi-Fi/data on. Grant every permission. " +
             "Samsung: Settings → Battery → disable optimisation for this app, and allow background activity.", 13f, "#8E8E93"))
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#070708")) }
@@ -436,15 +452,15 @@ class MainActivity : Activity() {
         }
     }
     /** Block-list editing on the S8 is behind the PIN while the lock is on. */
-    private fun gatedBlockEdit(action: () -> Unit) {
+    private fun gatedBlockEdit(reason: String = "edit blocked numbers", action: () -> Unit) {
         when {
             !Prefs.lockEnabled(this) || ControlLock.isTemporarilyUnlocked(this) -> action()
             !Prefs.hasPin(this) -> {
-                Toast.makeText(this, "Set a PIN first — block list is locked",
+                Toast.makeText(this, "Set a PIN first — this is locked",
                     Toast.LENGTH_LONG).show()
-                setPinFlow { gatedBlockEdit(action) }
+                setPinFlow { gatedBlockEdit(reason, action) }
             }
-            else -> promptPin("Enter PIN to edit blocked numbers") { action() }
+            else -> promptPin("Enter PIN to $reason") { action() }
         }
     }
     private fun unlockFlow() {
@@ -513,6 +529,54 @@ class MainActivity : Activity() {
         }
         callView.text = GatewayService.instance?.callControlSummary()
             ?: "Gateway starting…"
+        // v1.6.2 health checklist: plain ✓/✗ rows, fix button only on
+        // failing rows, refreshed by the same 1s poll.
+        if (::healthView.isInitialized) {
+            val svc = GatewayService.instance
+            val missing = permsList.count { checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+            val rows = mutableListOf<Pair<Boolean, String>>()
+            rows.add((svc?.isDefaultDialer() == true) to "Default phone app — needed to answer/end from iPhone")
+            rows.add((missing == 0) to "Permissions — SMS, calls, contacts, mic" + if (missing > 0) " ($missing missing)" else "")
+            rows.add((svc?.batteryExempt() == true) to "Battery exemption — stops Samsung killing the gateway")
+            rows.add(Prefs.hasPin(this) to "PIN set — the lock protects only with a PIN")
+            val online = svc?.deviceSummary()?.contains("●") == true
+            rows.add(online to "iPhone connected")
+            val bad = rows.count { !it.first }
+            healthView.text = (if (bad == 0) "✓ Ready — everything below is set" else "⚠ Needs attention: $bad thing(s)") +
+                "\n" + rows.joinToString("\n") { (if (it.first) "✓ " else "✗ ") + it.second }
+            healthView.setTextColor(Color.parseColor(if (bad == 0) "#3CDC78" else "#FFB340"))
+            if (::healthFixRow.isInitialized) {
+                healthFixRow.removeAllViews()
+                fun fix(label: String, action: () -> Unit) {
+                    healthFixRow.addView(Button(this).apply {
+                        background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                            intArrayOf(Color.argb(107, 0x17, 0x17, 0x1A), Color.argb(107, 0x10, 0x10, 0x12))).apply {
+                            cornerRadius = 48f; setStroke(2, Color.argb(20, 255, 255, 255)) }
+                        setTextColor(Color.parseColor("#3CDC78")); text = label
+                        setOnClickListener { action() } })
+                }
+                if (svc?.isDefaultDialer() != true) fix("Fix: default phone app") { requestDefaultDialer() }
+                if (missing > 0) fix("Fix: grant permissions") { requestPermissions(permsList, 1) }
+                if (svc?.batteryExempt() != true) fix("Fix: allow background") {
+                    try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName"))) } catch (e: Exception) { } }
+                if (!Prefs.hasPin(this)) fix("Set PIN") { setPinFlow { refreshCall() } }
+            }
+        }
+        // Answer/End only during a call, labelled by state; idle taps
+        // used to do nothing visible.
+        val callState = GatewayService.instance?.callStateName() ?: "idle"
+        if (::callRow.isInitialized && !locked)
+            callRow.visibility = if (callState == "idle") View.GONE else View.VISIBLE
+        if (::answerBtn.isInitialized)
+            answerBtn.visibility = if (callState == "ringing") View.VISIBLE else View.GONE
+        if (::endBtn.isInitialized)
+            endBtn.text = if (callState == "ringing") "Reject" else "End call"
+        if (::status.isInitialized)
+            status.text = if (GatewayService.instance != null) "Gateway running — keep this phone charged, SIM inside, Wi-Fi/data on" else "Gateway starting…"
+        if (::devicesView.isInitialized) refreshDevices()
+        if (::ipView.isInitialized)
+            ipView.text = "Same-Wi-Fi address: ${localIp()}:${GatewayService.PORT} (only needed for manual pairing)"
         if (::pillView.isInitialized) {
             val batt = try {
                 val i = registerReceiver(null,
@@ -559,7 +623,7 @@ class MainActivity : Activity() {
                 setTextColor(Color.parseColor(if (isRevoked) "#3CDC78" else "#FF5A5A"))
                 text = if (isRevoked) "Un-revoke $name" else "Revoke $name"
                 setOnClickListener {
-                    gatedBlockEdit {
+                    gatedBlockEdit("revoke or un-revoke this phone") {
                         GatewayService.instance?.setDeviceRevoked(id, !isRevoked, "S8")
                             ?: Prefs.setRevoked(this@MainActivity, id, !isRevoked)
                         lastRevokeSig = ""; refreshCall()

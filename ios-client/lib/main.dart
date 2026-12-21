@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.0';
+const appVersion = '1.6.2';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -143,7 +143,9 @@ class Relay {
   int audioFrames = 0; // downlink frames received this call
   int audioTxFrames = 0; // uplink (mic) frames sent this call
   int gwAudioSent = -1, gwAudioRecv = -1; // gateway counters from status
+  int gwAudioPeak = 0, gwAudioSilent = 0; bool gwAudioHeard = false;
   String gwAudioSource = '';
+  String gwAudioMode = 'voicecall';
   DateTime? _lastMsgAt;
   Timer? _ringTimer;
   DateTime? _pingSent;
@@ -620,7 +622,11 @@ class Relay {
         if (o['blocked'] is List) blocked = o['blocked'] as List;
         if (o['audioSent'] is num) gwAudioSent = (o['audioSent'] as num).toInt();
         if (o['audioRecv'] is num) gwAudioRecv = (o['audioRecv'] as num).toInt();
+        if (o['audioPeak'] is num) gwAudioPeak = (o['audioPeak'] as num).toInt();
+        if (o['audioSilent'] is num) gwAudioSilent = (o['audioSilent'] as num).toInt();
+        gwAudioHeard = o['audioHeard'] == true;
         if (o['audioSource'] != null) gwAudioSource = '${o['audioSource']}';
+        if (o['audioMode'] != null) gwAudioMode = '${o['audioMode']}';
         health = o;
         if (o['audit'] is List) auditLog = o['audit'] as List;
         if (o['revoked'] is List) revoked = o['revoked'] as List;
@@ -727,11 +733,19 @@ class Relay {
         if (callState == 'active') callStartedAt ??= DateTime.now();
         if (callState == 'ended' || callState == 'missed' ||
             callState == 'idle') callStartedAt = null; callNumber = '${o['number'] ?? ''}'; callName = '${o['name'] ?? ''}';
-        callOwnerId = '${o['ownerId'] ?? ''}'; callOwnerName = '${o['ownerName'] ?? ''}';
+        if (!(answering && '${o['state']}' == 'ringing' && '${o['ownerId'] ?? ''}'.isEmpty)) {
+          callOwnerId = '${o['ownerId'] ?? ''}'; callOwnerName = '${o['ownerName'] ?? ''}';
+        }
         if (o.containsKey('muted')) muted = o['muted'] == true;
         if (o.containsKey('heldNumber')) heldNumber = '${o['heldNumber'] ?? ''}';
         suppressedRing = o['suppressed'] == true;
-        if (callState == 'ringing') {
+        if (callState == 'ringing' && answering) {
+          // Ringing re-broadcast while our answer is connecting: do NOT
+          // wipe owner/answering/counters (v1.6.2) — that closed the
+          // uplink/playback gates until ACTIVE and hid the evidence.
+          diag('Ringing re-broadcast ignored while answering (owner kept)');
+          callState = 'ringing';
+        } else if (callState == 'ringing') {
           answering = false; _droppedAudioLogged = false;
           audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
           if (suppressedRing) {
@@ -1432,7 +1446,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 child: Text(
                     'audio ↓${relay.audioFrames} ↑${relay.audioTxFrames} · jitter ${relay.jitterMs.toStringAsFixed(0)}ms'
                     '${relay.gwAudioSent >= 0 ? ' · gateway ↓${relay.gwAudioSent} ↑${relay.gwAudioRecv}' : ''}'
-                    '${relay.gwAudioSource.isNotEmpty ? ' · ${relay.gwAudioSource}' : ''}',
+                    '${relay.gwAudioSource.isNotEmpty ? ' · ${relay.gwAudioSource}' : ''}'
+                    ' · peak ${relay.gwAudioPeak}${relay.gwAudioHeard ? ' heard' : ' NO SOUND YET'}',
                     style: const TextStyle(color: dim2, fontSize: 11))),
             if (relay.waitingNumber.isNotEmpty) ...[
               const SizedBox(height: 12),
@@ -2860,7 +2875,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     )),
               ])),
               const SizedBox(height: 20),
-              _section('Audio mode (gateway)'),
+              _section('Gateway pickup — how the S8 hears the caller'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2869,16 +2884,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           style: OutlinedButton.styleFrom(foregroundColor: platinum,
                               side: const BorderSide(color: cardBorderHi)),
                           onPressed: () => relay.send({'type': 'set_audio_mode', 'mode': 'voicecall'}),
-                          child: const Text('Call audio')),
+                          child: Text(relay.gwAudioMode == 'voicecall' ? '✓ Normal (recommended)' : 'Normal (recommended)')),
                       const SizedBox(width: 12),
                       OutlinedButton(
                           style: OutlinedButton.styleFrom(foregroundColor: platinum,
                               side: const BorderSide(color: cardBorderHi)),
                           onPressed: () => relay.send({'type': 'set_audio_mode', 'mode': 'acoustic'}),
-                          child: const Text('Acoustic (speaker)')),
+                          child: Text(relay.gwAudioMode == 'acoustic' ? '✓ Speaker pickup' : 'Speaker pickup')),
                     ]),
                     const Padding(padding: EdgeInsets.only(top: 14),
-                        child: Text('If call audio is silent, switch to Acoustic and keep the S8 near you. '
+                        child: Text('Normal is the default. If call audio is silent, switch to Speaker pickup and keep the S8 near you; it applies from the next call. '
                             'Incoming call alerts need the app recently opened — sideloaded apps cannot use VoIP push. '
                             'For answer/end to work, on the S8 open SIM Relay Gateway and tap "Set as default phone app".',
                             style: TextStyle(color: dim))),
@@ -3145,7 +3160,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 SwitchListTile(
                   activeColor: green,
-                  title: const Text('Speaker by default',
+                  title: const Text('Speaker by default on this iPhone (default: OFF = earpiece)',
                       style: TextStyle(color: ink)),
                   subtitle: const Text(
                       'Off = calls start on the earpiece. On = calls '

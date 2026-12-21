@@ -184,7 +184,7 @@ class GatewayService : Service() {
                     diag("Re-broadcasting ringing (still ringing)")
                     broadcast(msg("call_state", "state" to "ringing", "number" to ringingNumber,
                         "name" to DataProviders.contactName(this, ringingNumber),
-                        "ownerId" to "", "ownerName" to "",
+                        "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName,
                         "suppressed" to suppressedRing))
                 }
             }, 6000)
@@ -455,7 +455,7 @@ class GatewayService : Service() {
 
     // ---------- transport (protocol v2, encrypted) ----------
     private fun upgradeErrorText() =
-        "Gateway updated to SIM Relay v1.6.0 (encrypted protocol). " +
+        "Gateway updated to SIM Relay v1.6.2 (encrypted protocol). " +
         "Update this iPhone app too — both sides must update, then re-pair by QR if asked."
     private fun startLocalServer() {
         try { server?.stop() } catch (e: Exception) { }
@@ -466,7 +466,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.6.0")) } catch (e: Exception) { }
+                    "gwVersion" to "1.6.2")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -607,7 +607,7 @@ class GatewayService : Service() {
     /** Diagnostics export text (no pairing code/secret inside). */
     fun diagnosticsExport(): String {
         val log = synchronized(diagLog) { diagLog.toList() }
-        return "SIM Relay gateway diagnostics v1.6.0\n" +
+        return "SIM Relay gateway diagnostics v1.6.2\n" +
             callControlSummary() + "\n\nAudit log:\n" +
             Prefs.auditLog(this, 50).joinToString("\n").ifBlank { "(empty)" } +
             "\n\nDiagnostics:\n" + log.joinToString("\n").ifBlank { "(empty)" }
@@ -615,6 +615,9 @@ class GatewayService : Service() {
     fun broadcastStatus() = broadcast(msg("status", "sim" to simInfo(), "relay" to relayAuthed,
         "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this),
         "audioSent" to audioFramesSent, "audioRecv" to audioFramesRecv,
+        "audioPeak" to (audio?.lastPeak ?: 0), "audioSilent" to (audio?.silentFrames ?: 0),
+        "audioCaptured" to (audio?.framesCaptured ?: 0), "audioPlayed" to (audio?.framesPlayed ?: 0),
+        "audioHeard" to (audio?.heardSoundEver ?: false), "audioRunning" to (audio?.running ?: false),
         "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName,
         "defaultDialer" to isDefaultDialer(),
         "answerPermission" to hasPerm(Manifest.permission.ANSWER_PHONE_CALLS),
@@ -628,7 +631,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.6.0",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.6.2",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -829,7 +832,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.6.0"))
+                    "gwVersion" to "1.6.2"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -925,7 +928,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.6.0"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.6.2"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }

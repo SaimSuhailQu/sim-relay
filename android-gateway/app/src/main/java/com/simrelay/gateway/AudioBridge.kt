@@ -35,6 +35,8 @@ class AudioBridge(private val ctx: Context,
     @Volatile var framesCaptured = 0L; private set
     @Volatile var framesPlayed = 0L; private set
     @Volatile var silentFrames = 0L; private set
+    @Volatile var lastPeak = 0; private set // max sample in latest frame: 0 = source feeding zeros
+    @Volatile var heardSoundEver = false; private set
     @Volatile var callActive = false
     // v1.5.0 recording taps (null unless recording toggle is on).
     @Volatile var recordDown: ((ByteArray) -> Unit)? = null
@@ -75,7 +77,7 @@ class AudioBridge(private val ctx: Context,
     private fun startInner(mode: String) {
         this.mode = mode; firstFrameLogged = false; firstSoundLogged = false
         running = true
-        framesCaptured = 0; framesPlayed = 0; silentFrames = 0
+        framesCaptured = 0; framesPlayed = 0; silentFrames = 0; lastPeak = 0; heardSoundEver = false
         playQueue.clear()
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (mode == "acoustic") { am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true }
@@ -144,11 +146,12 @@ class AudioBridge(private val ctx: Context,
                         if (a > peak) peak = a
                         i += 2
                     }
-                    if (!firstFrameLogged) { firstFrameLogged = true; diag("Audio first capture frame: ${nameOf(src)} callActive=$callActive") }
+                    lastPeak = peak
+                    if (!firstFrameLogged) { firstFrameLogged = true; diag("Audio first capture frame: ${nameOf(src)} callActive=$callActive peak=$peak") }
                     if (peak > 64 && callActive) {
                         if (!heardSound) diag("Audio capture ${nameOf(src)} HEARD SOUND (peak $peak) — locked for this call")
                         if (!firstSoundLogged) { firstSoundLogged = true; diag("Audio first non-silent frame while ACTIVE: ${nameOf(src)} peak=$peak") }
-                        heardSound = true; activeSilentFrames = 0
+                        heardSound = true; heardSoundEver = true; activeSilentFrames = 0
                     } else {
                         silentFrames++
                         if (callActive && !heardSound) activeSilentFrames++
@@ -186,9 +189,14 @@ class AudioBridge(private val ctx: Context,
         val sources = sourcesFor(mode)
         val next = index + 1
         val nextCycle = if (next % sources.size == 0) cycle + 1 else cycle
+        // Epoch guard (v1.6.2): a delayed rotation scheduled before an
+        // ACTIVE restart (or stop+start of the next call) must not fire
+        // afterwards and kill the fresh capture by bumping generation.
+        val epoch = generation
         if (delayMs > 0) thread(isDaemon = true) {
             Thread.sleep(delayMs)
-            if (running) startCapture(mode, next, nextCycle)
+            if (running && generation == epoch) startCapture(mode, next, nextCycle)
+            else diag("Audio stale rotation dropped (epoch $epoch, now $generation)")
         } else startCapture(mode, next, nextCycle)
     }
 
@@ -200,8 +208,9 @@ class AudioBridge(private val ctx: Context,
     fun onCallActive() {
         callActive = true
         if (!running) return
-        diag("Audio capture restart at telecom ACTIVE (fresh ${nameOf(sourcesFor(mode)[0])}, was $captureSourceUsed)")
+        diag("Audio capture restart at telecom ACTIVE (fresh ${nameOf(sourcesFor(mode)[0])}, was $captureSourceUsed, captured=$framesCaptured silent=$silentFrames peak=$lastPeak)")
         firstFrameLogged = false; firstSoundLogged = false
+        generation++ // old capture thread + pending rotations are now stale
         try { record?.stop(); record?.release() } catch (e: Exception) { }
         record = null
         startCapture(mode, 0, cycle = 0)
