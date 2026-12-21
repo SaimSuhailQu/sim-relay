@@ -27,6 +27,7 @@ jobs:
       - name: Publish release asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: SaimSuhailQu/sim-relay
         run: |
           set -e
           ls -l dist
