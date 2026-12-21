@@ -159,11 +159,22 @@ class CallService : InCallService() {
             val st = callAudioState ?: return "route=unknown (no CallAudioState, $reason)"
             val supported = st.supportedRouteMask
             if (supported and CallAudioState.ROUTE_EARPIECE == 0)
-                return "route=${routeName(st.route)} earpiece not supported (mask=$supported, $reason)"
+                return "route=${routeName(st.route)} earpiece not supported (supported=${supportedRoutes(supported)}, $reason)"
             if (st.route != CallAudioState.ROUTE_EARPIECE) setAudioRoute(CallAudioState.ROUTE_EARPIECE)
-            "route=${routeName(callAudioState?.route ?: st.route)} (earpiece forced, $reason)"
+            "route=${routeName(callAudioState?.route ?: st.route)} (earpiece forced, supported=${supportedRoutes(supported)}, $reason)"
         } catch (e: Exception) { "route apply failed ($reason): ${e.message}" }
     }
+    /** Names of routes Android actually offers this call. Bluetooth/
+     *  wired appear only when such a device is connected — there is
+     *  no silent/virtual route a third-party InCallService can pick
+     *  (Samsung continuity uses a privileged system audio path). */
+    fun supportedRoutes(mask: Int): String = listOf(
+        CallAudioState.ROUTE_EARPIECE to "EARPIECE",
+        CallAudioState.ROUTE_BLUETOOTH to "BLUETOOTH",
+        CallAudioState.ROUTE_WIRED_HEADSET to "WIRED_HEADSET",
+        CallAudioState.ROUTE_SPEAKER to "SPEAKER",
+    ).filter { mask and it.first != 0 }.joinToString("+") { it.second }
+        .ifEmpty { "none(mask=$mask)" }
     fun routeName(route: Int): String = when (route) {
         CallAudioState.ROUTE_EARPIECE -> "EARPIECE"
         CallAudioState.ROUTE_BLUETOOTH -> "BLUETOOTH"
@@ -172,7 +183,7 @@ class CallService : InCallService() {
         else -> "route$route"
     }
     override fun onCallAudioStateChanged(state: CallAudioState) {
-        log("Telecom audio route changed: ${routeName(state.route)} supportedMask=${state.supportedRouteMask} muted=${state.isMuted}")
+        log("Telecom audio route changed: ${routeName(state.route)} supported=${supportedRoutes(state.supportedRouteMask)} muted=${state.isMuted}")
         GatewayService.instance?.onCallAudioRouteChanged(state.route)
     }
     override fun onDestroy() { if (instance == this) instance = null; super.onDestroy() }

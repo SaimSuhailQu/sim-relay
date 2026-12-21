@@ -146,7 +146,17 @@ protocol v2, end-to-end encrypted).
   safe way to mute the S8 mic or lower `STREAM_VOICE_CALL` volume
   without risking the relayed uplink/capture (telecom mute IS the
   call mute), so earpiece route is the quietest Android allows —
-  keep the S8 pocketed/locked during calls.
+  keep the S8 pocketed/locked during calls. Samsung "Call & text on
+  other devices" can silence the phone completely because it is a
+  privileged Samsung-account system service inside the telephony
+  stack with its own virtual audio path to the other Galaxy device;
+  a third-party InCallService only gets the real routes Android
+  lists as supported (earpiece/speaker, plus Bluetooth/wired only
+  when such a device is actually connected), so there is no fake
+  silent route to select — requesting an absent Bluetooth/wired
+  route is ignored or falls back, and forcing Bluetooth SCO risks
+  breaking call-audio capture/uplink. Diagnostics log the supported
+  routes the S8 actually offers each call.
 - USSD codes and emergency calls do not relay. DTMF is generated on the
   gateway and may not inject into every call.
 - One gateway line active at a time on the iPhone; the web client pairs
