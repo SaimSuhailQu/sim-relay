@@ -55,10 +55,11 @@ jobs:
         if: failure() && steps.build.outcome == 'failure'
         shell: bash
         run: |
-          grep -E "(^|[^a-z])(fatal )?error:" "$RUNNER_TEMP/build.log" 2>/dev/null | head -n 25 | while IFS= read -r line; do
-            SAFE=$(printf '%s' "$line" | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
-            echo "::error title=Tweak build error::$SAFE"
-          done
+          ERR=$(grep -E "error:|Undefined symbols|ld: |Error [0-9]" "$RUNNER_TEMP/build.log" 2>/dev/null | head -n 8 | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          if [ -z "$ERR" ]; then
+            ERR=$(tail -n 8 "$RUNNER_TEMP/build.log" 2>/dev/null | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1700)
+          fi
+          echo "::error title=Tweak build failed::$ERR"
           exit 1
 
       - name: Upload .deb
