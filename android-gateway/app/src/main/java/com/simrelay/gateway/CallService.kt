@@ -1,6 +1,7 @@
 package com.simrelay.gateway
 import android.content.Intent
 import android.telecom.Call
+import android.telecom.CallAudioState
 import android.telecom.DisconnectCause
 import android.telecom.InCallService
 import android.telecom.VideoProfile
@@ -147,6 +148,32 @@ class CallService : InCallService() {
         log("REJECT waiting call (explicit iPhone tap)")
         return try { c.reject(false, null); true } catch (e: Exception) {
             log("Reject-waiting failed: ${e.message}"); false }
+    }
+    /** v1.6.3 call privacy: force telecom route to earpiece so a
+     *  handset-owned call is not audible on the S8 speaker. Only
+     *  when earpiece is a supported route; Bluetooth/wired routes
+     *  the user chose on the S8 are left alone if earpiece absent.
+     *  Returns a diagnostic string naming the route. */
+    fun applyEarpieceRoute(reason: String): String {
+        return try {
+            val st = callAudioState ?: return "route=unknown (no CallAudioState, $reason)"
+            val supported = st.supportedRouteMask
+            if (supported and CallAudioState.ROUTE_EARPIECE == 0)
+                return "route=${routeName(st.route)} earpiece not supported (mask=$supported, $reason)"
+            if (st.route != CallAudioState.ROUTE_EARPIECE) setAudioRoute(CallAudioState.ROUTE_EARPIECE)
+            "route=${routeName(callAudioState?.route ?: st.route)} (earpiece forced, $reason)"
+        } catch (e: Exception) { "route apply failed ($reason): ${e.message}" }
+    }
+    fun routeName(route: Int): String = when (route) {
+        CallAudioState.ROUTE_EARPIECE -> "EARPIECE"
+        CallAudioState.ROUTE_BLUETOOTH -> "BLUETOOTH"
+        CallAudioState.ROUTE_WIRED_HEADSET -> "WIRED_HEADSET"
+        CallAudioState.ROUTE_SPEAKER -> "SPEAKER"
+        else -> "route$route"
+    }
+    override fun onCallAudioStateChanged(state: CallAudioState) {
+        log("Telecom audio route changed: ${routeName(state.route)} supportedMask=${state.supportedRouteMask} muted=${state.isMuted}")
+        GatewayService.instance?.onCallAudioRouteChanged(state.route)
     }
     override fun onDestroy() { if (instance == this) instance = null; super.onDestroy() }
 

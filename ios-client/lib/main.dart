@@ -172,7 +172,9 @@ class Relay {
   List<dynamic> devices = <dynamic>[];
   bool? defaultDialer;
   bool? callControlsLocked;
-  bool get isCallOwner => callOwnerId.isEmpty || callOwnerId == deviceId;
+  // Privacy: only the owning handset plays/sends call audio. No
+  // owner (answered on S8) = no audio here, never broadcast.
+  bool get isCallOwner => callOwnerId.isNotEmpty && callOwnerId == deviceId;
   List<dynamic> contacts = <dynamic>[], callLog = <dynamic>[], sms = <dynamic>[];
   // v1.5.0 state
   bool muted = false, suppressedRing = false, silentNow = false;
@@ -2888,16 +2890,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           style: OutlinedButton.styleFrom(foregroundColor: platinum,
                               side: const BorderSide(color: cardBorderHi)),
                           onPressed: () => relay.send({'type': 'set_audio_mode', 'mode': 'voicecall'}),
-                          child: Text(relay.gwAudioMode == 'voicecall' ? '✓ Normal (recommended)' : 'Normal (recommended)')),
+                          child: Text(relay.gwAudioMode == 'voicecall' ? '✓ Normal — private (recommended)' : 'Normal — private (recommended)')),
                       const SizedBox(width: 12),
                       OutlinedButton(
                           style: OutlinedButton.styleFrom(foregroundColor: platinum,
                               side: const BorderSide(color: cardBorderHi)),
                           onPressed: () => relay.send({'type': 'set_audio_mode', 'mode': 'acoustic'}),
-                          child: Text(relay.gwAudioMode == 'acoustic' ? '✓ Speaker pickup' : 'Speaker pickup')),
+                          child: Text(relay.gwAudioMode == 'acoustic' ? '✓ Speaker pickup — NOT private' : 'Speaker pickup — NOT private')),
                     ]),
                     const Padding(padding: EdgeInsets.only(top: 14),
-                        child: Text('Normal is the default. If call audio is silent, switch to Speaker pickup and keep the S8 near you; it applies from the next call. '
+                        child: Text('Normal (default) is private: only the iPhone that answered/dialled hears the call, S8 speaker stays off (earpiece route). Speaker pickup is NOT private — people near the S8 can hear the conversation; use only if call audio is silent. Applies from the next call. '
                             'Incoming call alerts need the app recently opened — sideloaded apps cannot use VoIP push. '
                             'For answer/end to work, on the S8 open SIM Relay Gateway and tap "Set as default phone app".',
                             style: TextStyle(color: dim))),

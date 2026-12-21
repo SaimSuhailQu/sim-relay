@@ -147,6 +147,32 @@ class GatewayService : Service() {
         broadcast(msg("held_ended"))
         broadcastStatus()
     }
+    /** v1.6.3 call privacy (user: only one phone should have audio;
+     *  someone near the S8 must not hear the conversation).
+     *  Downlink already goes only to the owning handset; this makes
+     *  the S8 itself quiet: Normal mode forces telecom earpiece
+     *  route + speakerphone OFF. Speaker pickup (acoustic) is the
+     *  explicit opt-in and is labelled NOT private. No mic-mute or
+     *  STREAM_VOICE_CALL volume lowering: telecom mute is the call
+     *  mute (would kill the iPhone uplink) and voice-call volume
+     *  scales the injected uplink/capture path on Samsung — no
+     *  evidence either is safe, so earpiece is the quietest route
+     *  Android allows; keep the S8 pocketed/locked. */
+    fun applyCallPrivacy(reason: String) {
+        val mode = Prefs.audioMode(this)
+        if (mode == "acoustic") {
+            diag("Privacy ($reason): Speaker pickup selected — NOT private, people near S8 can hear")
+            audio?.enforcePrivacy(reason); return
+        }
+        val route = try { CallService.instance?.applyEarpieceRoute(reason) } catch (e: Exception) { "route apply failed: ${e.message}" }
+        diag("Privacy ($reason): Normal/private owner=${callOwnerName.ifBlank { "none" }} ${route ?: "route=unknown (gateway not default phone app?)"}")
+        audio?.enforcePrivacy(reason)
+    }
+    /** Telecom route changed under us (user/Samsung/BT): re-apply. */
+    fun onCallAudioRouteChanged(route: Int) {
+        if (lastEmittedState == "active" || lastEmittedState == "dialing" || lastEmittedState == "holding")
+            applyCallPrivacy("route change to ${CallService.instance?.routeName(route) ?: route}")
+    }
     fun emitCallState(state: String, source: String, reason: String = "") {
         val terminal = state == "ended" || state == "missed"
         // Dedupe duplicate sources, but never let a stuck state swallow a
@@ -190,7 +216,7 @@ class GatewayService : Service() {
                         "suppressed" to suppressedRing))
                 }
             }, 6000)
-            "active" -> { audit("Call active (answered) owner=${callOwnerName.ifBlank { "S8/unknown" }} number=$ringingNumber"); val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}")
+            "active" -> { audit("Call active (answered) owner=${callOwnerName.ifBlank { "S8/unknown" }} number=$ringingNumber"); val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; applyCallPrivacy("ACTIVE"); diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}")
                 // v1.5.0 recording: only when the toggle is ON.
                 if (Prefs.recordingEnabled(this) && recorder?.recording != true) {
                     if (recorder == null) recorder = CallRecorder(this) { diag(it) }
@@ -514,9 +540,11 @@ class GatewayService : Service() {
                 val parsed = SimSession.parseAudio(message.array()) ?: return
                 if (parsed.first != sess.deviceId) return
                 val frame = sess.decryptAudio(parsed.second, parsed.third) ?: return
-                if (callOwnerId == null || sess.deviceId == callOwnerId) {
+                // Privacy: uplink only from the owning handset. No
+                // owner (e.g. answered on S8) = no handset audio.
+                if (callOwnerId != null && sess.deviceId == callOwnerId) {
                     audioFramesRecv++; audio?.play(frame)
-                }
+                } else if (++nonOwnerUplinkDropped == 1L) diag("Privacy: uplink frame from non-owner ${sess.deviceName} dropped (owner=${callOwnerId ?: "none"})")
             }
             override fun onError(conn: WebSocket?, ex: Exception) {
                 diag("Local server error: ${ex.message}")
@@ -545,9 +573,11 @@ class GatewayService : Service() {
                 val sess = sessionsByDevice[parsed.first] ?: return
                 if (!sess.authed) return
                 val frame = sess.decryptAudio(parsed.second, parsed.third) ?: return
-                if (callOwnerId == null || sess.deviceId == callOwnerId) {
+                // Privacy: uplink only from the owning handset. No
+                // owner (e.g. answered on S8) = no handset audio.
+                if (callOwnerId != null && sess.deviceId == callOwnerId) {
                     audioFramesRecv++; audio?.play(frame)
-                }
+                } else if (++nonOwnerUplinkDropped == 1L) diag("Privacy: uplink frame from non-owner ${sess.deviceName} dropped (owner=${callOwnerId ?: "none"})")
             }
             override fun onClose(code: Int, reason: String, remote: Boolean) {
                 if (gen != relayGen) return
@@ -576,14 +606,21 @@ class GatewayService : Service() {
     }
     @Volatile private var audioFramesSent = 0L
     @Volatile private var audioFramesRecv = 0L
+    @Volatile private var nonOwnerDownlinkSkipped = 0L
+    @Volatile private var nonOwnerUplinkDropped = 0L
     private fun broadcastAudio(frame: ByteArray) {
+        // Privacy: downlink ONLY to the call-owning device, encrypted
+        // with that device's session key. No owner = sent to nobody
+        // (previously owner==null broadcast to every client).
+        val owner = callOwnerId
+        if (owner == null) {
+            if (++nonOwnerDownlinkSkipped == 1L) diag("Privacy: downlink frame with no call owner — sent to nobody")
+            return
+        }
         audioFramesSent++
-        // Downlink only to the call-owning device; each copy encrypted
-        // with that device's session key and addressed to it, so other
-        // clients (and the relay) see only ciphertext.
         for (sess in allSessions()) {
             if (!sess.authed) continue
-            if (callOwnerId != null && sess.deviceId != callOwnerId) continue
+            if (sess.deviceId != owner) { nonOwnerDownlinkSkipped++; continue }
             synchronized(sess.sendLock) {
                 try {
                     val env = sess.encryptAudio(frame)
@@ -640,6 +677,7 @@ class GatewayService : Service() {
         "audioPeak" to (audio?.lastPeak ?: 0), "audioSilent" to (audio?.silentFrames ?: 0),
         "audioCaptured" to (audio?.framesCaptured ?: 0), "audioPlayed" to (audio?.framesPlayed ?: 0),
         "audioHeard" to (audio?.heardSoundEver ?: false), "audioRunning" to (audio?.running ?: false),
+        "nonOwnerDownlinkSkipped" to nonOwnerDownlinkSkipped, "nonOwnerUplinkDropped" to nonOwnerUplinkDropped,
         "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName,
         "defaultDialer" to isDefaultDialer(),
         "answerPermission" to hasPerm(Manifest.permission.ANSWER_PHONE_CALLS),
@@ -1349,7 +1387,7 @@ class GatewayService : Service() {
         try {
             if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
                 { text -> diag(text) })
-            if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0 }
+            if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0; nonOwnerDownlinkSkipped = 0; nonOwnerUplinkDropped = 0 }
             audio?.callActive = lastEmittedState == "active"
             audio?.uplinkMuted = muted
             if (recorder?.recording == true) wireRecorderTaps()

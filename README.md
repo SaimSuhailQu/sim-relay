@@ -133,8 +133,20 @@ protocol v2, end-to-end encrypted).
   with keepalive ON (default) rings fine; swipe-away does not. The web
   client likewise needs its tab open.
 - Call-audio capture depends on the gateway's audio HAL. If silent,
-  switch gateway audio mode to Acoustic (speaker+mic) and keep the S8
-  nearby. Device test decides.
+  switch gateway audio mode to Speaker pickup (acoustic speaker+mic)
+  and keep the S8 nearby. Device test decides.
+- **Call privacy:** only the handset that answered/dialled receives
+  call audio (downlink is sent to that device only, encrypted; no
+  owner = sent to nobody; non-owner uplink is dropped). In Normal
+  (default) pickup the S8 speakerphone is forced OFF and the telecom
+  route is forced to earpiece at ACTIVE and on route changes, so the
+  conversation is not audible on the S8 speaker. **Speaker pickup is
+  NOT private** — people near the S8 can hear; it is an explicit
+  opt-in for silent-audio cases only. Honest limit: Android gives no
+  safe way to mute the S8 mic or lower `STREAM_VOICE_CALL` volume
+  without risking the relayed uplink/capture (telecom mute IS the
+  call mute), so earpiece route is the quietest Android allows —
+  keep the S8 pocketed/locked during calls.
 - USSD codes and emergency calls do not relay. DTMF is generated on the
   gateway and may not inject into every call.
 - One gateway line active at a time on the iPhone; the web client pairs

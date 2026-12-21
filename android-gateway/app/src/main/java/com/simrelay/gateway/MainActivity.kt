@@ -295,9 +295,9 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Save relay + restart gateway (phones reconnect in a few seconds)"; setOnClickListener {
             Prefs.setRelayUrl(this@MainActivity, relayInput.text.toString().trim())
             stopService(Intent(this@MainActivity, GatewayService::class.java)); startGateway() } })
-        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = if (Prefs.audioMode(this@MainActivity) == "voicecall") "Gateway pickup: Normal (recommended)" else "Gateway pickup: Speaker pickup (use only if call audio is silent)"; setOnClickListener {
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = if (Prefs.audioMode(this@MainActivity) == "voicecall") "Gateway pickup: Normal — private (recommended)" else "Gateway pickup: Speaker pickup — NOT private, people near S8 can hear"; setOnClickListener {
             val next = if (Prefs.audioMode(this@MainActivity) == "voicecall") "acoustic" else "voicecall"
-            Prefs.setAudioMode(this@MainActivity, next); text = if (next == "voicecall") "Gateway pickup: Normal (recommended)" else "Gateway pickup: Speaker pickup (use only if call audio is silent)"; Toast.makeText(this@MainActivity, "Applies from the next call", Toast.LENGTH_SHORT).show() } })
+            Prefs.setAudioMode(this@MainActivity, next); text = if (next == "voicecall") "Gateway pickup: Normal — private (recommended)" else "Gateway pickup: Speaker pickup — NOT private, people near S8 can hear"; Toast.makeText(this@MainActivity, if (next == "acoustic") "Speaker pickup: NOT private — people near S8 can hear. Applies from next call" else "Normal private pickup. Applies from next call", Toast.LENGTH_SHORT).show() } })
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background running (battery exemption)"; setOnClickListener {
             try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })

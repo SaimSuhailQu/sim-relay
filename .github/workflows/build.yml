@@ -14,6 +14,8 @@ jobs:
         run: node tests/protocol.test.mjs
       - name: Web client protocol v2 vectors (WebCrypto, exact browser module)
         run: node tests/web_protocol.test.mjs
+      - name: Call-privacy invariants (owner-only audio, S8 speaker off)
+        run: node tests/privacy.test.mjs
   android:
     needs: [protocol]
     runs-on: ubuntu-latest

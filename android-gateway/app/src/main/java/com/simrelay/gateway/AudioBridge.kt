@@ -24,7 +24,11 @@ import kotlin.concurrent.thread
  *    until one actually hears sound, then it locks for the call.
  *  - Every frame read is sent, silent or not, so counters always climb
  *    while capture is alive.
- *  - MIC source = acoustic: speakerphone on so the mic can hear.
+ *  - MIC source = acoustic ONLY in explicit Speaker pickup mode:
+ *    speakerphone on so the mic can hear (NOT private). In Normal
+ *    (voicecall/private) mode speakerphone is forced OFF and MIC
+ *    fallback never turns it on — a handset-owned call must not be
+ *    audible on the S8 speaker (v1.6.3 privacy).
  *  - Playback is a bounded queue + writer thread: AudioTrack.write()
  *    blocking used to stall the WebSocket reader thread (748 ms ping). */
 class AudioBridge(private val ctx: Context,
@@ -66,6 +70,23 @@ class AudioBridge(private val ctx: Context,
         else -> "$src"
     }
 
+    /** v1.6.3 call privacy: Normal mode = S8 speaker OFF, always.
+     *  Only explicit Speaker pickup (acoustic) may use the speaker.
+     *  Telecom earpiece routing is applied by CallService; this is
+     *  the AudioManager half + diagnostics naming the state. */
+    fun enforcePrivacy(reason: String) {
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (mode == "acoustic") {
+                am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true
+                diag("Privacy route ($reason): Speaker pickup — NOT private, people near S8 can hear (speakerphone=${am.isSpeakerphoneOn})")
+            } else {
+                if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+                diag("Privacy route ($reason): Normal/private, S8 speakerphone=${am.isSpeakerphoneOn} mode=${am.mode} voiceVol=${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} micMute=${am.isMicrophoneMute}")
+            }
+        } catch (e: Exception) { diag("Privacy route ($reason) failed: ${e.message}") }
+    }
+
     @SuppressLint("MissingPermission")
     fun start(mode: String) {
         if (running) return
@@ -79,8 +100,7 @@ class AudioBridge(private val ctx: Context,
         running = true
         framesCaptured = 0; framesPlayed = 0; silentFrames = 0; lastPeak = 0; heardSoundEver = false
         playQueue.clear()
-        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        if (mode == "acoustic") { am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true }
+        enforcePrivacy("audio start")
         startTrack()
         startCapture(mode, 0, cycle = 0)
     }
@@ -131,11 +151,13 @@ class AudioBridge(private val ctx: Context,
         record = r; captureSourceUsed = nameOf(src)
         val gen = ++generation
         if (src == MediaRecorder.AudioSource.MIC) {
-            // Acoustic: far-end voice must come out of the S8 speaker.
-            try {
-                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                am.mode = AudioManager.MODE_IN_CALL; am.isSpeakerphoneOn = true
-            } catch (e: Exception) { }
+            // Speaker pickup only: far-end voice out of the S8 speaker
+            // so the mic can hear it. Normal/private mode must NEVER
+            // turn the speaker on for a MIC fallback (privacy leak);
+            // MIC may then hear little — that is the honest tradeoff,
+            // Speaker pickup is the explicit opt-in.
+            if (mode == "acoustic") enforcePrivacy("MIC capture")
+            else diag("Privacy: MIC fallback in Normal mode — S8 speaker stays OFF (select Speaker pickup explicitly if audio is silent; NOT private)")
         }
         diag("Audio capture started: ${nameOf(src)} (cycle $cycle, callActive=$callActive)")
         try { r.startRecording() } catch (e: Exception) {
@@ -222,6 +244,7 @@ class AudioBridge(private val ctx: Context,
      *  Samsung in-call). Restart fresh from the first source at ACTIVE. */
     fun onCallActive() {
         callActive = true
+        enforcePrivacy("telecom ACTIVE")
         if (!running) return
         diag("Audio capture restart at telecom ACTIVE (fresh ${nameOf(sourcesFor(mode)[0])}, was $captureSourceUsed, captured=$framesCaptured silent=$silentFrames peak=$lastPeak)")
         firstFrameLogged = false; firstSoundLogged = false
