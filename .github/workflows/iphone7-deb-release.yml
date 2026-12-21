@@ -30,16 +30,11 @@ jobs:
         run: |
           set -e
           ls -l dist
-          cat > notes.md <<'EOF'
-iPhone 7 gateway tweak package for iOS 15 (rootless, /var/jb).
-
-Install it on the phone, or use the phone-only script in `iphone7-gateway/scripts/install-phone-only.sh`.
-
-Phone-only install guide: https://github.com/SaimSuhailQu/sim-relay/blob/main/iphone7-gateway/INSTALL.md
-
-Note: the tweak is built by CI but has not been run on a real iPhone 7 yet.
-EOF
+          NOTES="iPhone 7 gateway tweak package for iOS 15 (rootless, /var/jb).
+          Install it on the phone, or use the phone-only script in iphone7-gateway/scripts/install-phone-only.sh.
+          Phone-only install guide: https://github.com/SaimSuhailQu/sim-relay/blob/main/iphone7-gateway/INSTALL.md
+          Note: the tweak is built by CI but has not been run on a real iPhone 7 yet."
           if ! gh release view iphone7-gateway-v0.2.0 >/dev/null 2>&1; then
-            gh release create iphone7-gateway-v0.2.0 --target "$GITHUB_SHA" --title "iPhone 7 gateway v0.2.0 (tweak .deb)" --notes-file notes.md
+            gh release create iphone7-gateway-v0.2.0 --target "$GITHUB_SHA" --title "iPhone 7 gateway v0.2.0 (tweak .deb)" --notes "$NOTES"
           fi
           gh release upload iphone7-gateway-v0.2.0 dist/*.deb --clobber
