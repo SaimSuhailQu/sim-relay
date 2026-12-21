@@ -30,6 +30,7 @@
 #include <stdatomic.h>
 #include <math.h>
 #import "RingBuffer.h"
+#import "HookLog.h"
 
 #define AUDIO_SOCK "/var/jb/tmp/simrelay_audio.sock"
 #define FRAME_SAMPLES 320          // 20 ms @ 16 kHz
@@ -122,20 +123,23 @@ static void start_audio_server(void) {
     mkdir("/var/jb/tmp", 0777);
     unlink(AUDIO_SOCK);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return;
+    if (fd < 0) { sr_hook_log("audio", "socket() failed errno=%d %s", errno, strerror(errno)); return; }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, AUDIO_SOCK, sizeof(addr.sun_path) - 1);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        sr_hook_log("audio", "bind %s failed errno=%d %s (sandbox?)", AUDIO_SOCK, errno, strerror(errno));
         close(fd);
         return;
     }
     chmod(AUDIO_SOCK, 0666);
     if (listen(fd, 2) != 0) {
+        sr_hook_log("audio", "listen failed errno=%d %s", errno, strerror(errno));
         close(fd);
         return;
     }
+    sr_hook_log("audio", "listening on %s", AUDIO_SOCK);
     gListenFd = fd;
     pthread_t th;
     if (pthread_create(&th, NULL, accept_loop, NULL) == 0) pthread_detach(th);
@@ -250,6 +254,10 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id
 
 __attribute__((constructor))
 static void sr_audio_init(void) {
+    if (!sr_proc_is("mediaserverd")) {
+        sr_hook_log("ctor", "not mediaserverd, audio hook idle in this process");
+        return;
+    }
     sr_ring_init(&gUpRing, 16000);    // 1 s of uplink
     sr_ring_init(&gDownRing, 32000);  // 2 s of downlink
     start_audio_server();
@@ -257,5 +265,7 @@ static void sr_audio_init(void) {
                    (void **)&orig_AudioUnitRender);
     MSHookFunction((void *)AudioUnitSetProperty, (void *)hook_AudioUnitSetProperty,
                    (void **)&orig_AudioUnitSetProperty);
+    sr_hook_log("audio", "hooks installed render=%p setprop=%p",
+                (void *)orig_AudioUnitRender, (void *)orig_AudioUnitSetProperty);
     (void)gActive;
 }

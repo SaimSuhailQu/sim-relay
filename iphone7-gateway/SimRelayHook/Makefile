@@ -13,3 +13,11 @@ SimRelayHook_FRAMEWORKS = Foundation AudioToolbox
 SimRelayHook_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
+
+TOOL_NAME = simrelay-helper
+simrelay-helper_FILES = ../helper/simrelay_helper.m
+simrelay-helper_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+simrelay-helper_FRAMEWORKS = Foundation
+simrelay-helper_INSTALL_PATH = /usr/libexec
+
+include $(THEOS_MAKE_PATH)/tool.mk

@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <dispatch/dispatch.h>
+#import "HookLog.h"
 
 #define CTRL_SOCK "/var/jb/tmp/simrelay_ctrl.sock"
 #define AUDIO_SOCK "/var/jb/tmp/simrelay_audio.sock"
@@ -415,20 +416,23 @@ static void sr_start_server(void) {
     mkdir("/var/jb/tmp", 0777);
     unlink(CTRL_SOCK);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return;
+    if (fd < 0) { sr_hook_log("ctrl", "socket() failed errno=%d %s", errno, strerror(errno)); return; }
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, CTRL_SOCK, sizeof(addr.sun_path) - 1);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        sr_hook_log("ctrl", "bind %s failed errno=%d %s (sandbox?)", CTRL_SOCK, errno, strerror(errno));
         close(fd);
         return;
     }
     chmod(CTRL_SOCK, 0666);
     if (listen(fd, 2) != 0) {
+        sr_hook_log("ctrl", "listen failed errno=%d %s", errno, strerror(errno));
         close(fd);
         return;
     }
+    sr_hook_log("ctrl", "listening on %s", CTRL_SOCK);
     gListenFd = fd;
     pthread_t th;
     if (pthread_create(&th, NULL, sr_accept_loop, NULL) == 0) pthread_detach(th);
@@ -436,6 +440,11 @@ static void sr_start_server(void) {
 
 __attribute__((constructor))
 static void sr_control_init(void) {
+    sr_hook_log("ctor", "SimRelayHook loaded");
+    if (!sr_proc_is("callservicesd")) {
+        sr_hook_log("ctor", "not callservicesd, control hook idle in this process");
+        return;
+    }
     sr_start_server();
     // Poll call state 4 times a second and emit only on change.
     CFRunLoopTimerContext ctx = {0, NULL, NULL, NULL, NULL};

@@ -1,0 +1,34 @@
+// Shared constructor/socket logging for both hooks. App/helper read
+// /var/jb/tmp/simrelay_hook.log to prove whether ElleKit injected at all,
+// into which process, and whether socket bind was sandbox-denied.
+#pragma once
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
+
+static inline const char *sr_proc_name(void) {
+    extern char *getprogname(void);
+    const char *n = getprogname();
+    return n ? n : "?";
+}
+static inline int sr_proc_is(const char *name) {
+    return strcmp(sr_proc_name(), name) == 0;
+}
+static inline void sr_hook_log(const char *tag, const char *fmt, ...) {
+    char msg[1024];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    char line[1400];
+    snprintf(line, sizeof(line), "%lld [%s pid=%d uid=%d] %s: %s\n",
+             (long long)time(NULL), sr_proc_name(), (int)getpid(), (int)getuid(), tag, msg);
+    const char *paths[] = {"/var/jb/tmp/simrelay_hook.log", "/tmp/simrelay_hook.log"};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(paths[i], "a");
+        if (f) { fputs(line, f); fclose(f); chmod(paths[i], 0666); return; }
+    }
+}

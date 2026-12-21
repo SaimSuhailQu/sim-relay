@@ -143,3 +143,21 @@ Tweak control socket (bridge ↔ `ControlHook.xm`):
   normal phone ringtone on the iPhone 7.
 - Only one audio bridge connection (one device) at a time on the audio
   socket; multiple paired handsets share control as on Android.
+
+## v0.2.0 app / v0.4.0 tweak (2026-12-22 device fix)
+
+Device screenshot proved: persona-spawn root denied (uid 501), tweak
+sockets missing, pairing config unreadable (root mode 600). Fixes:
+root helper LaunchDaemon in the .deb (`simrelay-helper`, socket
+`/var/jb/tmp/simrelay_helper.sock`, peer uid 0/501 only) does
+install/repair/start/stop/logs/config for the app; tweak filter now uses
+`Executables = (callservicesd, mediaserverd)` (daemons do not match
+bundle-ID filters reliably); each hook constructor runs only in its own
+daemon and logs injection/bind results to `/var/jb/tmp/simrelay_hook.log`.
+
+**One-time, no laptop:** download
+`com.simrelay.iphone7gateway_0.4.0_iphoneos-arm64.deb` from the
+`iphone7-gateway-v0.4.0` release in Safari on the iPhone 7, open with
+Filza/Sileo -> Install (ElleKit + Python 3 first), userspace reboot if
+asked. Then install `SimRelayGateway-0.2.0.ipa` via TrollStore, Refresh
+(helper row alive), Install/Repair, Socket Ping, Dial Test.

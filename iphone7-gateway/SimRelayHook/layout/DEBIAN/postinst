@@ -1,0 +1,9 @@
+#!/bin/sh
+mkdir -p /var/jb/tmp /var/jb/etc/simrelay
+chmod 755 /var/jb/usr/libexec/simrelay-helper 2>/dev/null || true
+launchctl bootout system/com.simrelay.helper 2>/dev/null || true
+launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null || true
+launchctl kickstart -k system/com.simrelay.helper 2>/dev/null || true
+# Reload daemons so ElleKit injects the (fixed-filter) tweak.
+killall -9 callservicesd mediaserverd 2>/dev/null || true
+exit 0

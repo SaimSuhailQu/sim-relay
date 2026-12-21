@@ -1,0 +1,4 @@
+#!/bin/sh
+launchctl bootout system/com.simrelay.helper 2>/dev/null || true
+launchctl bootout system/com.simrelay.bridge 2>/dev/null || true
+exit 0
