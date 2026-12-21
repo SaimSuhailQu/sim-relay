@@ -188,7 +188,7 @@ static BOOL sr_dial(NSString *number) {
     if (!center || !reqCls || !handleCls) return NO;
     @try {
         id handle = [[handleCls alloc] performSelector:@selector(initWithType:value:)
-                                          withObject:(id)(intptr_t)2
+                                          withObject:(__bridge id)(void *)(intptr_t)2
                                           withObject:number];
         // TUDialRequest has no public initializer we can call directly;
         // alloc/init then set the handle and suppress the call prompt.
@@ -257,7 +257,7 @@ static void sr_handle_command(NSString *line) {
             if ([call respondsToSelector:s1]) {
                 [call performSelector:s1];
             } else if ([call respondsToSelector:s2]) {
-                [call performSelector:s2 withObject:(id)(intptr_t)1];
+                [call performSelector:s2 withObject:(__bridge id)(void *)(intptr_t)1];
             }
         });
     } else if ([cmd isEqualToString:@"dtmf"]) {
