@@ -25,6 +25,9 @@ protocol v2, end-to-end encrypted).
   client as static assets on its next deploy, so
   `https://sim-relay.saimsuhailqu.workers.dev/` becomes the same browser
   handset and `/health` is the plain-text probe.
+- `iphone7-gateway/` — experimental rootless iPhone 7 gateway (tweak +
+  Python protocol v2 bridge): same calls/audio relay, no S8 needed.
+  See `iphone7-gateway/README.md`; the tweak is untested.
 - `relay/` — optional self-hosted Node relay (same wire protocol).
 - `tests/` — protocol v2 vectors (Node reference + web module), asserted
   in CI against the Kotlin and Dart mirrors byte-for-byte.

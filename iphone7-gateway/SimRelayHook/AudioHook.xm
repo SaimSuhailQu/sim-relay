@@ -225,9 +225,11 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
         float src[4096], dst[4096];
         for (uint32_t i = 0; i < have; i++) src[i] = pcm[i] / 32768.0f;
         uint32_t got = resample_mono(src, have, 16000, dst, 4096, rate);
-        if (got < count) got = count;
         if (got > count) got = count;
-        memcpy(b->mData, dst, count * sizeof(float));
+        memcpy(b->mData, dst, got * sizeof(float));
+        // Pad with silence so the call sends exactly one full buffer.
+        if (got < count)
+            memset((float *)b->mData + got, 0, (count - got) * sizeof(float));
     }
     return st;
 }
