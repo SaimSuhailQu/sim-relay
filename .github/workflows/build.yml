@@ -16,6 +16,8 @@ jobs:
         run: node tests/web_protocol.test.mjs
       - name: Call-privacy invariants (owner-only audio, S8 speaker off)
         run: node tests/privacy.test.mjs
+      - name: Capture-supervisor invariants (non-blocking reads, rotation)
+        run: node tests/audio_capture.test.mjs
   android:
     needs: [protocol]
     runs-on: ubuntu-latest
