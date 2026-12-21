@@ -1,0 +1,56 @@
+name: Build iPhone 7 gateway tweak
+
+on:
+  push:
+    branches: [main, feat/iphone7-gateway]
+    paths:
+      - 'iphone7-gateway/SimRelayHook/**'
+      - '.github/workflows/iphone7-tweak.yml'
+  pull_request:
+    paths:
+      - 'iphone7-gateway/SimRelayHook/**'
+      - '.github/workflows/iphone7-tweak.yml'
+  workflow_dispatch:
+
+jobs:
+  tweak:
+    name: Build rootless .deb
+    runs-on: macos-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          ref: master
+          submodules: recursive
+          path: theos
+
+      - name: Checkout iOS 15.6 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: theos/sdks
+          ref: master
+          sparse-checkout: iPhoneOS15.6.sdk
+          path: theos/sdks
+
+      - name: Install build tools
+        run: brew install make ldid xz
+
+      - name: Build rootless package
+        working-directory: iphone7-gateway/SimRelayHook
+        run: |
+          gmake clean package FINALPACKAGE=1
+          ls -l packages
+          unzip -l packages/*.deb || true
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: simrelay-iphone7gateway-deb
+          path: iphone7-gateway/SimRelayHook/packages/*.deb
+          if-no-files-found: error
