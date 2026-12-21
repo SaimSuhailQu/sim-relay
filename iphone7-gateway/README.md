@@ -16,7 +16,7 @@ and web client pair with it the same way.
 | File | Purpose |
 |---|---|
 | `SimRelayHook/Makefile` | Rootless (`/var/jb`) arm64 Theos build, iOS 15.0+ |
-| `SimRelayHook/control` | Debian package metadata (`com.simrelay.iphone7gateway` 0.2.0) |
+| `SimRelayHook/control` | Debian package metadata (`com.simrelay.iphone7gateway` 0.3.0) |
 | `SimRelayHook/SimRelayHook.plist` | Injects only into `callservicesd` and `mediaserverd` |
 | `SimRelayHook/RingBuffer.h` | Lock-free SPSC ring buffer of int16 PCM (no locks in the audio callback) |
 | `SimRelayHook/ControlHook.xm` | `callservicesd`: silent dial / answer / reject / hangup / DTMF, and call state events on `/var/jb/tmp/simrelay_ctrl.sock` (newline JSON) |
@@ -27,6 +27,20 @@ and web client pair with it the same way.
 | `INSTALL.md` | Full session guide: jailbreak, Sileo packages, tweak `.deb`, deploy, pair, checks, troubleshooting |
 | `deploy.sh` | Copies bridge + plist + `.deb` + installer to the phone over SSH and installs |
 | `scripts/install-on-phone.sh` | Runs on the phone as root: dpkg, install bridge/daemon, restart tweak daemons |
+| `GatewayApp/` | TrollStore companion app (Noir Graphite): bundles tweak .deb + bridge + plist + installer, one-tap Install/Repair, status, pairing QR, logs, bridge start/stop/restart, socket ping + dial test naming the failing leg |
+
+## Gateway app (no laptop, TrollStore)
+
+Download `SIMRelayGateway.ipa` from the **iphone7-gateway-app-v0.1.0**
+GitHub release (built by `.github/workflows/iphone7-gateway-app.yml`),
+open it in TrollStore on the jailbroken iPhone 7, then in the app tap
+**Install / Repair Gateway**. The app carries the tweak .deb, bridge,
+LaunchDaemon plist and installer inside itself and runs the installer
+as root (persona spawn; if root is denied it shows the exact output).
+Status, pairing QR/code/host/relay, logs, bridge controls, socket ping
+and a dial test (reads the tweak `dial_ack`) are in the app.
+Prerequisite stays: Dopamine jailbroken + Python 3 from Sileo.
+Untested on a real iPhone 7 until device report.
 
 ## Install
 
@@ -49,14 +63,14 @@ Short version:
 ```sh
 cd iphone7-gateway/SimRelayHook
 make clean package
-# -> packages/com.simrelay.iphone7gateway_0.2.0_iphoneos-arm64.deb
+# -> packages/com.simrelay.iphone7gateway_0.3.0_iphoneos-arm64.deb
 ```
 
 ### 3. Copy and install on the iPhone 7
 From the `iphone7-gateway/` folder on the computer:
 ```sh
 chmod +x deploy.sh scripts/install-on-phone.sh
-./deploy.sh <iphone7-ip> packages/com.simrelay.iphone7gateway_0.2.0_iphoneos-arm64.deb
+./deploy.sh <iphone7-ip> packages/com.simrelay.iphone7gateway_0.3.0_iphoneos-arm64.deb
 ```
 This copies the bridge, plist, on-phone installer and `.deb` over SSH and
 runs `scripts/install-on-phone.sh` as root on the phone. Manual steps are

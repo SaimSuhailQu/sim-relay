@@ -965,7 +965,22 @@ class Bridge:
             o = json.loads(line)
         except Exception:
             return
-        if o.get("event") != "call_status":
+        ev = o.get("event")
+        if ev == "pong":
+            log("tweak pong: %s" % o.get("detail", ""))
+            return
+        if ev == "dial_ack":
+            log("dial_ack ok=%s number=%s detail=%s" % (
+                o.get("ok"), o.get("number", ""), o.get("detail", "")))
+            if not o.get("ok"):
+                with self.lock:
+                    self.call.update(state="idle", ownerId="", uuid="")
+                self.broadcast_text({"type": "error", "message":
+                    "iPhone 7 gateway dial failed: %s" % o.get("detail", "unknown leg")})
+                self.broadcast_call_state("ended", o.get("number", ""), "", "")
+                self.broadcast_status()
+            return
+        if ev != "call_status":
             return
         status = o.get("status")
         state = STATE_FOR_STATUS.get(status)
