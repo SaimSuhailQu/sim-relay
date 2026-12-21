@@ -9,8 +9,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = SimRelayHook
 SimRelayHook_FILES = ControlHook.xm AudioHook.xm
 SimRelayHook_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function
-SimRelayHook_FRAMEWORKS = Foundation UIKit AudioToolbox
-SimRelayHook_PRIVATE_FRAMEWORKS = TelephonyUtilities
+SimRelayHook_FRAMEWORKS = Foundation AudioToolbox
 SimRelayHook_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
