@@ -93,7 +93,7 @@ jobs:
             iphone7-gateway/GatewayApp/main.m \
             -o "$APP/GatewayApp" \
             -framework UIKit -framework Foundation \
-            -framework CoreImage -framework CoreGraphics \
+            -framework CoreImage -framework CoreGraphics -framework QuartzCore \
             2>&1 | tee "$RUNNER_TEMP/app-build.log"
 
           cp iphone7-gateway/GatewayApp/Info.plist "$APP/Info.plist"
