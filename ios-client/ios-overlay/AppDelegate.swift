@@ -28,6 +28,7 @@ import LocalAuthentication
   // pre-answer toggle / Settings choice applies at startAudio.
   private var speakerRoute = false
   private var scheduledFrames = 0 // playback backlog, for jitter control
+  private var droppedFrames = 0 // jitter-cap drops (quality counter)
   private var observersRegistered = false
   private var privacyBlur: UIVisualEffectView?
 
@@ -453,14 +454,16 @@ import LocalAuthentication
     // with nothing ever turning it off — the always-on mic indicator.
     // Mic runs only when Dart explicitly starts it for an active call.
     guard callAudioActive, engine.isRunning else { return }
-    // Jitter control: if playback backlog exceeds ~240ms, drop this frame
-    // to catch up instead of letting delay grow without bound.
-    if scheduledFrames > 2560 { return } // ~160ms cap: lower latency
+    // Jitter buffer (v1.6.4, voice breaking up on internet path):
+    // prime ~60ms before starting playback so network jitter does
+    // not starve the player every frame; cap backlog at ~320ms and
+    // drop beyond that to bound latency. Re-prime after underrun.
+    if scheduledFrames > 5120 { droppedFrames += 1; return }
     scheduledFrames += Int(frames)
     player.scheduleBuffer(buffer) { [weak self] in
       DispatchQueue.main.async { self?.scheduledFrames = max(0, (self?.scheduledFrames ?? 0) - Int(frames)) }
     }
-    if !player.isPlaying { player.play() }
+    if !player.isPlaying && scheduledFrames >= 960 { player.play() }
   }
 
 }

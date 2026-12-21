@@ -55,6 +55,8 @@ class AudioBridge(private val ctx: Context,
     @Volatile var recordUp: ((ByteArray) -> Unit)? = null
     @Volatile var uplinkMuted = false
     @Volatile var playWriteErrors = 0L; private set
+    @Volatile var droppedUplink = 0L; private set // quality: uplink frames dropped (queue full)
+    @Volatile var captureGaps = 0L; private set // quality: >60ms gaps between captured frames
 
     private val lock = Object()
     private var record: AudioRecord? = null // supervisor thread only
@@ -112,7 +114,7 @@ class AudioBridge(private val ctx: Context,
             this.mode = mode
             running = true
             framesCaptured = 0; framesPlayed = 0; silentFrames = 0
-            lastPeak = 0; heardSoundEver = false; playWriteErrors = 0
+            lastPeak = 0; heardSoundEver = false; playWriteErrors = 0; droppedUplink = 0; captureGaps = 0
             restartRequested = false
             generation++
         }
@@ -147,7 +149,7 @@ class AudioBridge(private val ctx: Context,
             generation++
             restartRequested = false
         }
-        if (wasRunning) diag("Audio stopped: captured=$framesCaptured played=$framesPlayed silent=$silentFrames source=$captureSourceUsed heard=$heardSoundEver")
+        if (wasRunning) diag("Audio stopped: captured=$framesCaptured played=$framesPlayed silent=$silentFrames source=$captureSourceUsed heard=$heardSoundEver droppedUplink=$droppedUplink captureGaps=$captureGaps")
         callActive = false
         playGeneration++
         playQueue.clear()
@@ -198,7 +200,7 @@ class AudioBridge(private val ctx: Context,
     fun play(frame: ByteArray) {
         if (!running || uplinkMuted) return
         recordUp?.invoke(frame)
-        if (!playQueue.offer(frame)) { playQueue.poll(); playQueue.offer(frame) }
+        if (!playQueue.offer(frame)) { playQueue.poll(); droppedUplink++; playQueue.offer(frame) }
     }
 
     // ---- capture supervisor (single thread owns AudioRecord) ----
@@ -322,6 +324,7 @@ class AudioBridge(private val ctx: Context,
                         firstFrameMs = now - attemptStart
                         diag("Audio first frame: ${nameOf(src)} after ${firstFrameMs}ms callActive=$callActive")
                     }
+                    if (firstFrameMs >= 0 && now - lastFrameAt > 60) captureGaps++
                     lastFrameAt = now
                     if (sampleRate == rate) {
                         pending.write(buf, 0, n)

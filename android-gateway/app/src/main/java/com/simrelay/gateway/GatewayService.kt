@@ -682,6 +682,7 @@ class GatewayService : Service() {
         "audioSent" to audioFramesSent, "audioRecv" to audioFramesRecv,
         "audioPeak" to (audio?.lastPeak ?: 0), "audioSilent" to (audio?.silentFrames ?: 0),
         "audioCaptured" to (audio?.framesCaptured ?: 0), "audioPlayed" to (audio?.framesPlayed ?: 0),
+        "audioDroppedUplink" to (audio?.droppedUplink ?: 0), "audioCaptureGaps" to (audio?.captureGaps ?: 0),
         "audioHeard" to (audio?.heardSoundEver ?: false), "audioRunning" to (audio?.running ?: false),
         "nonOwnerDownlinkSkipped" to nonOwnerDownlinkSkipped, "nonOwnerUplinkDropped" to nonOwnerUplinkDropped,
         "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName,
@@ -1388,7 +1389,22 @@ class GatewayService : Service() {
             "9" to ToneGenerator.TONE_DTMF_9, "*" to ToneGenerator.TONE_DTMF_S, "#" to ToneGenerator.TONE_DTMF_P)
         tones[digit]?.let { ToneGenerator(AudioManager.STREAM_VOICE_CALL, 100).startTone(it, 200) }
     }
+    /** v1.6.4: Speaker pickup (acoustic) may have been left selected
+     *  from earlier silent-audio troubleshooting — the v1.6.3 log
+     *  ended on source=MIC and the user could hear the call on the
+     *  S8. Reset to Normal/private once on upgrade; re-selecting
+     *  Speaker pickup afterwards is an explicit opt-in again. */
+    private fun migrateAudioModeOnce() {
+        val prefs = getSharedPreferences("simrelay", MODE_PRIVATE)
+        if (prefs.getBoolean("audioModeMigrated164", false)) return
+        prefs.edit().putBoolean("audioModeMigrated164", true).apply()
+        if (Prefs.audioMode(this) == "acoustic") {
+            Prefs.setAudioMode(this, "voicecall")
+            diag("Audio mode reset: Speaker pickup -> Normal/private (v1.6.4 privacy; re-select Speaker pickup only if Normal is silent — NOT private)")
+        }
+    }
     private fun startAudio() {
+        migrateAudioModeOnce()
         // Audio must NEVER take the call (or the process) down with it.
         try {
             if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
