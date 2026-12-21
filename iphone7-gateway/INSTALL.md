@@ -4,6 +4,10 @@ This is the step-by-step guide for one install session. Do it in order.
 You need: an iPhone 7, a computer, a Lightning cable, Wi-Fi (phone and
 computer on the same network) and about 1–2 hours.
 
+**No computer?** If Dopamine is already installed on the phone, use
+[Fast path — phone only](#fast-path--phone-only-dopamine-already-installed)
+and skip sections 2–4.
+
 > **Know this first:** the tweak (`SimRelayHook`) is built and tested by
 > CI, but it has **never run on a real iPhone 7**. It calls private iOS
 > functions. If it fails, the phone keeps working; you just do not get
@@ -86,6 +90,46 @@ Full official steps: `https://ios.cfw.guide/installing-palera1n`
 When the phone boots, open the **palera1n** app on the home screen,
 tap **Sileo**, wait. Then install from Sileo: **ElleKit**,
 **PreferenceLoader**, **OpenSSH**, **Python 3**.
+
+## Fast path — phone only (Dopamine already installed)
+
+If the phone already has Dopamine, you do not need a computer. Do this
+after the phone is jailbroken (section 1 is already done for you):
+
+1. Open **Sileo** and install **ElleKit**, **PreferenceLoader**,
+   **Python 3**, **curl** and **NewTerm 3** (a terminal app).
+   Tap the Queued bar → **Confirm**. Tap **Reboot Device** (you stay
+   jailbroken) or wait for the respring. Open the Dopamine app and tap
+   **Jailbreak** again if the apps are gone.
+2. Connect the phone to Wi-Fi.
+3. Open **NewTerm 3**. Type `su` and press Return. Type the root
+   password (`alpine` if you did not change it).
+4. Type this one line and press Return:
+   ```sh
+   curl -fsSL -o /var/jb/tmp/iphone7-install.sh https://raw.githubusercontent.com/SaimSuhailQu/sim-relay/main/iphone7-gateway/scripts/install-phone-only.sh && sh /var/jb/tmp/iphone7-install.sh
+   ```
+   The script downloads the tweak package and the bridge from GitHub,
+   installs both, restarts the phone daemons and starts the bridge.
+   Wait until it prints **Done**.
+5. Pair on the same phone or on a second phone. First read the config in
+   NewTerm:
+   ```sh
+   cat /var/jb/etc/simrelay/gateway.json
+   ```
+   Write down `code` and `secret`.
+   Then read the QR line:
+   ```sh
+   grep 'QR payload' /var/jb/tmp/simrelay_bridge.log | tail -n 1
+   ```
+   Use these values as in section 5.
+6. Go to **section 6** to check it works, and **section 7** if something
+   fails.
+
+You can also download the `.deb` by hand in Safari from the release
+page:
+`https://github.com/SaimSuhailQu/sim-relay/releases/tag/iphone7-gateway-v0.2.0`
+Then open it in Filza and tap **Install**. The script above is easier
+because it also installs the bridge.
 
 ## 2. Prepare the jailbroken phone
 
