@@ -24,8 +24,17 @@ and web client pair with it the same way.
 | `bridge/simrelay_bridge.py` | Protocol v2 gateway: local WebSocket server on 8765 + internet relay client, encryption, call-status mapping, audio gating. Pure stdlib (own AES-GCM + WebSocket) |
 | `bridge/com.simrelay.bridge.plist` | Rootless LaunchDaemon (starts on boot, restarts on exit) |
 | `bridge/test_bridge.py` | Crypto vectors + fake-tweak loopback test |
+| `INSTALL.md` | Full session guide: jailbreak, Sileo packages, tweak `.deb`, deploy, pair, checks, troubleshooting |
+| `deploy.sh` | Copies bridge + plist + `.deb` + installer to the phone over SSH and installs |
+| `scripts/install-on-phone.sh` | Runs on the phone as root: dpkg, install bridge/daemon, restart tweak daemons |
 
 ## Install
+
+**Full step-by-step guide (jailbreak → pairing): [`INSTALL.md`](INSTALL.md).**
+It covers Dopamine + TrollStore, palera1n, Sileo packages, the prebuilt
+`.deb` from GitHub Actions and the pair/check steps.
+
+Short version:
 
 ### 1. Prepare the iPhone 7
 1. Jailbreak rootless (`/var/jb` active).
@@ -33,7 +42,10 @@ and web client pair with it the same way.
    (`/var/jb/usr/bin/python3`).
 3. Verify `ssh root@<iphone7-ip>` works and `/var/jb/tmp` exists.
 
-### 2. Build the tweak (on a machine with Theos + iOS 15 SDK)
+### 2. Get the tweak `.deb`
+- **No Theos:** download the `simrelay-iphone7gateway-deb` artifact from
+  the **Build iPhone 7 gateway tweak** GitHub Actions run (`.github/workflows/iphone7-tweak.yml`).
+- **With Theos + iOS 15 SDK:**
 ```sh
 cd iphone7-gateway/SimRelayHook
 make clean package
@@ -41,19 +53,14 @@ make clean package
 ```
 
 ### 3. Copy and install on the iPhone 7
+From the `iphone7-gateway/` folder on the computer:
 ```sh
-scp packages/com.simrelay.iphone7gateway_0.2.0_iphoneos-arm64.deb root@<iphone7-ip>:/var/jb/tmp/
-scp ../bridge/simrelay_bridge.py ../bridge/com.simrelay.bridge.plist root@<iphone7-ip>:/var/jb/tmp/
-ssh root@<iphone7-ip>
+chmod +x deploy.sh scripts/install-on-phone.sh
+./deploy.sh <iphone7-ip> packages/com.simrelay.iphone7gateway_0.2.0_iphoneos-arm64.deb
 ```
-On the phone:
-```sh
-dpkg -i /var/jb/tmp/com.simrelay.iphone7gateway_0.2.0_iphoneos-arm64.deb
-install -m 755 /var/jb/tmp/simrelay_bridge.py /var/jb/usr/local/bin/simrelay_bridge.py
-install -m 644 /var/jb/tmp/com.simrelay.bridge.plist /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist
-killall -9 callservicesd mediaserverd
-launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist
-```
+This copies the bridge, plist, on-phone installer and `.deb` over SSH and
+runs `scripts/install-on-phone.sh` as root on the phone. Manual steps are
+in `INSTALL.md` if you prefer `scp` + `dpkg` by hand.
 
 ### 4. Pairing values
 On first start the bridge creates `/var/jb/etc/simrelay/gateway.json`
