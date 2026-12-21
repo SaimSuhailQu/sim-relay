@@ -42,11 +42,22 @@ jobs:
         run: brew install make ldid xz
 
       - name: Build rootless package
+        id: build
         working-directory: iphone7-gateway/SimRelayHook
+        shell: bash
         run: |
-          gmake clean package FINALPACKAGE=1
+          set -o pipefail
+          gmake clean package FINALPACKAGE=1 2>&1 | tee "$RUNNER_TEMP/build.log"
           ls -l packages
           unzip -l packages/*.deb || true
+
+      - name: Show build error
+        if: failure() && steps.build.outcome == 'failure'
+        shell: bash
+        run: |
+          MSG=$(tail -n 15 "$RUNNER_TEMP/build.log" 2>/dev/null | tr '\n' ' ' | tr -d '\r' | sed 's/%/%25/g' | cut -c1-1800)
+          echo "::error title=Tweak build failed::$MSG"
+          exit 1
 
       - name: Upload .deb
         uses: actions/upload-artifact@v4
