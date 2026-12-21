@@ -4,7 +4,7 @@ PTA-approved Android phone (Galaxy S8) holding the SIM. The SIM stays in
 the gateway phone: lawful relay, no IMEI tricks, the handset never
 registers on the mobile network.
 
-**Current release: v1.6.1** (update gateway APK + iPhone client together;
+**Current release: v1.6.2** (update gateway APK + iPhone client together;
 protocol v2, end-to-end encrypted).
 
 ## Pieces

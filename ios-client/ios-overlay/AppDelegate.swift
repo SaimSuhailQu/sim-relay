@@ -23,6 +23,10 @@ import LocalAuthentication
   private var keepalivePlayer: AVAudioPlayerNode?
   private var keepaliveWanted = false
   private var callAudioActive = false
+  // Desired call route: earpiece unless Dart says speaker (persisted
+  // preference, default OFF). Stored even before a call starts so a
+  // pre-answer toggle / Settings choice applies at startAudio.
+  private var speakerRoute = false
   private var scheduledFrames = 0 // playback backlog, for jitter control
   private var observersRegistered = false
   private var privacyBlur: UIVisualEffectView?
@@ -69,10 +73,14 @@ import LocalAuthentication
         result(nil)
       case "set_speaker":
         // Echo-safe toggle: earpiece (override off) vs loudspeaker.
-        let speaker = (call.arguments as? Bool) ?? true
-        guard self?.callAudioActive == true else { result(nil); return }
-        try? AVAudioSession.sharedInstance()
-          .overrideOutputAudioPort(speaker ? .speaker : .none)
+        // Always remember the desired route; apply now only if a call
+        // is live, otherwise startAudio applies it at call start.
+        let speaker = (call.arguments as? Bool) ?? false
+        self?.speakerRoute = speaker
+        if self?.callAudioActive == true {
+          try? AVAudioSession.sharedInstance()
+            .overrideOutputAudioPort(speaker ? .speaker : .none)
+        }
         result(nil)
       case "scan_qr":
         self?.startScan(result: result)
@@ -185,10 +193,15 @@ import LocalAuthentication
     callAudioActive = true
     let session = AVAudioSession.sharedInstance()
     do {
+      // No .defaultToSpeaker: earpiece is the default route (v1.6.2).
+      // .allowBluetooth keeps Bluetooth/headphones winning when
+      // connected; the override below only forces loudspeaker when
+      // the user explicitly chose it.
       try session.setCategory(.playAndRecord, mode: .voiceChat,
-                              options: [.defaultToSpeaker, .allowBluetooth])
+                              options: [.allowBluetooth])
       try session.setPreferredIOBufferDuration(0.02)
       try session.setActive(true)
+      try? session.overrideOutputAudioPort(speakerRoute ? .speaker : .none)
     } catch { return "session failed: \(error.localizedDescription)" }
     if engine.isRunning { player.play(); return "already running" }
     engine = AVAudioEngine(); player = AVAudioPlayerNode(); scheduledFrames = 0

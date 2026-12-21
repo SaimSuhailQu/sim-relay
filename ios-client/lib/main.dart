@@ -1030,7 +1030,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             style: const TextStyle(color: platinum,
                 fontWeight: FontWeight.w700)));
   }
-  bool speaker = true;
+  // Call audio route: earpiece by default (v1.6.2 fix — was hardcoded
+  // speaker=true, so every call was on loudspeaker). Persisted as
+  // 'speakerDefault'; Settings toggle and in-call toggle share it.
+  bool speaker = false;
+  Future<void> _setSpeaker(bool v) async {
+    if (mounted) setState(() => speaker = v);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('speakerDefault', v);
+    try {
+      await Relay.audioChannel.invokeMethod('set_speaker', v);
+    } catch (_) {}
+  }
   bool callMinimized = false; // call screen tucked away, pill shows call
   bool showDtmf = false; // in-call keypad only when explicitly opened
   Timer? _tick;
@@ -1093,7 +1104,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         hapticsOn = p.getBool('haptics') ?? true;
         relay.ringMode = ringMode;
         relay.hapticsOn = hapticsOn;
+        speaker = p.getBool('speakerDefault') ?? false;
       });
+      // Tell native the desired route now, so it is applied at call
+      // start even if the user never touches the in-call toggle.
+      Relay.audioChannel.invokeMethod('set_speaker', speaker)
+          .catchError((_) => null);
     });
     relay.onOtpAutoCopy = (otp) {
       Clipboard.setData(ClipboardData(text: otp));
@@ -1493,13 +1509,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       side: const BorderSide(color: cardBorderHi)),
                   icon: Icon(speaker ? Icons.volume_up : Icons.hearing, size: 18),
                   label: Text(speaker ? 'Speaker' : 'Earpiece'),
-                  onPressed: () async {
-                    setState(() => speaker = !speaker);
-                    try {
-                      await Relay.audioChannel
-                          .invokeMethod('set_speaker', speaker);
-                    } catch (_) {}
-                  }),
+                  onPressed: () => _setSpeaker(!speaker)),
               if (relay.callState == 'active' || relay.callState == 'holding') ...[
                 OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(foregroundColor: platinum,
@@ -3129,6 +3139,23 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     ''),
                 _healthRow('Internet relay (gateway side)',
                     relay.health['relayConnected'] == true, ''),
+              ])),
+              const SizedBox(height: 20),
+              _section('Call audio'),
+              GlassCard(margin: EdgeInsets.zero, child: Column(children: [
+                SwitchListTile(
+                  activeColor: green,
+                  title: const Text('Speaker by default',
+                      style: TextStyle(color: ink)),
+                  subtitle: const Text(
+                      'Off = calls start on the earpiece. On = calls '
+                      'start on loudspeaker. The in-call Speaker/Earpiece '
+                      'button changes and remembers the same choice. '
+                      'Bluetooth/headphones still win when connected.',
+                      style: TextStyle(color: dim)),
+                  value: speaker,
+                  onChanged: (v) => _setSpeaker(v),
+                ),
               ])),
               const SizedBox(height: 20),
               _section('Security'),
