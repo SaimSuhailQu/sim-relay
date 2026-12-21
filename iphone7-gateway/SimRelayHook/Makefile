@@ -8,7 +8,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = SimRelayHook
 SimRelayHook_FILES = ControlHook.xm AudioHook.xm
-SimRelayHook_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function
+SimRelayHook_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function -Wno-error=arc-performSelector-leaks
 SimRelayHook_FRAMEWORKS = Foundation AudioToolbox
 SimRelayHook_LIBRARIES = substrate
 
