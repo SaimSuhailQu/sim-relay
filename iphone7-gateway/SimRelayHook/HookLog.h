@@ -11,9 +11,9 @@
 #include <sys/stat.h>
 
 static inline const char *sr_proc_name(void) {
-    extern char *getprogname(void);
-    const char *n = getprogname();
-    return n ? n : "?";
+    // .xm files are ObjC++; NSProcessInfo avoids getprogname decl clashes.
+    NSString *n = [[NSProcessInfo processInfo] processName];
+    return n.length ? n.UTF8String : "?";
 }
 static inline int sr_proc_is(const char *name) {
     return strcmp(sr_proc_name(), name) == 0;
