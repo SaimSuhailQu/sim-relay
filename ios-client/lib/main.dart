@@ -788,6 +788,14 @@ class Relay {
         diag('Gateway diagnostics received (Settings → Share)');
         gatewayDiagnostics = '${o['text'] ?? ''}';
         break;
+      case 'test_tone':
+        diag('TEST TONE from gateway — starting audio engine, route in next line');
+        testToneUntil = DateTime.now().add(const Duration(seconds: 4));
+        startAudio();
+        Future.delayed(const Duration(seconds: 4), () {
+          if (callState != 'active' && !answering) stopAudio();
+        });
+        break;
       case 'diag':
         diag('Gateway: ${o['message']}');
         break;
@@ -967,6 +975,7 @@ class Relay {
   }
   Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
   bool _droppedAudioLogged = false;
+  DateTime? testToneUntil;
   void _playAudio(Uint8List frame) {
     // Count reception BEFORE the play gate: ↓0 must mean no frames
     // arrived, not frames dropped by state/owner gating.
@@ -981,7 +990,8 @@ class Relay {
     _lastFrameAt = DateTime.now();
     // Only during an active call on the answering device. Idle frames
     // must never reach native play() (it used to auto-start the mic).
-    if ((callState != 'active' && callState != 'holding' && !answering) || !isCallOwner) {
+    final toneActive = testToneUntil != null && DateTime.now().isBefore(testToneUntil!);
+    if (((callState != 'active' && callState != 'holding' && !answering) || !isCallOwner) && !toneActive) {
       if (!_droppedAudioLogged) {
         _droppedAudioLogged = true;
         diag('Audio frame received but not played: state=$callState owner=$isCallOwner');

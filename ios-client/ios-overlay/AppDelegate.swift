@@ -245,7 +245,8 @@ import LocalAuthentication
     }
     do { try engine.start() } catch { return "engine failed: \(error.localizedDescription)" }
     player.play()
-    return "running in=\(Int(inFormat.sampleRate))Hz"
+    let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+    return "running in=\(Int(inFormat.sampleRate))Hz route=[\(route)] category=\(session.category.rawValue) mode=\(session.mode.rawValue) dropped=\(droppedFrames)"
   }
 
   // Background keepalive: silent looping playback keeps the app (and its

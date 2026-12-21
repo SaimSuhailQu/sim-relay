@@ -222,6 +222,14 @@ class MainActivity : Activity() {
                 if (svc == null) { startGateway(); Toast.makeText(this@MainActivity, "Gateway starting — tap again in a few seconds", Toast.LENGTH_LONG).show() }
                 else { svc.sendTestRing(); Toast.makeText(this@MainActivity, "Test ring sent — iPhone should ring 'Test ring'", Toast.LENGTH_LONG).show() }
                 refreshCall() } })
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Send test tone to iPhone"
+            setOnClickListener {
+                val svc = GatewayService.instance
+                if (svc == null) { startGateway(); Toast.makeText(this@MainActivity, "Gateway starting — tap again in a few seconds", Toast.LENGTH_LONG).show() }
+                else { svc.sendTestTone(); Toast.makeText(this@MainActivity, "Test tone sent — iPhone should play 1kHz for 2s", Toast.LENGTH_LONG).show() }
+                refreshCall() } })
+        root.addView(tv("Tone bypasses call capture: tone heard but call silent = S8 capture blocked; tone silent = return path/iPhone playback bug.", 13f, "#8E8E93"))
         root.addView(tv("Checks the connection only: if the iPhone rings \"Test ring\", pairing is fine and only call detection needs fixing. If it does not ring, the connection is the problem.", 13f, "#8E8E93"))
         root.addView(tv("5 · Help & diagnostics", 18f, "#3CDC78"))
         root.addView(tv("Diagnostics log — share this when reporting a problem", 16f))

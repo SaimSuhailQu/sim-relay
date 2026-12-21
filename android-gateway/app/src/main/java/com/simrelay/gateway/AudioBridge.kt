@@ -98,6 +98,14 @@ class AudioBridge(private val ctx: Context,
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.mode = AudioManager.MODE_IN_CALL
+            try {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    .build()
+                diag("Audio focus request ($reason): result=${am.requestAudioFocus(req)}")
+            } catch (e: Exception) { diag("Audio focus request failed: ${e.message}") }
             if (mode == "acoustic") {
                 am.isSpeakerphoneOn = true
                 diag("Privacy route ($reason): Speaker pickup — NOT private, people near S8 can hear (${amState()})")

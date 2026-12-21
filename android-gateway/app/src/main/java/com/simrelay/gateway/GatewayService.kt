@@ -503,7 +503,7 @@ class GatewayService : Service() {
 
     // ---------- transport (protocol v2, encrypted) ----------
     private fun upgradeErrorText() =
-        "Gateway updated to SIM Relay v1.6.4 (encrypted protocol). " +
+        "Gateway updated to SIM Relay v1.6.5 (encrypted protocol). " +
         "Update this iPhone app too — both sides must update, then re-pair by QR if asked."
     private fun startLocalServer() {
         try { server?.stop() } catch (e: Exception) { }
@@ -514,7 +514,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.6.4")) } catch (e: Exception) { }
+                    "gwVersion" to "1.6.5")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -665,12 +665,12 @@ class GatewayService : Service() {
     }
     /** Diagnostics export text (no pairing code/secret inside). */
     fun diagnosticsExport(): String {
-        // v1.6.4: recent diag lines FIRST-class in the export. The
+        // v1.6.5: recent diag lines FIRST-class in the export. The
         // old 80-line cap let audit/header noise push per-source
         // capture lines out before the user shared the log, so a
         // capture=0 report arrived with no capture evidence at all.
         val log = synchronized(diagLog) { diagLog.take(300) }
-        return "SIM Relay gateway diagnostics v1.6.4\n" +
+        return "SIM Relay gateway diagnostics v1.6.5\n" +
             callControlSummary() +
             "\n\nDiagnostics (newest first, ${log.size} lines):\n" +
             log.joinToString("\n").ifBlank { "(empty)" } +
@@ -698,7 +698,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.6.4",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.6.5",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -899,7 +899,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.6.4"))
+                    "gwVersion" to "1.6.5"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -995,7 +995,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.6.4"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.6.5"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }
@@ -1018,6 +1018,7 @@ class GatewayService : Service() {
             "audio_stop" -> { audio?.stop(); broadcastStatus() }
             "set_audio_mode" -> { Prefs.setAudioMode(this, o.optString("mode", "voicecall")); broadcastStatus() }
             "test_ring" -> sendTestRing()
+            "test_tone" -> sendTestTone()
             "reject_waiting" -> {
                 if (CallService.instance?.rejectWaiting() == true) diag("Waiting call rejected from iPhone")
                 else diag("Reject waiting: no waiting call")
@@ -1268,6 +1269,44 @@ class GatewayService : Service() {
     }
     /** Self-test: fake incoming ring to every client, isolating
      *  transport+client from SIM detection. Auto-missed after 20s. */
+
+    /** v1.6.5 verification gate: 1kHz tone S8 -> iPhone bypassing
+     *  AudioRecord entirely. Tone heard + captured=0 on a call =
+     *  S8 cellular capture block, IP/iPhone RX intact. Tone silent =
+     *  return path / iOS RX bug. Owner-only during a call; idle, all
+     *  authed paired handsets (tone only, no call audio). */
+    fun sendTestTone() {
+        val owner = callOwnerId
+        broadcast(msg("test_tone", "ownerId" to (owner ?: "")))
+        diag("TEST TONE 1kHz sending to ${owner ?: "all paired handsets (idle)"} — bypasses AudioRecord capture")
+        Thread {
+            var sent = 0
+            for (f in 0 until 100) { // 2s, 20ms frames, 16kHz PCM16
+                val frame = ByteArray(640)
+                for (i in 0 until 320) {
+                    val t = (f * 320 + i) / 16000.0
+                    val v = (kotlin.math.sin(2 * kotlin.math.PI * 1000 * t) * 8000).toInt()
+                    frame[i * 2] = (v and 0xFF).toByte()
+                    frame[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+                }
+                for (sess in allSessions()) {
+                    if (!sess.authed) continue
+                    if (owner != null && sess.deviceId != owner) continue
+                    synchronized(sess.sendLock) {
+                        try {
+                            val env = sess.encryptAudio(frame)
+                            if (sess.transport == "local")
+                                sessionsByConn.entries.firstOrNull { it.value === sess }?.key?.send(env)
+                            else if (relayAuthed) relayClient?.send(env)
+                        } catch (e: Exception) { }
+                    }
+                }
+                sent++
+                Thread.sleep(20)
+            }
+            diag("TEST TONE done: $sent frames sent")
+        }.start()
+    }
     fun sendTestRing() {
         if (lastEmittedState in listOf("ringing","active","dialing") && !testCallActive) {
             diag("Test ring skipped: real call in progress ($lastEmittedState)"); return }
@@ -1389,7 +1428,7 @@ class GatewayService : Service() {
             "9" to ToneGenerator.TONE_DTMF_9, "*" to ToneGenerator.TONE_DTMF_S, "#" to ToneGenerator.TONE_DTMF_P)
         tones[digit]?.let { ToneGenerator(AudioManager.STREAM_VOICE_CALL, 100).startTone(it, 200) }
     }
-    /** v1.6.4: Speaker pickup (acoustic) may have been left selected
+    /** v1.6.5: Speaker pickup (acoustic) may have been left selected
      *  from earlier silent-audio troubleshooting — the v1.6.3 log
      *  ended on source=MIC and the user could hear the call on the
      *  S8. Reset to Normal/private once on upgrade; re-selecting
@@ -1400,7 +1439,7 @@ class GatewayService : Service() {
         prefs.edit().putBoolean("audioModeMigrated164", true).apply()
         if (Prefs.audioMode(this) == "acoustic") {
             Prefs.setAudioMode(this, "voicecall")
-            diag("Audio mode reset: Speaker pickup -> Normal/private (v1.6.4 privacy; re-select Speaker pickup only if Normal is silent — NOT private)")
+            diag("Audio mode reset: Speaker pickup -> Normal/private (v1.6.5 privacy; re-select Speaker pickup only if Normal is silent — NOT private)")
         }
     }
     private fun startAudio() {
