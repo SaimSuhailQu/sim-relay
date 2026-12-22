@@ -52,11 +52,15 @@ nohup sh -c 'sleep 5; launchctl bootstrap system /var/jb/Library/LaunchDaemons/c
 echo "== Reloading tweak daemons"
 killall -9 callservicesd mediaserverd 2>/dev/null || true
 
+echo "== Rotating pairing secret (old secret was logged)"
+"$PY" -c "import json,secrets,os; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)) if os.path.exists(p) else {}; c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('secret rotated - re-pair XS')" 2>&1 || true
 echo "== Starting bridge"
 launchctl bootout system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" 2>/dev/null || true
 launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" || true
 launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null || true
 sleep 3
+for i in 1 2 3 4 5 6 7 8 9 10; do { [ -S /var/jb/tmp/simrelay_ctrl.sock ] || [ -S /tmp/simrelay_ctrl.sock ]; } && break; sleep 1; done
+ls -la /tmp/simrelay_* 2>/dev/null || true
 
 echo "== Status"
 ls -la "$JB/tmp"/simrelay_* 2>/dev/null || echo "(no simrelay files in $JB/tmp yet)"

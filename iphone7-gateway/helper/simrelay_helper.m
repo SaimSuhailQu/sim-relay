@@ -94,8 +94,8 @@ static NSDictionary *handle(NSDictionary *req) {
             "echo '== tweak files'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* /var/jb/usr/lib/TweakInject/SimRelayHook.* 2>&1; plutil -p /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1 || cat /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1; echo; "
             "echo '== daemons ps'; ps -ax 2>/dev/null | grep -E 'callservicesd|mediaserverd|simrelay' | grep -v grep; "
             "echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
-            "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* 2>&1; "
-            "echo '== hook log (injection proof)'; tail -n 40 /var/jb/tmp/simrelay_hook.log 2>&1; "
+            "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
+            "echo '== hook log (injection proof)'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; "
             "echo '== bridge launchctl'; launchctl print system/com.simrelay.bridge 2>&1 | head -n 25; "
             "echo '== helper launchctl'; launchctl print system/com.simrelay.helper 2>&1 | head -n 12; "
             "echo '== bridge log'; tail -n 60 /var/jb/tmp/simrelay_bridge.log 2>&1", &ex);
@@ -126,12 +126,12 @@ static NSDictionary *handle(NSDictionary *req) {
             "launchctl kickstart -k system/com.simrelay.helper 2>&1; echo \"[kickstart helper exit $?]\"; "
             "echo '== bootstrap bridge'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; echo \"[bootstrap bridge exit $?]\"; "
             "launchctl kickstart -k system/com.simrelay.bridge 2>&1; echo \"[kickstart bridge exit $?]\" ; "
-            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; echo \"[killall exit $?]\" ; sleep 4; "
-            "echo '== sockets after repair'; ls -la /var/jb/tmp/simrelay_* 2>&1; "
-            "echo '== hook log'; tail -n 40 /var/jb/tmp/simrelay_hook.log 2>&1; "
+            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; echo \"[killall exit $?]\" ; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; if { [ -S /var/jb/tmp/simrelay_ctrl.sock ] || [ -S /tmp/simrelay_ctrl.sock ]; } && { [ -S /var/jb/tmp/simrelay_audio.sock ] || [ -S /tmp/simrelay_audio.sock ]; }; then break; fi; done; for n in ctrl audio; do [ -S /tmp/simrelay_$n.sock ] && [ ! -S /var/jb/tmp/simrelay_$n.sock ] && ln -sf /tmp/simrelay_$n.sock /var/jb/tmp/simrelay_$n.sock; [ -S /var/jb/tmp/simrelay_$n.sock ] && [ ! -S /tmp/simrelay_$n.sock ] && ln -sf /var/jb/tmp/simrelay_$n.sock /tmp/simrelay_$n.sock; done; "
+            "echo '== sockets after repair'; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
+            "echo '== hook log'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
             "echo '== verdict'; "
-            "[ -S /var/jb/tmp/simrelay_ctrl.sock ] && echo 'LEG ctrl socket OK' || echo 'LEG ctrl socket MISSING - tweak not injected into callservicesd'; "
-            "[ -S /var/jb/tmp/simrelay_audio.sock ] && echo 'LEG audio socket OK' || echo 'LEG audio socket MISSING - tweak not injected into mediaserverd'; "
+            "{ [ -S /var/jb/tmp/simrelay_ctrl.sock ] || [ -S /tmp/simrelay_ctrl.sock ]; } && echo 'LEG ctrl socket OK' || echo 'LEG ctrl socket MISSING - tweak not injected into callservicesd'; "
+            "{ [ -S /var/jb/tmp/simrelay_audio.sock ] || [ -S /tmp/simrelay_audio.sock ]; } && echo 'LEG audio socket OK' || echo 'LEG audio socket MISSING - tweak not injected into mediaserverd'; "
             "[ -f /var/jb/tmp/simrelay_hook.log ] && echo 'LEG hook log present - injection happened, read lines above' || echo 'LEG hook log MISSING - dylib never loaded in any filtered process (filter/ElleKit/blacklist leg)'", &ex);
         ok = [out containsString:@"LEG ctrl socket OK"];
     } else if ([cmd isEqualToString:@"rotate_secret"]) {

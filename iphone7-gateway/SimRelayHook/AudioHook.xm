@@ -33,6 +33,7 @@
 #import "HookLog.h"
 
 #define AUDIO_SOCK "/var/jb/tmp/simrelay_audio.sock"
+#define AUDIO_SOCK_ALT "/tmp/simrelay_audio.sock"
 #define FRAME_SAMPLES 320          // 20 ms @ 16 kHz
 #define FRAME_BYTES (FRAME_SAMPLES * 2)
 
@@ -100,9 +101,9 @@ static void *audio_client_reader(void *arg) {
 }
 
 static void *accept_loop(void *arg) {
-    (void)arg;
+    int listenFd = arg ? *(int*)arg : gListenFd;
     for (;;) {
-        int fd = accept(gListenFd, NULL, NULL);
+        int fd = accept(listenFd, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) continue;
             usleep(200 * 1000);
@@ -119,33 +120,17 @@ static void *accept_loop(void *arg) {
     return NULL;
 }
 
+static int bind_one(const char *path){
+ unlink(path); int fd=socket(AF_UNIX,SOCK_STREAM,0);
+ if(fd<0){sr_hook_log("audio","socket() failed errno=%d %s",errno,strerror(errno));return -1;}
+ struct sockaddr_un addr;memset(&addr,0,sizeof(addr));addr.sun_family=AF_UNIX;strncpy(addr.sun_path,path,sizeof(addr.sun_path)-1);
+ if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))!=0){sr_hook_log("audio","bind %s failed errno=%d %s (sandbox?)",path,errno,strerror(errno));close(fd);return -1;}
+ chmod(path,0666); if(listen(fd,2)!=0){close(fd);return -1;} sr_hook_log("audio","listening on %s",path); return fd;}
 static void start_audio_server(void) {
-    mkdir("/var/jb/tmp", 0777);
-    unlink(AUDIO_SOCK);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) { sr_hook_log("audio", "socket() failed errno=%d %s", errno, strerror(errno)); return; }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, AUDIO_SOCK, sizeof(addr.sun_path) - 1);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        sr_hook_log("audio", "bind %s failed errno=%d %s (sandbox?)", AUDIO_SOCK, errno, strerror(errno));
-        close(fd);
-        return;
-    }
-    chmod(AUDIO_SOCK, 0666);
-    if (listen(fd, 2) != 0) {
-        sr_hook_log("audio", "listen failed errno=%d %s", errno, strerror(errno));
-        close(fd);
-        return;
-    }
-    sr_hook_log("audio", "listening on %s", AUDIO_SOCK);
-    gListenFd = fd;
-    pthread_t th;
-    if (pthread_create(&th, NULL, accept_loop, NULL) == 0) pthread_detach(th);
-    if (pthread_create(&th, NULL, sender_loop, NULL) == 0) pthread_detach(th);
+ mkdir("/var/jb/tmp",0777); const char *paths[]={AUDIO_SOCK,AUDIO_SOCK_ALT}; int started=0;
+ for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; if(gListenFd<0)gListenFd=fd; int *arg=malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th); started=1;}
+ if(started){pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);}
 }
-
 // ---------------------------------------------------------------------------
 // Resampling + format helpers
 // ---------------------------------------------------------------------------

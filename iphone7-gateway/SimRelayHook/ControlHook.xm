@@ -27,6 +27,7 @@
 #import "HookLog.h"
 
 #define CTRL_SOCK "/var/jb/tmp/simrelay_ctrl.sock"
+#define CTRL_SOCK_ALT "/tmp/simrelay_ctrl.sock"
 #define AUDIO_SOCK "/var/jb/tmp/simrelay_audio.sock"
 
 static int gListenFd = -1;
@@ -391,9 +392,9 @@ static void *sr_client_reader(void *arg) {
 }
 
 static void *sr_accept_loop(void *arg) {
-    (void)arg;
+    int listenFd = arg ? *(int*)arg : gListenFd;
     for (;;) {
-        int fd = accept(gListenFd, NULL, NULL);
+        int fd = accept(listenFd, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) continue;
             usleep(200 * 1000);
@@ -412,32 +413,25 @@ static void *sr_accept_loop(void *arg) {
     return NULL;
 }
 
-static void sr_start_server(void) {
-    mkdir("/var/jb/tmp", 0777);
-    unlink(CTRL_SOCK);
+static int sr_bind_one(const char *path) {
+    unlink(path);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) { sr_hook_log("ctrl", "socket() failed errno=%d %s", errno, strerror(errno)); return; }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, CTRL_SOCK, sizeof(addr.sun_path) - 1);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        sr_hook_log("ctrl", "bind %s failed errno=%d %s (sandbox?)", CTRL_SOCK, errno, strerror(errno));
-        close(fd);
-        return;
-    }
-    chmod(CTRL_SOCK, 0666);
-    if (listen(fd, 2) != 0) {
-        sr_hook_log("ctrl", "listen failed errno=%d %s", errno, strerror(errno));
-        close(fd);
-        return;
-    }
-    sr_hook_log("ctrl", "listening on %s", CTRL_SOCK);
-    gListenFd = fd;
-    pthread_t th;
-    if (pthread_create(&th, NULL, sr_accept_loop, NULL) == 0) pthread_detach(th);
+    if (fd < 0) { sr_hook_log("ctrl", "socket() failed errno=%d %s", errno, strerror(errno)); return -1; }
+    struct sockaddr_un addr; memset(&addr,0,sizeof(addr)); addr.sun_family=AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path)-1);
+    if (bind(fd,(struct sockaddr*)&addr,sizeof(addr))!=0) { sr_hook_log("ctrl","bind %s failed errno=%d %s (sandbox?)",path,errno,strerror(errno)); close(fd); return -1; }
+    chmod(path,0666);
+    if (listen(fd,2)!=0) { sr_hook_log("ctrl","listen %s failed errno=%d",path,errno); close(fd); return -1; }
+    sr_hook_log("ctrl","listening on %s",path); return fd;
 }
-
+static void sr_start_server(void) {
+    mkdir("/var/jb/tmp",0777);
+    const char *paths[]={CTRL_SOCK,CTRL_SOCK_ALT};
+    for(int i=0;i<2;i++){int fd=sr_bind_one(paths[i]); if(fd<0)continue; if(gListenFd<0)gListenFd=fd;
+      // accept loop reads gListenFd; pass fd via heap int for alt
+      int *arg=malloc(sizeof(int)); *arg=fd;
+      pthread_t th; if(pthread_create(&th,NULL,sr_accept_loop,arg)==0)pthread_detach(th);}
+}
 __attribute__((constructor))
 static void sr_control_init(void) {
     sr_hook_log("ctor", "SimRelayHook loaded");

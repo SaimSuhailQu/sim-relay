@@ -51,9 +51,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.1/com.simrelay.iphone7gateway_0.5.1_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.2/com.simrelay.iphone7gateway_0.5.2_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.4.1";
+static NSString *const kAppVersion = @"0.4.2";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -1026,7 +1026,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.1)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.2)");
     [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
     // shows exactly when main thread stopped responding.
@@ -1229,7 +1229,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.1/SimRelayGateway-0.4.1.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.2/SimRelayGateway-0.4.2.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1396,6 +1396,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [diag appendFormat:@"\nLAST ACTION: %@\n%@\n\nBRIDGE LOG TAIL\n%@\n",
      self.lastActionTitle ?: @"", self.lastActionOutput ?: @"",
      self.bridgeLogTail ?: @""];
+    [diag appendFormat:@"\nHOOK LOG\n%@\n%@\nPOSTINST LOG\n%@\n",
+     [self readTail:@"/var/jb/tmp/simrelay_hook.log" maxBytes:8192] ?: @"(none /var/jb/tmp)",
+     [self readTail:@"/tmp/simrelay_hook.log" maxBytes:8192] ?: @"(none /tmp)",
+     [self readTail:@"/var/jb/tmp/simrelay_postinst.log" maxBytes:8192] ?: @"(none)"];
     [diag appendFormat:@"\nBREADCRUMB LOG\n%@\n", SRReadBreadcrumbs()];
     [UIPasteboard generalPasteboard].string = diag;
     [self showAlert:@"Copied"
@@ -1523,10 +1527,11 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
         SRBreadcrumb(@"refresh leg: sockets stat");
         // Sockets
-        for (NSArray *spec in @[@[@"ctrl", @"Control socket", kCtrlSock],
-                                @[@"audio", @"Audio socket", kAudioSock]]) {
+        for (NSArray *spec in @[@[@"ctrl", @"Control socket", kCtrlSock, @"/tmp/simrelay_ctrl.sock"],
+                                @[@"audio", @"Audio socket", kAudioSock, @"/tmp/simrelay_audio.sock"]]) {
             BOOL sock = NO;
             BOOL exists = SRPathExists(spec[2], NULL, &sock);
+            if (!exists || !sock) { BOOL s2=NO; if (SRPathExists(spec[3], NULL, &s2) && s2) { exists=YES; sock=YES; } }
             [entries addObject:[self entry:spec[0] title:spec[1]
                 value:exists ? [NSString stringWithFormat:@"%@ %@\nmodified %@",
                                 spec[2], sock ? @"(socket)" : @"(exists, NOT a socket!)",
@@ -1755,7 +1760,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.4.1");
+    SRBreadcrumb(@"main start v0.4.2");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
