@@ -91,7 +91,9 @@ static NSDictionary *handle(NSDictionary *req) {
         out = runShell(@"echo \"helper uid=$(id -u)\"; "
             "echo '== dpkg'; /var/jb/usr/bin/dpkg-query -W -f='${Package} ${Version} ${Status}\\n' com.simrelay.iphone7gateway 2>&1; "
             "echo '== ellekit'; ls -d /var/jb/Library/MobileSubstrate/DynamicLibraries 2>&1; ls /var/jb/usr/lib/libellekit.dylib /var/jb/Library/Frameworks/CydiaSubstrate.framework 2>&1; "
-            "echo '== tweak files'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* 2>&1; cat /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1; echo; "
+            "echo '== tweak files'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* /var/jb/usr/lib/TweakInject/SimRelayHook.* 2>&1; plutil -p /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1 || cat /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1; echo; "
+            "echo '== daemons ps'; ps -ax 2>/dev/null | grep -E 'callservicesd|mediaserverd|simrelay' | grep -v grep; "
+            "echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
             "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* 2>&1; "
             "echo '== hook log (injection proof)'; tail -n 40 /var/jb/tmp/simrelay_hook.log 2>&1; "
             "echo '== bridge launchctl'; launchctl print system/com.simrelay.bridge 2>&1 | head -n 25; "
@@ -112,6 +114,30 @@ static NSDictionary *handle(NSDictionary *req) {
         out = runShell(@"killall -9 callservicesd mediaserverd 2>&1; sleep 3; "
             "ls -la /var/jb/tmp/simrelay_* 2>&1; tail -n 20 /var/jb/tmp/simrelay_hook.log 2>&1", &ex);
         ok = [out containsString:@"simrelay_ctrl.sock"];
+    } else if ([cmd isEqualToString:@"repair_all"]) {
+        // One-tap repair: bootstrap/kickstart helper+bridge, restart target
+        // daemons so ElleKit re-injects, then report exact legs.
+        out = runShell(@"echo \"repair uid=$(id -u)\"; "
+            "mkdir -p /var/jb/tmp /var/jb/etc/simrelay; "
+            "for d in /var/jb/usr/lib/TweakInject; do if [ -d $d ]; then "
+            "ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib $d/SimRelayHook.dylib 2>&1; "
+            "ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist $d/SimRelayHook.plist 2>&1; fi; done; "
+            "echo '== bootstrap helper'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[bootstrap helper exit $?]\"; "
+            "launchctl kickstart -k system/com.simrelay.helper 2>&1; echo \"[kickstart helper exit $?]\"; "
+            "echo '== bootstrap bridge'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; echo \"[bootstrap bridge exit $?]\"; "
+            "launchctl kickstart -k system/com.simrelay.bridge 2>&1; echo \"[kickstart bridge exit $?]\" ; "
+            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; echo \"[killall exit $?]\" ; sleep 4; "
+            "echo '== sockets after repair'; ls -la /var/jb/tmp/simrelay_* 2>&1; "
+            "echo '== hook log'; tail -n 40 /var/jb/tmp/simrelay_hook.log 2>&1; "
+            "echo '== verdict'; "
+            "[ -S /var/jb/tmp/simrelay_ctrl.sock ] && echo 'LEG ctrl socket OK' || echo 'LEG ctrl socket MISSING - tweak not injected into callservicesd'; "
+            "[ -S /var/jb/tmp/simrelay_audio.sock ] && echo 'LEG audio socket OK' || echo 'LEG audio socket MISSING - tweak not injected into mediaserverd'; "
+            "[ -f /var/jb/tmp/simrelay_hook.log ] && echo 'LEG hook log present - injection happened, read lines above' || echo 'LEG hook log MISSING - dylib never loaded in any filtered process (filter/ElleKit/blacklist leg)'", &ex);
+        ok = [out containsString:@"LEG ctrl socket OK"];
+    } else if ([cmd isEqualToString:@"userspace_reboot"]) {
+        out = runShell(@"echo \"userspace reboot uid=$(id -u) - phone will respring, reopen app after\"; "
+            "nohup sh -c 'sleep 2; launchctl reboot userspace' >/var/jb/tmp/simrelay_userspace.log 2>&1 & echo started", &ex);
+        ok = YES;
     } else if ([cmd isEqualToString:@"install_repair"]) {
         NSString *deb = req[@"deb"], *bridge = req[@"bridge"],
                  *plist = req[@"plist"], *script = req[@"script"];
