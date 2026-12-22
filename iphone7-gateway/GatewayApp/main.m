@@ -1500,10 +1500,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         self.payloadView.text = self.pairingPayload;
         self.qrView.image = nil;
         self.qrPlaceholder.hidden = NO;
-        self.qrPlaceholder.text = @"Pairing ready. Tap Copy Pairing Payload below,
-then paste it in SIM Relay on your other iPhone.
-(QR picture removed - it crashed this phone.)";
-        });
+        self.qrPlaceholder.text = @"Pairing ready. Tap Copy Pairing Payload below, then paste it in SIM Relay on your other iPhone. (QR picture removed - it crashed this phone.)";
     } else {
         self.pairingPayload = nil;
         self.qrView.image = nil;
