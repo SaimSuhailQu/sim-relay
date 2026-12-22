@@ -1,9 +1,19 @@
 #!/bin/sh
+exec >>/var/jb/tmp/simrelay_postinst.log 2>&1
+echo "== postinst $(date) uid=$(id -u)"
 mkdir -p /var/jb/tmp /var/jb/etc/simrelay
 chmod 755 /var/jb/usr/libexec/simrelay-helper 2>/dev/null || true
+chmod 644 /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>/dev/null || true
+chmod 755 /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib 2>/dev/null || true
+# ElleKit/Dopamine reads TweakInject; make sure tweak is visible there too.
+if [ -d /var/jb/usr/lib/TweakInject ]; then
+  ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib /var/jb/usr/lib/TweakInject/SimRelayHook.dylib
+  ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist /var/jb/usr/lib/TweakInject/SimRelayHook.plist
+fi
 launchctl bootout system/com.simrelay.helper 2>/dev/null || true
-launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null || true
-launchctl kickstart -k system/com.simrelay.helper 2>/dev/null || true
-# Reload daemons so ElleKit injects the (fixed-filter) tweak.
+launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist; echo "bootstrap helper exit $?"
+launchctl kickstart -k system/com.simrelay.helper; echo "kickstart helper exit $?"
+launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null; echo "bootstrap bridge exit $?"
 killall -9 callservicesd mediaserverd 2>/dev/null || true
+ls -la /var/jb/tmp/simrelay_* 2>/dev/null || true
 exit 0

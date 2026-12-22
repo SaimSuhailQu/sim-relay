@@ -4,7 +4,7 @@
 <key>Label</key><string>com.simrelay.helper</string>
 <key>ProgramArguments</key><array><string>/var/jb/usr/libexec/simrelay-helper</string></array>
 <key>UserName</key><string>root</string>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>5</integer><key>SessionCreate</key><true/>
 <key>StandardOutPath</key><string>/var/jb/tmp/simrelay_helper.log</string>
 <key>StandardErrorPath</key><string>/var/jb/tmp/simrelay_helper.log</string>
 </dict></plist>

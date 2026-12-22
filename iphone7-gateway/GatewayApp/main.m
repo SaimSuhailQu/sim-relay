@@ -51,9 +51,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.4.0/com.simrelay.iphone7gateway_0.4.0_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.2.0";
+static NSString *const kAppVersion = @"0.3.0";
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -458,6 +458,61 @@ static NSString *SRHelperMissingText(void) {
          "no longer pretends that route works.", kHelperSock, kDebURL];
 }
 
+
+// One-tap self-repair: revive helper without terminal. Tries, in order:
+// ping, launchctl bootstrap/kickstart (plain + persona), spawn installed
+// helper directly, spawn bundled helper, sudo -n. Each leg logged exactly.
+static BOOL SRHelperAlive(void) {
+    return SRHelperRequest(@{@"cmd": @"ping"}, 3) != nil;
+}
+static NSString *SRReviveHelper(NSString *bundledDir) {
+    NSMutableString *log = [NSMutableString stringWithString:@"== app self-repair (no terminal) ==\n"];
+    if (SRHelperAlive()) { [log appendString:@"LEG helper: already alive\n"]; return log; }
+    [log appendString:@"LEG helper: not reachable, trying revive routes\n"];
+    NSString *sh = SRFindShell() ?: @"/bin/sh";
+    NSArray<NSString *> *scripts = @[
+        @"launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[bootstrap exit $?]\"; launchctl kickstart -k system/com.simrelay.helper 2>&1; echo \"[kickstart exit $?]\"",
+        @"sudo -n launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[sudo bootstrap exit $?]\"; sudo -n launchctl kickstart -k system/com.simrelay.helper 2>&1; echo \"[sudo kickstart exit $?]\"",
+    ];
+    for (NSString *s in scripts) {
+        for (NSNumber *persona in @[@NO, @YES]) {
+            NSDictionary *r = SRSpawnCapture(sh, @[@"-c",
+                [NSString stringWithFormat:@"export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin; echo \"[uid=$(id -u)]\"; %@", s]],
+                persona.boolValue, 20);
+            [log appendFormat:@"-- launchctl %@:\n%@\n", persona.boolValue ? @"persona" : @"plain", r[@"output"] ?: @""];
+            usleep(700000);
+            if (SRHelperAlive()) { [log appendString:@"LEG helper: revived via launchctl\n"]; return log; }
+        }
+    }
+    NSMutableArray<NSString *> *helpers = [NSMutableArray arrayWithObject:@"/var/jb/usr/libexec/simrelay-helper"];
+    if (bundledDir) [helpers addObject:[bundledDir stringByAppendingPathComponent:@"simrelay-helper"]];
+    for (NSString *h in helpers) {
+        if (access(h.fileSystemRepresentation, X_OK) != 0) {
+            [log appendFormat:@"-- helper binary %@ not executable/accessible\n", h]; continue;
+        }
+        for (NSNumber *persona in @[@YES, @NO]) {
+            // Detached spawn: helper daemonises itself by staying in foreground;
+            // spawn capture with short timeout would kill it, so use nohup shell.
+            NSDictionary *r = SRSpawnCapture(sh, @[@"-c",
+                [NSString stringWithFormat:@"nohup '%@' >/var/jb/tmp/simrelay_helper_app.log 2>&1 & echo \"[spawned pid $! uid=$(id -u)]\"",
+                 [h stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]]],
+                persona.boolValue, 10);
+            [log appendFormat:@"-- spawn helper %@ %@:\n%@\n", h, persona.boolValue ? @"persona" : @"plain", r[@"output"] ?: @""];
+            for (int i = 0; i < 10 && !SRHelperAlive(); i++) usleep(400000);
+            if (SRHelperAlive()) {
+                NSDictionary *ping = SRHelperRequest(@{@"cmd": @"ping"}, 3);
+                [log appendFormat:@"LEG helper: revived by direct spawn (%@)\n", ping[@"output"] ?: @""];
+                return log;
+            }
+        }
+    }
+    [log appendString:@"LEG helper: STILL DEAD after launchctl + direct spawn + sudo routes.\n"
+        "Exact leg: app uid 501 cannot bootstrap system daemon and helper binary would not stay up. "
+        "Use Userspace Reboot button in app, re-jailbreak in Dopamine if asked, reopen app - helper LaunchDaemon should load at jailbreak. "
+        "If still dead, one-time .deb install via Filza/Sileo (link in STATUS) is the remaining route.\n"];
+    return log;
+}
+
 typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStateNeutral };
 
 @interface GatewayViewController : UIViewController <UITextFieldDelegate>
@@ -647,6 +702,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
          "briefly displaces the bridge's control connection. The bridge "
          "reconnects on its own (~1s). Do not test during a live call."
         size:12 weight:UIFontWeightRegular color:kMuted() mono:NO]];
+    [actions addArrangedSubview:[self buttonRow:@[
+        [self button:@"Repair Helper + Sockets" action:@selector(repairTapped) accent:NO],
+        [self button:@"Userspace Reboot" action:@selector(userspaceTapped) accent:NO],
+    ]]];
     [actions addArrangedSubview:[self button:@"Socket Ping"
                                       action:@selector(pingTapped) accent:NO]];
     self.numberField = [[UITextField alloc] init];
@@ -850,6 +909,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)runInstall {
     NSString *dir = [self bundledGatewayDir];
     [self performAction:@"Install / Repair Gateway" refreshAfter:YES work:^NSString *{
+        NSString *reviveLog = SRReviveHelper(dir);
         NSDictionary *r = SRHelperRequest(@{
             @"cmd": @"install_repair",
             @"deb": [dir stringByAppendingPathComponent:@"com.simrelay.iphone7gateway.deb"],
@@ -857,9 +917,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             @"plist": [dir stringByAppendingPathComponent:@"com.simrelay.bridge.plist"],
             @"script": [dir stringByAppendingPathComponent:@"install-on-phone.sh"],
         }, 300);
-        if (!r) return SRHelperMissingText();
-        return [NSString stringWithFormat:@"%@\n[app] helper ok=%@%@",
-                r[@"output"] ?: @"", [r[@"ok"] boolValue] ? @"YES" : @"NO",
+        if (!r) return [reviveLog stringByAppendingString:SRHelperMissingText()];
+        NSDictionary *rep = SRHelperRequest(@{@"cmd": @"repair_all"}, 120);
+        return [NSString stringWithFormat:@"%@\n%@\n== repair_all ==\n%@\n[app] helper ok=%@%@", reviveLog,
+                r[@"output"] ?: @"", rep[@"output"] ?: @"(repair_all no reply)", [r[@"ok"] boolValue] ? @"YES" : @"NO",
                 [r[@"ok"] boolValue]
                     ? @"\n[app] Installer reported success via helper. STATUS + pairing are the proof."
                     : @"\n[app] Installer did NOT succeed. Nothing claimed installed."];
@@ -867,9 +928,11 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 }
 
 - (void)bridgeHelperAction:(NSString *)title cmd:(NSString *)cmd {
+    NSString *dir = [self bundledGatewayDir];
     [self performAction:title refreshAfter:YES work:^NSString *{
+        NSString *reviveLog = SRReviveHelper(dir);
         NSDictionary *r = SRHelperRequest(@{@"cmd": cmd}, 90);
-        if (!r) return SRHelperMissingText();
+        if (!r) return [reviveLog stringByAppendingString:SRHelperMissingText()];
         return [NSString stringWithFormat:@"%@\n[app] helper ok=%@",
                 r[@"output"] ?: @"", [r[@"ok"] boolValue] ? @"YES" : @"NO"];
     }];
@@ -877,6 +940,25 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)startTapped { [self bridgeHelperAction:@"Start Bridge" cmd:@"start_bridge"]; }
 - (void)stopTapped { [self bridgeHelperAction:@"Stop Bridge" cmd:@"stop_bridge"]; }
 - (void)restartTapped { [self bridgeHelperAction:@"Restart Bridge" cmd:@"restart_bridge"]; }
+- (void)repairTapped { [self bridgeHelperAction:@"Repair Helper + Sockets" cmd:@"repair_all"]; }
+- (void)userspaceTapped {
+    NSString *dir = [self bundledGatewayDir];
+    [self performAction:@"Userspace Reboot" refreshAfter:NO work:^NSString *{
+        NSString *reviveLog = SRReviveHelper(dir);
+        NSDictionary *r = SRHelperRequest(@{@"cmd": @"userspace_reboot"}, 30);
+        if (r) return [NSString stringWithFormat:@"%@\n%@\n[app] Userspace reboot starting - phone resprings, reopen app, tap Repair.", reviveLog, r[@"output"] ?: @""];
+        NSString *sh = SRFindShell() ?: @"/bin/sh";
+        NSMutableString *out = [NSMutableString stringWithString:reviveLog];
+        for (NSNumber *persona in @[@YES, @NO]) {
+            NSDictionary *s = SRSpawnCapture(sh, @[@"-c",
+                @"export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin; echo \"[uid=$(id -u)]\"; launchctl reboot userspace 2>&1; echo \"[reboot exit $?]\""],
+                persona.boolValue, 15);
+            [out appendFormat:@"-- launchctl reboot %@: %@\n", persona.boolValue ? @"persona" : @"plain", s[@"output"] ?: @""];
+        }
+        [out appendString:@"[app] If phone did not respring, exact leg above: app cannot userspace-reboot. Open Dopamine -> settings/userspace reboot or re-jailbreak, then reopen app and tap Repair.\n"];
+        return out;
+    }];
+}
 
 - (void)refreshTapped { [self refreshStatus]; }
 
@@ -1072,7 +1154,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self setBusy:YES text:@"Refreshing status …"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
-        // Root helper: one status call covers launchctl, hook log, config.
+        // Auto-revive helper on refresh (no terminal), then status.
+        if (!SRHelperAlive()) { (void)SRReviveHelper([self bundledGatewayDir]); }
         NSDictionary *helper = SRHelperRequest(@{@"cmd": @"status"}, 30);
         NSString *helperOut = [helper[@"output"] isKindOfClass:[NSString class]]
             ? helper[@"output"] : nil;

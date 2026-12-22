@@ -1,1 +1,1 @@
-{ Filter = { Executables = ( "callservicesd", "mediaserverd" ); Bundles = ( "com.apple.callservicesd", "com.apple.mediaserverd" ); }; }
+{ Filter = { Executables = ( "callservicesd", "mediaserverd", "SpringBoard" ); }; }
