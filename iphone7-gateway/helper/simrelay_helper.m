@@ -81,7 +81,7 @@ static NSDictionary *handle(NSDictionary *req) {
     NSString *cmd = req[@"cmd"];
     int ex = 0; NSString *out = @""; BOOL ok = YES;
     if ([cmd isEqualToString:@"ping"]) {
-        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d", getuid(), getpid()];
+        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,install_repair,rotate_secret,userspace_reboot", getuid(), getpid()];
     } else if ([cmd isEqualToString:@"config"]) {
         NSDictionary *c = readConfig();
         return @{@"ok": @(c != nil), @"output": c ? @"config read by helper" :
@@ -134,6 +134,11 @@ static NSDictionary *handle(NSDictionary *req) {
             "[ -S /var/jb/tmp/simrelay_audio.sock ] && echo 'LEG audio socket OK' || echo 'LEG audio socket MISSING - tweak not injected into mediaserverd'; "
             "[ -f /var/jb/tmp/simrelay_hook.log ] && echo 'LEG hook log present - injection happened, read lines above' || echo 'LEG hook log MISSING - dylib never loaded in any filtered process (filter/ElleKit/blacklist leg)'", &ex);
         ok = [out containsString:@"LEG ctrl socket OK"];
+    } else if ([cmd isEqualToString:@"rotate_secret"]) {
+        // Pairing secret leaked in an old log: mint a new one, restart bridge.
+        out = runShell(@"/var/jb/usr/bin/python3 -c \"import json,secrets; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)); c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('pairing secret rotated - re-pair XS with new QR/payload')\" 2>&1; "
+            "launchctl kickstart -k system/com.simrelay.bridge 2>&1; sleep 2; tail -n 10 /var/jb/tmp/simrelay_bridge.log 2>&1", &ex);
+        ok = [out containsString:@"secret rotated"];
     } else if ([cmd isEqualToString:@"userspace_reboot"]) {
         out = runShell(@"echo \"userspace reboot uid=$(id -u) - phone will respring, reopen app after\"; "
             "nohup sh -c 'sleep 2; launchctl reboot userspace' >/var/jb/tmp/simrelay_userspace.log 2>&1 & echo started", &ex);

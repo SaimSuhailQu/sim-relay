@@ -1257,9 +1257,7 @@ def main():
         except Exception:
             host = "127.0.0.1"
     log("pairing code=%s  relay=%s" % (cfg["code"], cfg.get("relay")))
-    log("QR payload: simrelay://pair?code=%s&host=%s&relay=%s&s=%s"
-        % (cfg["code"], host, urllib.parse.quote(cfg.get("relay", ""), safe=""),
-           cfg["secret"]))
+    log("QR payload ready in gateway app (secret not logged)")
     bridge = Bridge(cfg)
     bridge.start()
     while True:

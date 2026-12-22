@@ -2,7 +2,6 @@
 # Run this ON the jailbroken iPhone 7 as root:
 #   sh install-on-phone.sh [path/to/com.simrelay.iphone7gateway_*.deb]
 # It expects simrelay_bridge.py and com.simrelay.bridge.plist next to it.
-set -e
 
 JB=/var/jb
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -32,7 +31,11 @@ if [ -z "$DEB" ]; then
 fi
 if [ -n "$DEB" ] && [ -f "$DEB" ]; then
     echo "== Installing tweak package: $DEB"
-    "$DPKG" -i "$DEB"
+    "$DPKG" -i "$DEB"; echo "[dpkg -i exit $?]"
+    "$DPKG" --configure com.simrelay.iphone7gateway 2>&1; echo "[dpkg --configure exit $?]"
+    echo "--- postinst log (plain error if half-configured):"
+    tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>/dev/null || echo "(no postinst log - postinst never ran)"
+    "$DPKG" -s com.simrelay.iphone7gateway 2>/dev/null | grep -E '^(Package|Version|Status):' || true
 else
     echo "WARN: no tweak .deb found. The bridge will be installed, but the tweak must be installed separately."
 fi
@@ -43,10 +46,8 @@ chmod 700 "$JB/etc/simrelay" 2>/dev/null || true
 install -m 755 "$DIR/simrelay_bridge.py" "$JB/usr/local/bin/simrelay_bridge.py"
 install -m 644 "$DIR/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist"
 
-echo "== Helper daemon"
-launchctl bootout system/com.simrelay.helper 2>/dev/null || true
-launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
-launchctl kickstart -k system/com.simrelay.helper 2>/dev/null || true
+echo "== Helper daemon (deferred restart: helper may be running this installer)"
+nohup sh -c 'sleep 5; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.helper 2>/dev/null' >/dev/null 2>&1 &
 
 echo "== Reloading tweak daemons"
 killall -9 callservicesd mediaserverd 2>/dev/null || true
@@ -59,11 +60,11 @@ sleep 3
 
 echo "== Status"
 ls -la "$JB/tmp"/simrelay_* 2>/dev/null || echo "(no simrelay files in $JB/tmp yet)"
-echo "--- config: $JB/etc/simrelay/gateway.json"
-cat "$JB/etc/simrelay/gateway.json" 2>/dev/null || echo "(config not created yet)"
+echo "--- config: $JB/etc/simrelay/gateway.json (secret not printed)"
+[ -f "$JB/etc/simrelay/gateway.json" ] && echo "(config exists - see QR/payload in app)" || echo "(config not created yet)"
 echo "--- log: $JB/tmp/simrelay_bridge.log"
 tail -n 15 "$JB/tmp/simrelay_bridge.log" 2>/dev/null || true
 echo "--- hook log"
 tail -n 20 "$JB/tmp/simrelay_hook.log" 2>/dev/null || true
 echo
-echo "Done. Pair with the 'QR payload' line above (and read $JB/etc/simrelay/gateway.json)."
+echo "Done. Pair with the QR / Copy Pairing Payload in the gateway app."

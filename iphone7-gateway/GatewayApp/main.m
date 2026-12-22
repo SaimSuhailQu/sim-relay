@@ -51,9 +51,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.1/com.simrelay.iphone7gateway_0.5.1_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.4.0";
+static NSString *const kAppVersion = @"0.4.1";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -1026,7 +1026,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.0)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.1)");
     [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
     // shows exactly when main thread stopped responding.
@@ -1152,9 +1152,16 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             @"script": [dir stringByAppendingPathComponent:@"install-on-phone.sh"],
         }, 300);
         if (!r) return [reviveLog stringByAppendingString:SRHelperMissingText()];
+        if ([r[@"output"] containsString:@"unknown cmd"]) {
+            return [NSString stringWithFormat:@"%@\nOld helper does not know install_repair. Next step: install the new .deb once via Filza/Sileo (link in STATUS), then tap Install / Repair again. Nothing was changed.", reviveLog];
+        }
+        // Helper restarts itself (deferred) after dpkg; wait for new helper.
+        for (int i = 0; i < 10 && !SRHelperAlive(); i++) sleep(1);
+        NSDictionary *rot = SRHelperRequest(@{@"cmd": @"rotate_secret"}, 60);
         NSDictionary *rep = SRHelperRequest(@{@"cmd": @"repair_all"}, 120);
+        NSString *rotOut = [NSString stringWithFormat:@"\n== pairing secret ==\n%@\nRe-pair XS: paste new payload (Settings > Paste & connect) or scan new QR.", rot[@"output"] ?: @"(rotate no reply - old helper; re-pair after upgrade)"];
         return [NSString stringWithFormat:@"%@\n%@\n== repair_all ==\n%@\n[app] helper ok=%@%@", reviveLog,
-                r[@"output"] ?: @"", rep[@"output"] ?: @"(repair_all no reply)", [r[@"ok"] boolValue] ? @"YES" : @"NO",
+                r[@"output"] ?: @"", [rotOut stringByAppendingFormat:@"\n%@", rep[@"output"] ?: @"(repair_all no reply)"], [r[@"ok"] boolValue] ? @"YES" : @"NO",
                 [r[@"ok"] boolValue]
                     ? @"\n[app] Installer reported success via helper. STATUS + pairing are the proof."
                     : @"\n[app] Installer did NOT succeed. Nothing claimed installed."];
@@ -1174,7 +1181,32 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)startTapped { [self bridgeHelperAction:@"Start Bridge" cmd:@"start_bridge"]; }
 - (void)stopTapped { [self bridgeHelperAction:@"Stop Bridge" cmd:@"stop_bridge"]; }
 - (void)restartTapped { [self bridgeHelperAction:@"Restart Bridge" cmd:@"restart_bridge"]; }
-- (void)repairTapped { [self bridgeHelperAction:@"Repair Helper + Sockets" cmd:@"repair_all"]; }
+- (void)repairTapped {
+    NSString *dir = [self bundledGatewayDir];
+    [self performAction:@"Repair Helper + Sockets" refreshAfter:YES work:^NSString *{
+        NSString *reviveLog = SRReviveHelper(dir);
+        NSDictionary *r = SRHelperRequest(@{@"cmd": @"repair_all"}, 120);
+        if (r && [r[@"output"] containsString:@"unknown cmd"]) {
+            // Old helper: upgrade helper+tweak from bundled .deb first.
+            NSDictionary *ins = SRHelperRequest(@{
+                @"cmd": @"install_repair",
+                @"deb": [dir stringByAppendingPathComponent:@"com.simrelay.iphone7gateway.deb"],
+                @"bridge": [dir stringByAppendingPathComponent:@"simrelay_bridge.py"],
+                @"plist": [dir stringByAppendingPathComponent:@"com.simrelay.bridge.plist"],
+                @"script": [dir stringByAppendingPathComponent:@"install-on-phone.sh"],
+            }, 300);
+            for (int i = 0; i < 10 && !SRHelperAlive(); i++) sleep(1);
+            NSDictionary *rot = SRHelperRequest(@{@"cmd": @"rotate_secret"}, 60);
+            NSDictionary *rep = SRHelperRequest(@{@"cmd": @"repair_all"}, 120);
+            return [NSString stringWithFormat:@"%@\nOld helper found - upgraded from bundled .deb first.\n%@\n== pairing secret ==\n%@\nRe-pair XS with new QR/payload.\n== repair_all (new helper) ==\n%@",
+                    reviveLog, ins[@"output"] ?: @"(install no reply)",
+                    rot[@"output"] ?: @"(rotate no reply)", rep[@"output"] ?: @"(repair no reply)"];
+        }
+        if (!r) return [reviveLog stringByAppendingString:SRHelperMissingText()];
+        return [NSString stringWithFormat:@"%@\n%@\n[app] helper ok=%@", reviveLog,
+                r[@"output"] ?: @"", [r[@"ok"] boolValue] ? @"YES" : @"NO"];
+    }];
+}
 - (void)userspaceTapped {
     NSString *dir = [self bundledGatewayDir];
     [self performAction:@"Userspace Reboot" refreshAfter:NO work:^NSString *{
@@ -1197,7 +1229,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.0/SimRelayGateway-0.4.0.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.1/SimRelayGateway-0.4.1.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1464,7 +1496,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 BOOL installed = [status containsString:@"installed"] &&
                                  ![status containsString:@"not-installed"] &&
                                  ![status containsString:@"deinstall"];
-                tweakValue = [NSString stringWithFormat:@"%@ %@ - dpkg status: %@",
+                tweakValue = [status containsString:@"half-configured"]
+                    ? [NSString stringWithFormat:@"%@ %@ HALF-INSTALLED (postinst did not finish). Tap Install / Repair - it finishes the install and shows the postinst error in Logs.", kTweakPackage, version]
+                    : [NSString stringWithFormat:@"%@ %@ - dpkg status: %@",
                               kTweakPackage, version, status];
                 tweakState = installed ? SRStateOK : SRStateWarn;
                 break;
@@ -1721,7 +1755,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.4.0");
+    SRBreadcrumb(@"main start v0.4.1");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
