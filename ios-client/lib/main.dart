@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.9';
+const appVersion = '1.6.10';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -614,7 +614,7 @@ class Relay {
           if (locked != callControlsLocked) {
             callControlsLocked = locked;
             diag(locked
-                ? '$gwLabel call controls LOCKED — nobody can answer/end from the gateway phone'
+                ? '${relay.gwLabel} call controls LOCKED — nobody can answer/end from the gateway phone'
                 : '$gwLabel call controls unlocked/off — Answer/End available on the gateway phone');
           }
         }
@@ -2946,8 +2946,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       : 'Not connected',
                       style: const TextStyle(color: ink)),
                   subtitle: Text(relay.callControlsLocked == true
-                      ? '$gwLabel call controls LOCKED (PIN) — iPhone has full control'
-                      : '$gwLabel call controls unlocked/off',
+                      ? '${relay.gwLabel} call controls LOCKED (PIN) — iPhone has full control'
+                      : '${relay.gwLabel} call controls unlocked/off',
                       style: const TextStyle(color: dim))),
               ])),
               const SizedBox(height: 20),
