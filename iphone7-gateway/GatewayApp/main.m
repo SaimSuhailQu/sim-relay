@@ -14,7 +14,7 @@
 // NOT device-proven yet: built by CI, needs a real iPhone 7 test.
 
 #import <UIKit/UIKit.h>
-// CoreImage REMOVED v0.3.3: CIContext/CIQRCodeGenerator SIGSEGV on iPhone 7 iOS 15.8.5 (crash .ips: updatePairing -> CIContext -> GLContext pc0). Pairing is payload text + Copy button only.
+// QR picture removed v0.3.4: it crashed iPhone 7 iOS 15.8.5. Pairing is payload text + Copy button only.
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -53,7 +53,7 @@ static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
 static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.3.3";
+static NSString *const kAppVersion = @"0.3.4";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -857,7 +857,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.3)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.4)");
     [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
     // shows exactly when main thread stopped responding.
@@ -1534,7 +1534,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.3.3");
+    SRBreadcrumb(@"main start v0.3.4");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

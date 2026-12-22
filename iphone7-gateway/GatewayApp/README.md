@@ -28,7 +28,7 @@ release tag `iphone7-gateway-app-v0.1.0` on pushes to `main`).
   and log tail shown as proof.
 - **Pairing** — code, en0 Wi-Fi host IP and relay from
   `/var/jb/etc/simrelay/gateway.json` (read as root when mode 600 blocks a
-  direct read), plus a CoreImage QR of the same
+  direct read), plus copyable pairing payload text (no QR picture)
   `simrelay://pair?code=…&host=…&relay=…&s=…` payload the bridge logs.
 - **Socket Ping / Dial Test** — connect to `/var/jb/tmp/simrelay_ctrl.sock`,
   send `{"cmd":"ping"}` / `{"cmd":"dial","number":…}`, and report which leg
