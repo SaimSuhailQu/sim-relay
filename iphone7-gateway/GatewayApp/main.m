@@ -53,7 +53,7 @@ static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
 static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.3.2";
+static NSString *const kAppVersion = @"0.3.3";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -341,6 +341,8 @@ static NSDictionary *SRRunRootShell(NSString *script, NSTimeInterval timeout) {
 static NSDictionary *SRSocketExchange(NSString *path, NSString *jsonLine,
                                       NSTimeInterval seconds,
                                       BOOL (^stop)(NSDictionary *json, NSString *line)) {
+    if (seconds <= 0 || seconds > 30) seconds = 5;
+    SRBreadcrumb([NSString stringWithFormat:@"socket exchange %@ timeout=%.0fs", path, seconds]);
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 #ifdef SO_NOSIGPIPE
@@ -874,8 +876,15 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.2)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.3)");
     [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
+    // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
+    // shows exactly when main thread stopped responding.
+    __block int beats = 0;
+    NSTimer *hb = [NSTimer timerWithTimeInterval:5 repeats:YES block:^(NSTimer *t) {
+        if (++beats <= 12) SRBreadcrumb([NSString stringWithFormat:@"heartbeat %d busy=%d", beats, self.busy]);
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:hb forMode:NSRunLoopCommonModes];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -1241,6 +1250,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"refresh helper exception %@: %@", e.name, e.reason]); }
         NSString *helperOut = [helper[@"output"] isKindOfClass:[NSString class]]
             ? helper[@"output"] : nil;
+        if (helperOut.length > 8000) helperOut = [helperOut substringToIndex:8000];
 
         SRBreadcrumb(@"refresh leg: jailbreak/python stat");
         // Jailbreak
@@ -1379,9 +1389,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         @try { tail = [self readTail:kBridgeLog maxBytes:32768]; }
         @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"refresh tail exception %@", e.reason]); }
         if (!tail.length && helperOut) tail = helperOut;
-        if (tail.length > 12000) {
+        if (tail.length > 4000) {
             tail = [@"…(truncated)…\n" stringByAppendingString:
-                    [tail substringFromIndex:tail.length - 12000]];
+                    [tail substringFromIndex:tail.length - 4000]];
         }
 
         // Config + pairing via helper (gateway.json is root mode 600;
@@ -1507,12 +1517,18 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             @"simrelay://pair?code=%@&host=%@&relay=%@&s=%@",
             code, host ?: @"", relayEnc ?: @"", secret];
         self.payloadView.text = self.pairingPayload;
-        self.qrView.image = SRQRImage(self.pairingPayload, 660);
-        self.qrPlaceholder.hidden = self.qrView.image != nil;
-        if (!self.qrView.image) {
-            self.qrPlaceholder.text = @"QR generation failed - use the payload text below.";
-            self.qrPlaceholder.hidden = NO;
-        }
+        NSString *payloadCopy = [self.pairingPayload copy];
+        self.qrPlaceholder.text = @"Making QR code…";
+        self.qrPlaceholder.hidden = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            UIImage *qr = SRQRImage(payloadCopy, 440);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![self.pairingPayload isEqualToString:payloadCopy]) return;
+                self.qrView.image = qr;
+                self.qrPlaceholder.hidden = qr != nil;
+                if (!qr) self.qrPlaceholder.text = @"QR generation failed - use the payload text below.";
+            });
+        });
     } else {
         self.pairingPayload = nil;
         self.qrView.image = nil;
@@ -1546,7 +1562,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.3.2");
+    SRBreadcrumb(@"main start v0.3.3");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
