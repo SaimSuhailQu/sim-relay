@@ -53,7 +53,7 @@ static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
 static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.3.1";
+static NSString *const kAppVersion = @"0.3.2";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -150,7 +150,8 @@ static NSString *SRLocalIP(void) {
 }
 
 static UIImage *SRQRImage(NSString *payload, CGFloat points) {
-    if (!payload.length) return nil;
+    if (!payload.length || payload.length > 2000) return nil;
+    @try {
     CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
     if (!filter) return nil;
     [filter setValue:[payload dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
@@ -165,6 +166,7 @@ static UIImage *SRQRImage(NSString *payload, CGFloat points) {
     UIImage *ui = [UIImage imageWithCGImage:cg];
     CGImageRelease(cg);
     return ui;
+    } @catch (NSException *e) { return nil; }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +343,9 @@ static NSDictionary *SRSocketExchange(NSString *path, NSString *jsonLine,
                                       BOOL (^stop)(NSDictionary *json, NSString *line)) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#ifdef SO_NOSIGPIPE
+    if (fd >= 0) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
+#endif
     if (fd < 0) {
         return @{@"connected": @NO, @"lines": lines,
                  @"error": [NSString stringWithFormat:@"socket() failed: %s", strerror(errno)]};
@@ -470,6 +475,11 @@ static UIColor *kBad(void)     { return SRColor(0xF87171); }
 // (2026-12-22 screenshot: Operation not permitted, uid 501), so root work
 // goes to simrelay-helper (LaunchDaemon in the .deb, uid 0).
 static NSDictionary *SRHelperRequest(NSDictionary *req, NSTimeInterval seconds) {
+    if (access(kHelperSock.fileSystemRepresentation, F_OK) != 0) {
+        SRBreadcrumb(@"helper request skipped: socket file missing");
+        return nil;
+    }
+    SRBreadcrumb([NSString stringWithFormat:@"helper request cmd=%@", req[@"cmd"]]);
     NSData *json = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
     if (!json) return nil;
     NSString *line = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
@@ -864,8 +874,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, scheduling read-only refresh");
-    dispatch_async(dispatch_get_main_queue(), ^{ [self refreshStatus]; });
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.2)");
+    [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -1220,16 +1230,19 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self setBusy:YES text:@"Refreshing status …"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        NSString *tail = nil, *code = nil, *secret = nil, *relay = nil, *host = nil;
+       @try {
         // READ-ONLY refresh (v0.3.1): no spawn/persona/sudo/helper-revive
         // here or on launch - that auto-revive crashed v0.3.0 on open.
         // Revive runs only on explicit Repair/Install/Start taps.
-        SRBreadcrumb(@"refresh start (read-only)");
+        SRBreadcrumb(@"refresh leg: start");
         NSDictionary *helper = nil;
         @try { helper = SRHelperRequest(@{@"cmd": @"status"}, 5); }
         @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"refresh helper exception %@: %@", e.name, e.reason]); }
         NSString *helperOut = [helper[@"output"] isKindOfClass:[NSString class]]
             ? helper[@"output"] : nil;
 
+        SRBreadcrumb(@"refresh leg: jailbreak/python stat");
         // Jailbreak
         BOOL isDir = NO;
         BOOL jb = SRPathExists(kJB, &isDir, NULL) && isDir;
@@ -1251,11 +1264,14 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 state:SRStateBad]];
         }
 
+        SRBreadcrumb(@"refresh leg: dpkg status read");
         // Tweak package: dpkg status file first, root dpkg-query fallback.
         NSString *tweakValue = nil;
         SRState tweakState = SRStateBad;
-        NSString *statusText = [NSString stringWithContentsOfFile:
-            @"/var/jb/var/lib/dpkg/status" encoding:NSUTF8StringEncoding error:nil];
+        NSString *statusText = nil;
+        @try { statusText = [NSString stringWithContentsOfFile:
+            @"/var/jb/var/lib/dpkg/status" encoding:NSUTF8StringEncoding error:nil]; }
+        @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"refresh dpkg exception %@", e.reason]); }
         if (statusText.length) {
             for (NSString *stanza in [statusText componentsSeparatedByString:@"\n\n"]) {
                 if (![stanza containsString:
@@ -1294,6 +1310,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         [entries addObject:[self entry:@"tweak" title:@"Tweak package (dpkg)"
                                  value:tweakValue state:tweakState]];
 
+        SRBreadcrumb(@"refresh leg: sockets stat");
         // Sockets
         for (NSArray *spec in @[@[@"ctrl", @"Control socket", kCtrlSock],
                                 @[@"audio", @"Audio socket", kAudioSock]]) {
@@ -1338,7 +1355,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             // Hook injection proof rides along in helper status.
             NSRange h1 = [helperOut rangeOfString:@"== hook log"];
             NSRange h2 = [helperOut rangeOfString:@"== bridge launchctl"];
-            if (h1.location != NSNotFound && h2.location > h1.location) {
+            if (h1.location != NSNotFound && h2.location != NSNotFound && h2.location > h1.location) {
                 bridgeValue = [bridgeValue stringByAppendingFormat:@"\n\n%@",
                     [[helperOut substringWithRange:
                         NSMakeRange(h1.location, h2.location - h1.location)]
@@ -1350,6 +1367,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             value:bridgeValue
             state:daemonRunning ? SRStateOK : (daemonLoaded ? SRStateWarn : SRStateBad)]];
 
+        SRBreadcrumb(@"refresh leg: log tail");
         // Log freshness + tail (direct read, root tail fallback).
         BOOL logExists = SRPathExists(kBridgeLog, NULL, NULL);
         [entries addObject:[self entry:@"logfresh" title:@"Bridge log freshness"
@@ -1358,7 +1376,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                             : [NSString stringWithFormat:@"%@ missing - bridge has not run yet "
                                @"(or cannot write /var/jb/tmp).", kBridgeLog]
             state:logExists ? SRStateOK : SRStateWarn]];
-        NSString *tail = [self readTail:kBridgeLog maxBytes:32768];
+        @try { tail = [self readTail:kBridgeLog maxBytes:32768]; }
+        @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"refresh tail exception %@", e.reason]); }
         if (!tail.length && helperOut) tail = helperOut;
         if (tail.length > 12000) {
             tail = [@"…(truncated)…\n" stringByAppendingString:
@@ -1385,10 +1404,11 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 ? @"helper reachable but gateway.json missing - Start Bridge, then Refresh"
                 : @"helper not reachable and direct read denied (root mode 600)";
         }
-        NSString *code = [config[@"code"] isKindOfClass:[NSString class]] ? config[@"code"] : nil;
-        NSString *secret = [config[@"secret"] isKindOfClass:[NSString class]] ? config[@"secret"] : nil;
-        NSString *relay = [config[@"relay"] isKindOfClass:[NSString class]] ? config[@"relay"] : nil;
-        NSString *host = SRLocalIP();
+        code = [config[@"code"] isKindOfClass:[NSString class]] ? config[@"code"] : nil;
+        secret = [config[@"secret"] isKindOfClass:[NSString class]] ? config[@"secret"] : nil;
+        relay = [config[@"relay"] isKindOfClass:[NSString class]] ? config[@"relay"] : nil;
+        SRBreadcrumb(@"refresh leg: config/local IP");
+        @try { host = SRLocalIP(); } @catch (NSException *e) { SRBreadcrumb(@"refresh IP exception"); }
         if (config && code.length) {
             [entries addObject:[self entry:@"config" title:@"Config (gateway.json)"
                 value:[NSString stringWithFormat:@"%@\ncode=%@ relay=%@ secret=%@%@",
@@ -1406,6 +1426,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 state:SRStateWarn]];
         }
 
+        SRBreadcrumb(@"refresh leg: bundled stat");
         // Bundled files
         NSMutableString *bundled = [NSMutableString string];
         BOOL allBundled = YES;
@@ -1432,7 +1453,17 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 SRBreadcrumbPath()]
             state:SRStateNeutral]];
 
+       } @catch (NSException *e) {
+        SRBreadcrumb([NSString stringWithFormat:@"refresh leg exception %@: %@ stack=%@", e.name, e.reason, e.callStackSymbols]);
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self setBusy:NO text:@"Status check hit a problem - see Logs. Tap Repair Helper + Sockets."];
+            [self updateLogView];
+        });
+        return;
+       }
+        SRBreadcrumb(@"refresh leg: main-thread apply");
+        dispatch_async(dispatch_get_main_queue(), ^{
+          @try {
             self.statusEntries = entries;
             for (NSDictionary *e in entries) {
                 UILabel *label = self.rowValues[e[@"key"]];
@@ -1450,6 +1481,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             [self updateLogView];
             SRBreadcrumb(@"refresh done");
             [self setBusy:NO text:@"Ready. If anything is red, tap Repair Helper + Sockets."];
+          } @catch (NSException *e) {
+            SRBreadcrumb([NSString stringWithFormat:@"refresh apply exception %@: %@", e.name, e.reason]);
+            [self setBusy:NO text:@"Status check hit a problem - see Logs. Tap Repair Helper + Sockets."];
+          }
         });
     });
 }
@@ -1509,8 +1544,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 @end
 
 int main(int argc, char *argv[]) {
+    signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.3.1");
+    SRBreadcrumb(@"main start v0.3.2");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
