@@ -288,7 +288,7 @@ static BOOL sr_dial(NSString *number, NSString **detailOut) {
         }
         [detail appendString:@"no TUCallCenter dial variant; tel: fallback"];
         *detailOut = detail;
-        return ok;
+        return NO;
     } @catch (NSException *e) {
         [detail appendFormat:@"exception %@: %@", e.name, e.reason];
         *detailOut = detail;
