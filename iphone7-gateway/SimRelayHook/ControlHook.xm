@@ -233,27 +233,64 @@ static BOOL sr_dial(NSString *number, NSString **detailOut) {
         }
         if (!handle) { *detailOut = detail; return NO; }
 
-        // Probe TUDialRequest constructors in order of likelihood.
+        // iOS 14/15 headers: TUDialRequest has NO initWithHandle: and
+        // alloc/init returns nil (device-proven). Real constructors:
+        // initWithProvider:, initWithService:(int), initWithURL:(tel:).
+        id provider = nil;
+        @try {
+            id pm = [center valueForKey:@"providerManager"];
+            if (pm) provider = [pm valueForKey:@"telephonyProvider"];
+            if (!provider) {
+                Class pmCls = NSClassFromString(@"TUCallProviderManager");
+                id pm2 = pmCls ? [[pmCls alloc] init] : nil;
+                if (!pm2 && pmCls && [pmCls instancesRespondToSelector:NSSelectorFromString(@"initWithLocalProviders")])
+                    pm2 = sr_invoke_id([pmCls alloc], NSSelectorFromString(@"initWithLocalProviders"), NULL, NULL, 0);
+                if (pm2) provider = [pm2 valueForKey:@"telephonyProvider"];
+                if (!provider && pm2) provider = [pm2 valueForKey:@"defaultProvider"];
+            }
+        } @catch (NSException *e) { [detail appendFormat:@"provider lookup threw %@; ", e.name]; }
+        [detail appendFormat:@"telephonyProvider=%@; ", provider ? @"ok" : @"nil"];
+
         id req = nil;
-        SEL r1 = NSSelectorFromString(@"initWithHandle:");
-        SEL r2 = NSSelectorFromString(@"dialRequestWithHandle:");
-        if ([reqCls instancesRespondToSelector:r1]) {
-            req = sr_invoke_id([reqCls alloc], r1, &handle, NULL, 1);
-            [detail appendFormat:@"TUDialRequest initWithHandle: -> %@; ", req ? @"ok" : @"nil"];
-        }
-        if (!req && [reqCls respondsToSelector:r2]) {
-            req = sr_invoke_id(reqCls, r2, &handle, NULL, 1);
-            [detail appendFormat:@"dialRequestWithHandle: -> %@; ", req ? @"ok" : @"nil"];
+        SEL rp = NSSelectorFromString(@"initWithProvider:");
+        if (provider && [reqCls instancesRespondToSelector:rp]) {
+            req = sr_invoke_id([reqCls alloc], rp, &provider, NULL, 1);
+            [detail appendFormat:@"initWithProvider: -> %@; ", req ? @"ok" : @"nil"];
         }
         if (!req) {
-            req = [[reqCls alloc] init];
-            [detail appendFormat:@"alloc/init -> %@; ", req ? @"ok" : @"nil"];
-            if (req) {
-                @try { [req setValue:handle forKey:@"handle"]; [detail appendString:@"set handle ok; "]; }
-                @catch (NSException *e) { [detail appendFormat:@"set handle threw %@: %@; ", e.name, e.reason]; }
+            SEL ru = NSSelectorFromString(@"initWithURL:");
+            if ([reqCls instancesRespondToSelector:ru]) {
+                NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"tel:%@", number]];
+                req = sr_invoke_id([reqCls alloc], ru, &url, NULL, 1);
+                [detail appendFormat:@"initWithURL:tel: -> %@; ", req ? @"ok" : @"nil"];
             }
         }
+        if (!req) {
+            SEL rs = NSSelectorFromString(@"initWithService:");
+            if ([reqCls instancesRespondToSelector:rs]) {
+                for (int svc = 1; svc <= 3 && !req; svc++) {
+                    int v = svc;
+                    req = sr_invoke_id([reqCls alloc], rs, &v, NULL, 1);
+                    [detail appendFormat:@"initWithService:%d -> %@; ", svc, req ? @"ok" : @"nil"];
+                }
+            }
+        }
+        if (!req) {
+            SEL r1 = NSSelectorFromString(@"initWithHandle:");
+            if ([reqCls instancesRespondToSelector:r1]) {
+                req = sr_invoke_id([reqCls alloc], r1, &handle, NULL, 1);
+                [detail appendFormat:@"initWithHandle: -> %@; ", req ? @"ok" : @"nil"];
+            }
+        }
+        if (!req) { req = [[reqCls alloc] init];
+            [detail appendFormat:@"alloc/init -> %@; ", req ? @"ok" : @"nil"]; }
         if (!req) { *detailOut = detail; return NO; }
+        // Populate every field the dial path may require.
+        @try { [req setValue:handle forKey:@"handle"]; } @catch (NSException *e) {}
+        if (provider) @try { [req setValue:provider forKey:@"provider"]; } @catch (NSException *e) {}
+        @try { [req setValue:number forKey:@"destinationID"]; } @catch (NSException *e) {}
+        @try { [req setValue:@(YES) forKey:@"hostOnCurrentDevice"]; } @catch (NSException *e) {}
+        @try { [req setValue:@(YES) forKey:@"endpointOnCurrentDevice"]; } @catch (NSException *e) {}
         @try { [req setValue:@(NO) forKey:@"showUIPrompt"]; }
         @catch (NSException *e) { [detail appendFormat:@"showUIPrompt threw %@; ", e.name]; }
 
@@ -305,6 +342,46 @@ static NSString *sr_dial_variants(id center) {
         if ([center respondsToSelector:NSSelectorFromString(n)]) [found addObject:n];
     return found.count ? [found componentsJoinedByString:@","] : @"missing(tel: fallback)";
 }
+
+static BOOL sr_open_tel_url(NSString *number) {
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"tel:%@", number]];
+    if (!url) return NO;
+    @try {
+        id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
+        if ([ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
+            id r = [ws performSelector:@selector(openSensitiveURL:withOptions:) withObject:url withObject:nil];
+            sr_hook_log("dial", "openSensitiveURL tel -> %s", r ? "ok" : "nil");
+            if (r) return YES;
+        }
+        if ([ws respondsToSelector:@selector(openURL:withOptions:)]) {
+            id r = [ws performSelector:@selector(openURL:withOptions:) withObject:url withObject:nil];
+            sr_hook_log("dial", "openURL tel -> %s", r ? "ok" : "nil");
+            if (r) return YES;
+        }
+    } @catch (NSException *e) { sr_hook_log("dial", "tel open threw %s", e.name.UTF8String); }
+    return NO;
+}
+static BOOL sr_forward_tel_to_springboard(NSString *number) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return NO;
+    struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family=AF_INET;
+    a.sin_port=htons(18767); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    struct timeval tv={2,0}; setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+    if (connect(fd,(struct sockaddr*)&a,sizeof(a))!=0){close(fd);return NO;}
+    NSString *line=[NSString stringWithFormat:@"%@\n",number];
+    const char *b=line.UTF8String; ssize_t n=write(fd,b,strlen(b)); close(fd);
+    return n==(ssize_t)strlen(b);
+}
+static void *sr_sb_tel_loop(void *arg) {
+    int lfd=(int)(intptr_t)arg;
+    for (;;) { int fd=accept(lfd,NULL,NULL); if(fd<0){usleep(200000);continue;}
+        char buf[128]={0}; ssize_t n=read(fd,buf,sizeof(buf)-1); close(fd);
+        if(n<=0) continue;
+        NSString *num=[[NSString stringWithUTF8String:buf] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        sr_hook_log("dial","SpringBoard tel request %s",num.UTF8String);
+        dispatch_async(dispatch_get_main_queue(),^{ sr_open_tel_url(num); });
+    } return NULL;
+}
+static int sr_bind_tcp(int port);
 static void sr_handle_command(NSString *line) {
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *o = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -327,20 +404,15 @@ static void sr_handle_command(NSString *line) {
         dispatch_async(dispatch_get_main_queue(), ^{
             NSString *detail = @"";
             BOOL dialOk = sr_dial(number, &detail);
-            sr_emit_event(@{ @"event": @"dial_ack", @"ok": @(dialOk),
+            if (dialOk) sr_emit_event(@{ @"event": @"dial_ack", @"ok": @YES,
                              @"number": number, @"detail": detail ?: @"" });
             if (!dialOk) {
-                // Best effort: the coretelephony URL scheme also starts a
-                // cellular call from the system's own dialer.
-                NSURL *url = [NSURL URLWithString:
-                    [NSString stringWithFormat:@"tel:%@", number]];
-                if (url) {
-                    id app = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
-                    if ([app respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
-                        [app performSelector:@selector(openSensitiveURL:withOptions:)
-                                   withObject:url withObject:nil];
-                    }
-                }
+                // tel: from callservicesd is silently dropped; SpringBoard
+                // hook (same tweak) opens it — app test call proved tel works there.
+                BOOL sent = sr_forward_tel_to_springboard(number);
+                sr_hook_log("dial", "tel fallback via SpringBoard sent=%d", sent);
+                sr_emit_event(@{ @"event": @"dial_ack", @"ok": @(sent),
+                    @"number": number, @"detail": [detail stringByAppendingString:sent ? @"; tel: via SpringBoard" : @"; tel fallback unreachable"] });
             }
         });
     } else if ([cmd isEqualToString:@"answer"]) {
@@ -466,6 +538,12 @@ static void sr_start_server(void) {
 __attribute__((constructor))
 static void sr_control_init(void) {
     sr_hook_log("ctor", "SimRelayHook loaded");
+    if (sr_proc_is("SpringBoard")) {
+        int fd = sr_bind_tcp(18767);
+        if (fd >= 0) { pthread_t th; if (pthread_create(&th,NULL,sr_sb_tel_loop,(void*)(intptr_t)fd)==0) pthread_detach(th); }
+        sr_hook_log("ctor", "SpringBoard tel fallback listening 18767 fd=%d", fd);
+        return;
+    }
     if (!sr_proc_is("callservicesd")) {
         sr_hook_log("ctor", "not callservicesd, control hook idle in this process");
         return;
