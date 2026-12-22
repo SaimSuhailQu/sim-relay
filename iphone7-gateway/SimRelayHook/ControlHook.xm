@@ -20,6 +20,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
@@ -424,11 +426,19 @@ static int sr_bind_one(const char *path) {
     if (listen(fd,2)!=0) { sr_hook_log("ctrl","listen %s failed errno=%d",path,errno); close(fd); return -1; }
     sr_hook_log("ctrl","listening on %s",path); return fd;
 }
+static int sr_bind_tcp(int port){
+ int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){sr_hook_log("ctrl","tcp socket failed errno=%d %s",errno,strerror(errno));return -1;}
+ int one=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
+ struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family=AF_INET; a.sin_port=htons(port); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ if(bind(fd,(struct sockaddr*)&a,sizeof(a))!=0){sr_hook_log("ctrl","tcp bind 127.0.0.1:%d failed errno=%d %s",port,errno,strerror(errno));close(fd);return -1;}
+ if(listen(fd,4)!=0){close(fd);return -1;} sr_hook_log("ctrl","listening tcp 127.0.0.1:%d",port); return fd;}
 static void sr_start_server(void) {
+    // TCP primary: daemon sandbox denies unix socket files (proven device).
+    int tfd=sr_bind_tcp(18765);
+    if(tfd>=0){gListenFd=tfd; int *arg=(int*)malloc(sizeof(int));*arg=tfd; pthread_t th; if(pthread_create(&th,NULL,sr_accept_loop,arg)==0)pthread_detach(th);}
     mkdir("/var/jb/tmp",0777);
     const char *paths[]={CTRL_SOCK,CTRL_SOCK_ALT};
-    for(int i=0;i<2;i++){int fd=sr_bind_one(paths[i]); if(fd<0)continue; if(gListenFd<0)gListenFd=fd;
-      // accept loop reads gListenFd; pass fd via heap int for alt
+    for(int i=0;i<2;i++){int fd=sr_bind_one(paths[i]); if(fd<0)continue;
       int *arg=(int*)malloc(sizeof(int)); *arg=fd;
       pthread_t th; if(pthread_create(&th,NULL,sr_accept_loop,arg)==0)pthread_detach(th);}
 }

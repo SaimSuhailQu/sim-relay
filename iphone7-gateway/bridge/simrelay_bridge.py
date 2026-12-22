@@ -35,6 +35,8 @@ GW_VERSION = "0.2.0"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
+CTRL_PORT = 18765
+AUDIO_PORT = 18766
 CTRL_SOCKS = ["/var/jb/tmp/simrelay_ctrl.sock", "/tmp/simrelay_ctrl.sock"]
 AUDIO_SOCKS = ["/var/jb/tmp/simrelay_audio.sock", "/tmp/simrelay_audio.sock"]
 CTRL_SOCK = CTRL_SOCKS[0]
@@ -543,12 +545,14 @@ def parse_audio(frame):
 # ---------------------------------------------------------------------------
 
 class UnixLink:
-    """Reconnecting client for one tweak UNIX socket."""
+    """Reconnecting client: localhost TCP primary (daemon sandbox denies
+    unix socket files, proven on device), unix socket fallback."""
 
-    def __init__(self, path, name, on_connect=None):
+    def __init__(self, path, name, on_connect=None, port=None):
         self.paths = path if isinstance(path, list) else [path]
         self.path = self.paths[0]
         self.name = name
+        self.port = port
         self.sock = None
         self.lock = threading.Lock()
         self.on_connect = on_connect
@@ -556,11 +560,18 @@ class UnixLink:
     def ensure(self):
         if self.sock is not None:
             return True
-        for cand in self.paths:
+        cands = ([("tcp", self.port)] if self.port else []) + [("unix", p) for p in self.paths]
+        for kind, cand in cands:
           try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(cand)
-            self.path = cand
+            if kind == "tcp":
+                s = socket.create_connection(("127.0.0.1", cand), timeout=3)
+                s.settimeout(None)
+                label = "127.0.0.1:%d" % cand
+            else:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(cand)
+                label = cand
+            self.path = label
             self.sock = s
             if self.on_connect:
                 try:
@@ -648,8 +659,8 @@ class Bridge:
         self.audio_down = 0
         self.audio_up = 0
 
-        self.ctrl = UnixLink([self.ctrl_path]+[x for x in CTRL_SOCKS if x!=self.ctrl_path], "control")
-        self.audio = UnixLink([self.audio_path]+[x for x in AUDIO_SOCKS if x!=self.audio_path], "audio")
+        self.ctrl = UnixLink([self.ctrl_path]+[x for x in CTRL_SOCKS if x!=self.ctrl_path], "control", port=int(cfg.get("ctrlPort", CTRL_PORT)))
+        self.audio = UnixLink([self.audio_path]+[x for x in AUDIO_SOCKS if x!=self.audio_path], "audio", port=int(cfg.get("audioPort", AUDIO_PORT)))
 
     # -- transport helpers -------------------------------------------------
     def _wire_send(self, sess, text=None, binary=None):

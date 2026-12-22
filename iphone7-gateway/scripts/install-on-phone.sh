@@ -36,6 +36,10 @@ if [ -n "$DEB" ] && [ -f "$DEB" ]; then
     echo "--- postinst log (plain error if half-configured):"
     tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>/dev/null || echo "(no postinst log - postinst never ran)"
     "$DPKG" -s com.simrelay.iphone7gateway 2>/dev/null | grep -E '^(Package|Version|Status):' || true
+    WANT=$("$JB/usr/bin/dpkg-deb" -f "$DEB" Version 2>/dev/null || echo "")
+    GOT=$("$DPKG" -s com.simrelay.iphone7gateway 2>/dev/null | sed -n 's/^Version: //p')
+    echo "dpkg version check: want=$WANT got=$GOT"
+    if [ -n "$WANT" ] && [ "$WANT" != "$GOT" ]; then echo "ERROR: tweak did not upgrade (want $WANT got $GOT)"; exit 3; fi
 else
     echo "WARN: no tweak .deb found. The bridge will be installed, but the tweak must be installed separately."
 fi
@@ -59,7 +63,7 @@ launchctl bootout system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" 2
 launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" || true
 launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null || true
 sleep 3
-for i in 1 2 3 4 5 6 7 8 9 10; do { [ -S /var/jb/tmp/simrelay_ctrl.sock ] || [ -S /tmp/simrelay_ctrl.sock ]; } && break; sleep 1; done
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "$PY" -c "import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18765))==0 else 1)" && break; sleep 1; done; "$PY" -c "import socket; [print('LEG',n,p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766)]]"
 ls -la /tmp/simrelay_* 2>/dev/null || true
 
 echo "== Status"

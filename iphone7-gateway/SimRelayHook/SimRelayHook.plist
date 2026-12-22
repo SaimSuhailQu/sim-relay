@@ -1,1 +1,1 @@
-{ Filter = { Executables = ( "callservicesd", "mediaserverd", "SpringBoard" ); }; }
+{ Filter = { Executables = ( "callservicesd", "mediaserverd", "SpringBoard", "CallServicesDaemon", "callservicesdaemon" ); }; }

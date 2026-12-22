@@ -1,7 +1,7 @@
 Package: com.simrelay.iphone7gateway
 Name: SIM Relay iPhone 7 Gateway
 Depends: firmware (>= 15.0), ellekit | mobilesubstrate
-Version: 0.5.3
+Version: 0.5.4
 Architecture: iphoneos-arm64
 Author: SaimSuhailQu
 Maintainer: SaimSuhailQu

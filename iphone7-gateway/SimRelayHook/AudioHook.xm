@@ -24,6 +24,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
@@ -126,9 +128,17 @@ static int bind_one(const char *path){
  struct sockaddr_un addr;memset(&addr,0,sizeof(addr));addr.sun_family=AF_UNIX;strncpy(addr.sun_path,path,sizeof(addr.sun_path)-1);
  if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))!=0){sr_hook_log("audio","bind %s failed errno=%d %s (sandbox?)",path,errno,strerror(errno));close(fd);return -1;}
  chmod(path,0666); if(listen(fd,2)!=0){close(fd);return -1;} sr_hook_log("audio","listening on %s",path); return fd;}
+static int bind_tcp(int port){
+ int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){sr_hook_log("audio","tcp socket failed errno=%d %s",errno,strerror(errno));return -1;}
+ int one=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
+ struct sockaddr_in a;memset(&a,0,sizeof(a));a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+ if(bind(fd,(struct sockaddr*)&a,sizeof(a))!=0){sr_hook_log("audio","tcp bind 127.0.0.1:%d failed errno=%d %s",port,errno,strerror(errno));close(fd);return -1;}
+ if(listen(fd,4)!=0){close(fd);return -1;} sr_hook_log("audio","listening tcp 127.0.0.1:%d",port); return fd;}
 static void start_audio_server(void) {
- mkdir("/var/jb/tmp",0777); const char *paths[]={AUDIO_SOCK,AUDIO_SOCK_ALT}; int started=0;
- for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; if(gListenFd<0)gListenFd=fd; int *arg=(int*)malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th); started=1;}
+ int started=0; int tfd=bind_tcp(18766);
+ if(tfd>=0){gListenFd=tfd;int *arg=(int*)malloc(sizeof(int));*arg=tfd;pthread_t th;if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th);started=1;}
+ mkdir("/var/jb/tmp",0777); const char *paths[]={AUDIO_SOCK,AUDIO_SOCK_ALT};
+ for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; int *arg=(int*)malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th); started=1;}
  if(started){pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);}
 }
 // ---------------------------------------------------------------------------

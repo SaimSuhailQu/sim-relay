@@ -94,7 +94,7 @@ static NSDictionary *handle(NSDictionary *req) {
             "echo '== tweak files'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* /var/jb/usr/lib/TweakInject/SimRelayHook.* 2>&1; plutil -p /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1 || cat /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1; echo; "
             "echo '== daemons ps'; ps -ax 2>/dev/null | grep -E 'callservicesd|mediaserverd|simrelay' | grep -v grep; "
             "echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
-            "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
+            "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; /var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766)]]\" 2>&1; "
             "echo '== hook log (injection proof)'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; "
             "echo '== bridge launchctl'; launchctl print system/com.simrelay.bridge 2>&1 | head -n 25; "
             "echo '== helper launchctl'; launchctl print system/com.simrelay.helper 2>&1 | head -n 12; "
@@ -113,7 +113,7 @@ static NSDictionary *handle(NSDictionary *req) {
     } else if ([cmd isEqualToString:@"restart_daemons"]) {
         out = runShell(@"killall -9 callservicesd mediaserverd 2>&1; sleep 3; "
             "ls -la /var/jb/tmp/simrelay_* 2>&1; tail -n 20 /var/jb/tmp/simrelay_hook.log 2>&1", &ex);
-        ok = [out containsString:@"simrelay_ctrl.sock"];
+        ok = [out containsString:@"LEG ctrl tcp OK"] || [out containsString:@"simrelay_ctrl.sock"];
     } else if ([cmd isEqualToString:@"repair_all"]) {
         // One-tap repair: bootstrap/kickstart helper+bridge, restart target
         // daemons so ElleKit re-injects, then report exact legs.
@@ -126,14 +126,14 @@ static NSDictionary *handle(NSDictionary *req) {
             "launchctl kickstart -k system/com.simrelay.helper 2>&1; echo \"[kickstart helper exit $?]\"; "
             "echo '== bootstrap bridge'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; echo \"[bootstrap bridge exit $?]\"; "
             "launchctl kickstart -k system/com.simrelay.bridge 2>&1; echo \"[kickstart bridge exit $?]\" ; "
-            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; echo \"[killall exit $?]\" ; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; if { [ -S /var/jb/tmp/simrelay_ctrl.sock ] || [ -S /tmp/simrelay_ctrl.sock ]; } && { [ -S /var/jb/tmp/simrelay_audio.sock ] || [ -S /tmp/simrelay_audio.sock ]; }; then break; fi; done; for n in ctrl audio; do [ -S /tmp/simrelay_$n.sock ] && [ ! -S /var/jb/tmp/simrelay_$n.sock ] && ln -sf /tmp/simrelay_$n.sock /var/jb/tmp/simrelay_$n.sock; [ -S /var/jb/tmp/simrelay_$n.sock ] && [ ! -S /tmp/simrelay_$n.sock ] && ln -sf /var/jb/tmp/simrelay_$n.sock /tmp/simrelay_$n.sock; done; "
+            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; echo \"[killall exit $?]\" ; for i in $(seq 1 15); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18766)) else 1)\" && break; done; "
             "echo '== sockets after repair'; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
             "echo '== hook log'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
             "echo '== verdict'; "
-            "{ [ -S /var/jb/tmp/simrelay_ctrl.sock ] || [ -S /tmp/simrelay_ctrl.sock ]; } && echo 'LEG ctrl socket OK' || echo 'LEG ctrl socket MISSING - tweak not injected into callservicesd'; "
-            "{ [ -S /var/jb/tmp/simrelay_audio.sock ] || [ -S /tmp/simrelay_audio.sock ]; } && echo 'LEG audio socket OK' || echo 'LEG audio socket MISSING - tweak not injected into mediaserverd'; "
+            " /var/jb/usr/bin/python3 -c \"import socket; print('LEG ctrl tcp OK' if socket.socket().connect_ex(('127.0.0.1',18765))==0 else 'LEG ctrl tcp MISSING - tweak not injected into callservicesd')\"; "
+            " /var/jb/usr/bin/python3 -c \"import socket; print('LEG audio tcp OK' if socket.socket().connect_ex(('127.0.0.1',18766))==0 else 'LEG audio tcp MISSING - tweak not injected into mediaserverd')\"; "
             "[ -f /var/jb/tmp/simrelay_hook.log ] && echo 'LEG hook log present - injection happened, read lines above' || echo 'LEG hook log MISSING - dylib never loaded in any filtered process (filter/ElleKit/blacklist leg)'", &ex);
-        ok = [out containsString:@"LEG ctrl socket OK"];
+        ok = [out containsString:@"LEG ctrl tcp OK"];
     } else if ([cmd isEqualToString:@"rotate_secret"]) {
         // Pairing secret leaked in an old log: mint a new one, restart bridge.
         out = runShell(@"/var/jb/usr/bin/python3 -c \"import json,secrets; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)); c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('pairing secret rotated - re-pair XS with new QR/payload')\" 2>&1; "

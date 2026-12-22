@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <libgen.h>
 
 static inline const char *sr_proc_name(void) {
     // .xm files are ObjC++; NSProcessInfo avoids getprogname decl clashes.
@@ -16,7 +17,10 @@ static inline const char *sr_proc_name(void) {
     return n.length ? n.UTF8String : "?";
 }
 static inline int sr_proc_is(const char *name) {
-    return strcmp(sr_proc_name(), name) == 0;
+    if (strcmp(sr_proc_name(), name) == 0) return 1;
+    NSArray *args = [[NSProcessInfo processInfo] arguments];
+    NSString *exe = args.count ? args[0] : @"";
+    return strcmp(exe.lastPathComponent.UTF8String ?: "", name) == 0;
 }
 static inline void sr_hook_log(const char *tag, const char *fmt, ...) {
     char msg[1024];

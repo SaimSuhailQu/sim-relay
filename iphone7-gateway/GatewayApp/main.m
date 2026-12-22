@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <ifaddrs.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <net/if.h>
 
 extern char **environ;
@@ -42,7 +43,8 @@ int posix_spawnattr_set_persona_gid_np(posix_spawnattr_t *attr, gid_t gid);
 #endif
 
 static NSString *const kJB = @"/var/jb";
-static NSString *const kCtrlSock = @"/var/jb/tmp/simrelay_ctrl.sock";
+static NSString *const kCtrlSock = @"tcp:18765";
+static NSString *const kAudioSockTCP = @"tcp:18766";
 static NSString *const kAudioSock = @"/var/jb/tmp/simrelay_audio.sock";
 static NSString *const kConfigPath = @"/var/jb/etc/simrelay/gateway.json";
 static NSString *const kBridgeLog = @"/var/jb/tmp/simrelay_bridge.log";
@@ -51,9 +53,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.3/com.simrelay.iphone7gateway_0.5.3_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.4/com.simrelay.iphone7gateway_0.5.4_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.4.3";
+static NSString *const kAppVersion = @"0.4.4";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -325,7 +327,8 @@ static NSDictionary *SRSocketExchange(NSString *path, NSString *jsonLine,
     if (seconds <= 0 || seconds > 30) seconds = 5;
     SRBreadcrumb([NSString stringWithFormat:@"socket exchange %@ timeout=%.0fs", path, seconds]);
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    BOOL isTCP = [path hasPrefix:@"tcp:"];
+    int fd = socket(isTCP ? AF_INET : AF_UNIX, SOCK_STREAM, 0);
 #ifdef SO_NOSIGPIPE
     if (fd >= 0) { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
 #endif
@@ -334,17 +337,21 @@ static NSDictionary *SRSocketExchange(NSString *path, NSString *jsonLine,
                  @"error": [NSString stringWithFormat:@"socket() failed: %s", strerror(errno)]};
     }
     struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
+    struct sockaddr_in taddr;
+    memset(&addr, 0, sizeof(addr)); memset(&taddr, 0, sizeof(taddr));
     addr.sun_family = AF_UNIX;
-    if (path.length >= sizeof(addr.sun_path)) {
+    if (!isTCP && path.length >= sizeof(addr.sun_path)) {
         close(fd);
         return @{@"connected": @NO, @"lines": lines, @"error": @"socket path too long"};
     }
-    strncpy(addr.sun_path, path.fileSystemRepresentation, sizeof(addr.sun_path) - 1);
+    if (!isTCP) strncpy(addr.sun_path, path.fileSystemRepresentation, sizeof(addr.sun_path) - 1);
+    taddr.sin_family = AF_INET;
+    taddr.sin_port = htons((uint16_t)[[path substringFromIndex:4] intValue]);
+    taddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     // Non-blocking connect with a short deadline, then select-driven reads.
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int rc = isTCP ? connect(fd, (struct sockaddr *)&taddr, sizeof(taddr)) : connect(fd, (struct sockaddr *)&addr, sizeof(addr));
     if (rc != 0 && errno != EINPROGRESS) {
         NSString *err = [NSString stringWithFormat:@"connect(%@) failed: %s (%d)",
                          path, strerror(errno), errno];
@@ -372,6 +379,7 @@ static NSDictionary *SRSocketExchange(NSString *path, NSString *jsonLine,
         }
     }
     fcntl(fd, F_SETFL, flags);
+    if (!jsonLine.length) { close(fd); return @{@"connected": @YES, @"lines": lines, @"error": @""}; }
     NSString *wire = [jsonLine stringByAppendingString:@"\n"];
     const char *bytes = wire.UTF8String;
     size_t left = strlen(bytes);
@@ -1027,7 +1035,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.3)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.4)");
     [self setBusy:NO text:@"Ready. Checking helper, auto-reviving if needed..."];
     // Auto-revive helper once per launch, background, guarded timeouts.
     // Route: sudo NOPASSWD exact revive script (deb-installed), then
@@ -1247,7 +1255,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.3/SimRelayGateway-0.4.3.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.4/SimRelayGateway-0.4.4.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1544,21 +1552,21 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                                  value:tweakValue state:tweakState]];
 
         SRBreadcrumb(@"refresh leg: sockets stat");
-        // Sockets
-        for (NSArray *spec in @[@[@"ctrl", @"Control socket", kCtrlSock, @"/tmp/simrelay_ctrl.sock"],
-                                @[@"audio", @"Audio socket", kAudioSock, @"/tmp/simrelay_audio.sock"]]) {
-            BOOL sock = NO;
-            BOOL exists = SRPathExists(spec[2], NULL, &sock);
-            if (!exists || !sock) { BOOL s2=NO; if (SRPathExists(spec[3], NULL, &s2) && s2) { exists=YES; sock=YES; } }
+        // Control/audio are localhost TCP (daemon sandbox denies unix files).
+        for (NSArray *spec in @[@[@"ctrl", @"Control link (callservicesd)", kCtrlSock],
+                                @[@"audio", @"Audio link (mediaserverd)", kAudioSockTCP]]) {
+            NSDictionary *probe = SRSocketExchange(spec[2], [spec[0] isEqualToString:@"ctrl"] ? @"{\"cmd\":\"ping\"}" : @"", 1.5,
+                ^BOOL(NSDictionary *json, NSString *line) { return YES; });
+            BOOL up = [probe[@"connected"] boolValue];
+            // Audio port has no JSON reply; connected alone is proof.
             [entries addObject:[self entry:spec[0] title:spec[1]
-                value:exists ? [NSString stringWithFormat:@"%@ %@\nmodified %@",
-                                spec[2], sock ? @"(socket)" : @"(exists, NOT a socket!)",
-                                SRAgeString(spec[2])]
-                             : [NSString stringWithFormat:@"Not ready yet - tap Repair Helper + Sockets. "
-                                @"(Technical: %@ missing, tweak not loaded in %@.)",
-                                spec[2],
+                value:up ? [NSString stringWithFormat:@"Ready - %@ listening on 127.0.0.1:%@",
+                                [spec[0] isEqualToString:@"ctrl"] ? @"callservicesd hook" : @"mediaserverd hook",
+                                [spec[2] substringFromIndex:4]]
+                         : [NSString stringWithFormat:@"Not ready yet - tap Repair Helper + Sockets. (Technical: 127.0.0.1:%@ not listening, tweak not loaded in %@.)",
+                                [spec[2] substringFromIndex:4],
                                 [spec[0] isEqualToString:@"ctrl"] ? @"callservicesd" : @"mediaserverd"]
-                state:exists && sock ? SRStateOK : SRStateBad]];
+                state:up ? SRStateOK : SRStateBad]];
         }
 
         // Helper + bridge via helper daemon (persona route proven denied).
@@ -1778,7 +1786,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.4.3");
+    SRBreadcrumb(@"main start v0.4.4");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
