@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.7';
+const appVersion = '1.6.8';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
