@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.3';
+const appVersion = '1.6.6';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -2490,6 +2490,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         final devName = TextEditingController(text: p.getString('deviceName') ?? 'iPhone');
         var mode = activeGw?.mode ?? p.getString('mode') ?? 'auto';
         var keepalive = p.getBool('keepalive') ?? true;
+        final pasteCtrl = TextEditingController();
         Widget field(TextEditingController c, String label) => Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: TextField(controller: c, style: const TextStyle(color: ink),
@@ -2729,6 +2730,61 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       if (!mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
                           content: Text('Pairing filled from QR — connecting…')));
+                    })),
+                  const SizedBox(height: 14),
+                  const Align(alignment: Alignment.centerLeft,
+                      child: Text('Paste pairing from iPhone 7 gateway',
+                          style: TextStyle(color: ink, fontWeight: FontWeight.w700))),
+                  const Padding(padding: EdgeInsets.only(top: 4, bottom: 8),
+                      child: Text('On the iPhone 7 tap Copy Pairing Payload, send it to this iPhone, paste it here. It fills everything and connects by itself.',
+                          style: TextStyle(color: dim, fontSize: 12))),
+                  TextField(controller: pasteCtrl, minLines: 2, maxLines: 4,
+                      style: const TextStyle(color: ink, fontSize: 12),
+                      decoration: const InputDecoration(
+                          labelText: 'Pairing payload (simrelay://pair?...)',
+                          hintText: 'Paste here')),
+                  const SizedBox(height: 10),
+                  SizedBox(width: double.infinity, child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: platinum,
+                        side: const BorderSide(color: cardBorderHi),
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14))),
+                    icon: const Icon(Icons.content_paste),
+                    label: const Text('Paste & connect',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    onPressed: () async {
+                      var text = pasteCtrl.text.trim();
+                      if (text.isEmpty) {
+                        final clip = await Clipboard.getData('text/plain');
+                        text = (clip?.text ?? '').trim();
+                        if (text.isNotEmpty) pasteCtrl.text = text;
+                      }
+                      final start = text.indexOf('simrelay://pair?');
+                      if (start > 0) text = text.substring(start);
+                      text = text.split(RegExp(r'\s')).first;
+                      final q = parsePairingQr(text);
+                      if (q == null) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                            content: Text('That paste is not a pairing payload. On the iPhone 7 tap Copy Pairing Payload and paste the whole simrelay://pair?... text.')));
+                        return;
+                      }
+                      setSheet(() {
+                        code.text = q['code']!;
+                        if (q['host']!.isNotEmpty) host.text = q['host']!;
+                        if (q['relay']!.isNotEmpty) relayUrl.text = q['relay']!;
+                        mode = 'auto';
+                      });
+                      await saveActiveGatewayPairing(p,
+                          code: code.text, host: host.text,
+                          relayUrl: relayUrl.text, mode: 'auto',
+                          secret: q['secret']);
+                      relay.diag('Paired by pasted payload into ${relay.gatewayName} - connecting (auto)');
+                      relay.connect();
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                          content: Text('Pairing saved - connecting to gateway...')));
                     })),
                   const SizedBox(height: 12),
                   SizedBox(width: double.infinity, child: FilledButton(

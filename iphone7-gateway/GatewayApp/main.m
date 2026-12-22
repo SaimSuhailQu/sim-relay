@@ -14,7 +14,7 @@
 // NOT device-proven yet: built by CI, needs a real iPhone 7 test.
 
 #import <UIKit/UIKit.h>
-// QR picture removed v0.3.5: it crashed iPhone 7 iOS 15.8.5. Pairing is payload text + Copy button only.
+// QR is manually drawn (pure C encoder below): CoreImage QR crashed iPhone 7.
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -53,7 +53,7 @@ static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
 static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.3.5";
+static NSString *const kAppVersion = @"0.4.0";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -547,6 +547,173 @@ static NSString *SRReviveHelper(NSString *bundledDir) {
     return log;
 }
 
+// SRQR-BEGIN manually drawn QR encoder (byte mode, EC level M, mask 0,
+// versions 1-10). Pure C, no CoreImage/GPU: CoreImage QR crashed this
+// iPhone 7 (CIContext GLContext SIGSEGV, ips 2026-12-22).
+static uint8_t srqr_exp[512], srqr_log[256];
+static void srqr_gf_init(void){int x=1;for(int i=0;i<255;i++){srqr_exp[i]=(uint8_t)x;srqr_log[x]=(uint8_t)i;x<<=1;if(x&0x100)x^=0x11d;}for(int i=255;i<512;i++)srqr_exp[i]=srqr_exp[i-255];}
+static uint8_t srqr_mul(uint8_t a,uint8_t b){return (a&&b)?srqr_exp[srqr_log[a]+srqr_log[b]]:0;}
+static const int srqr_total[11]={0,26,44,70,100,134,172,196,242,292,346};
+static const int srqr_ec[11]={0,10,16,26,18,24,16,18,22,22,26};
+static const int srqr_blocks[11]={0,1,1,1,2,2,4,4,4,5,5};
+static const int srqr_align[11][3]={{0,0,0},{0,0,0},{6,18,0},{6,22,0},{6,26,0},{6,30,0},{6,34,0},{6,22,38},{6,24,42},{6,26,46},{6,28,50}};
+static int srqr_size; static uint8_t srqr_mod[57*57], srqr_fun[57*57];
+static void srqr_set(int x,int y,int v){if(x>=0&&x<srqr_size&&y>=0&&y<srqr_size){srqr_mod[y*57+x]=(uint8_t)v;srqr_fun[y*57+x]=1;}}
+static int srqr_getbit(int x,int i){return (x>>i)&1;}
+static void srqr_draw_format(int mask){
+    int data=mask;
+    int rem=data;
+    for(int i=0;i<10;i++) rem=(rem<<1)^(((rem>>9)&1)*0x537);
+    int bits=((data<<10)|rem)^0x5412;
+    for(int i=0;i<=5;i++) srqr_set(8,i,srqr_getbit(bits,i));
+    srqr_set(8,7,srqr_getbit(bits,6));
+    srqr_set(8,8,srqr_getbit(bits,7));
+    srqr_set(7,8,srqr_getbit(bits,8));
+    for(int i=9;i<15;i++) srqr_set(14-i,8,srqr_getbit(bits,i));
+    for(int i=0;i<8;i++) srqr_set(srqr_size-1-i,8,srqr_getbit(bits,i));
+    for(int i=8;i<15;i++) srqr_set(8,srqr_size-15+i,srqr_getbit(bits,i));
+    srqr_set(8,srqr_size-8,1);
+}
+static void srqr_draw_function(int version){
+    int n=srqr_size;
+    for(int i=0;i<n;i++){ srqr_set(6,i,i%2==0); srqr_set(i,6,i%2==0); }
+    const int corners[3][2]={{0,0},{n-7,0},{0,n-7}};
+    for(int c=0;c<3;c++){
+        int cx=corners[c][0], cy=corners[c][1];
+        for(int dy=-1;dy<=7;dy++)for(int dx=-1;dx<=7;dx++){
+            int v=(dx>=0&&dx<=6&&(dy==0||dy==6))||(dy>=0&&dy<=6&&(dx==0||dx==6))
+                ||(dx>=2&&dx<=4&&dy>=2&&dy<=4);
+            srqr_set(cx+dx,cy+dy,v);
+        }
+    }
+    int na = version==1?0:(version<=6?2:3);
+    for(int i=0;i<na;i++)for(int j=0;j<na;j++){
+        int cx=srqr_align[version][i], cy=srqr_align[version][j];
+        if((cx==6&&cy==6)||(cx==6&&cy==n-7)||(cx==n-7&&cy==6)) continue;
+        for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++)
+            srqr_set(cx+dx,cy+dy, dx==2||dx==-2||dy==2||dy==-2||(dx==0&&dy==0));
+    }
+    srqr_draw_format(0);
+    if(version>=7){
+        int rem=version;
+        for(int i=0;i<12;i++) rem=(rem<<1)^(((rem>>11)&1)*0x1f25);
+        int bits=(version<<12)|rem;
+        for(int i=0;i<18;i++){
+            int v=srqr_getbit(bits,i);
+            srqr_set(n-11+i%3,i/3,v);
+            srqr_set(i/3,n-11+i%3,v);
+        }
+    }
+}
+static int SRQREncode(const char *text, uint8_t *out){
+    srqr_gf_init();
+    int len=(int)strlen(text);
+    int version=0, dataCW=0;
+    for(int v=1;v<=10;v++){
+        int dcw=srqr_total[v]-srqr_ec[v]*srqr_blocks[v];
+        int headerBits=4+(v<=9?8:16);
+        if(headerBits+len*8<=dcw*8){version=v;dataCW=dcw;break;}
+    }
+    if(!version) return 0;
+    uint8_t data[216]; memset(data,0,sizeof(data));
+    int bitpos=0;
+    #define SRQR_PUT(val,bits) do{int srqrv=(val);for(int srqri=(bits)-1;srqri>=0;srqri--){if((srqrv>>srqri)&1)data[bitpos>>3]|=(uint8_t)(0x80>>(bitpos&7));bitpos++;}}while(0)
+    SRQR_PUT(0x4,4);
+    SRQR_PUT(len, version<=9?8:16);
+    for(int i=0;i<len;i++) SRQR_PUT((uint8_t)text[i],8);
+    int capBits=dataCW*8;
+    int term=capBits-bitpos; if(term>4)term=4;
+    bitpos+=term;
+    while(bitpos%8) bitpos++;
+    for(int pad=0;bitpos<capBits;pad^=1){ SRQR_PUT(pad?0x11:0xEC,8); }
+    #undef SRQR_PUT
+    int nb=srqr_blocks[version], ec=srqr_ec[version];
+    int shortTotal=srqr_total[version]/nb;
+    int longBlocks=srqr_total[version]%nb;
+    int shortData=shortTotal-ec;
+    uint8_t blocks[5][64]; int blockLen[5];
+    uint8_t ecc[5][26];
+    uint8_t divisor[26]; memset(divisor,0,sizeof(divisor)); divisor[ec-1]=1;
+    int root=1;
+    for(int i=0;i<ec;i++){
+        for(int j=0;j<ec;j++){
+            divisor[j]=srqr_mul(divisor[j],(uint8_t)root);
+            if(j+1<ec) divisor[j]^=divisor[j+1];
+        }
+        root=srqr_mul((uint8_t)root,0x02);
+    }
+    int offset=0;
+    for(int b=0;b<nb;b++){
+        int blen=shortData+(b>=nb-longBlocks?1:0);
+        blockLen[b]=blen;
+        memcpy(blocks[b],data+offset,blen); offset+=blen;
+        uint8_t rem[26]; memset(rem,0,sizeof(rem));
+        for(int i=0;i<blen;i++){
+            int factor=blocks[b][i]^rem[0];
+            memmove(rem,rem+1,ec-1); rem[ec-1]=0;
+            for(int j=0;j<ec;j++) rem[j]^=srqr_mul(divisor[j],(uint8_t)factor);
+        }
+        memcpy(ecc[b],rem,ec);
+    }
+    uint8_t result[346]; int rlen=0;
+    int maxLen=shortData+1;
+    for(int i=0;i<maxLen;i++)for(int b=0;b<nb;b++)
+        if(i<blockLen[b]) result[rlen++]=blocks[b][i];
+    for(int i=0;i<ec;i++)for(int b=0;b<nb;b++) result[rlen++]=ecc[b][i];
+    srqr_size=version*4+17;
+    memset(srqr_mod,0,sizeof(srqr_mod)); memset(srqr_fun,0,sizeof(srqr_fun));
+    srqr_draw_function(version);
+    int n=srqr_size, bitIdx=0, totalBits=rlen*8;
+    for(int right=n-1;right>=1;right-=2){
+        if(right==6) right=5;
+        for(int vert=0;vert<n;vert++){
+            for(int j=0;j<2;j++){
+                int x=right-j;
+                int upward=((right+1)&2)==0;
+                int y=upward?n-1-vert:vert;
+                if(!srqr_fun[y*57+x]){
+                    int v=0;
+                    if(bitIdx<totalBits) v=(result[bitIdx>>3]>>(7-(bitIdx&7)))&1;
+                    bitIdx++;
+                    if((x+y)%2==0) v^=1;
+                    srqr_mod[y*57+x]=(uint8_t)v;
+                }
+            }
+        }
+    }
+    srqr_draw_format(0);
+    for(int y=0;y<n;y++)for(int x=0;x<n;x++) out[y*n+x]=srqr_mod[y*57+x];
+    return n;
+}
+// SRQR-END
+
+
+// Render QR modules into a UIImage with a plain bitmap context (no GPU).
+static UIImage *SRQRImage(NSString *payload) {
+    static uint8_t modules[57*57];
+    int n = SRQREncode(payload.UTF8String ?: "", modules);
+    if (n <= 0) return nil;
+    int border = 4, scale = 8, dim = (n + border*2) * scale;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, dim, dim, 8, dim, cs,
+                                             (CGBitmapInfo)kCGImageAlphaNone);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, dim, dim));
+    CGContextSetGrayFillColor(ctx, 0.0, 1.0);
+    for (int y = 0; y < n; y++) for (int x = 0; x < n; x++)
+        if (modules[y*n+x])
+            CGContextFillRect(ctx, CGRectMake((x+border)*scale,
+                              dim-(y+border+1)*scale, scale, scale));
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!img) return nil;
+    UIImage *ui = [UIImage imageWithCGImage:img];
+    CGImageRelease(img);
+    return ui;
+}
+
 typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStateNeutral };
 
 @interface GatewayViewController : UIViewController <UITextFieldDelegate>
@@ -859,7 +1026,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.5)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.0)");
     [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
     // shows exactly when main thread stopped responding.
@@ -1030,7 +1197,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.3.5/SimRelayGateway-0.3.5.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.0/SimRelayGateway-0.4.0.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1517,13 +1684,14 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             @"simrelay://pair?code=%@&host=%@&relay=%@&s=%@",
             code, host ?: @"", relayEnc ?: @"", secret];
         self.payloadView.text = self.pairingPayload;
-        self.qrView.image = nil;
-        self.qrPlaceholder.hidden = NO;
-        self.qrPlaceholder.text = @"Pairing ready. Tap Copy Pairing Payload below, then paste it in SIM Relay on your other iPhone. (QR picture removed - it crashed this phone.)";
+        self.qrView.image = SRQRImage(self.pairingPayload);
+        self.qrPlaceholder.hidden = self.qrView.image != nil;
+        self.qrPlaceholder.text = @"Pairing ready. Scan this QR with SIM Relay on your other iPhone, or tap Copy Pairing Payload and paste it there - it connects by itself.";
     } else {
         self.pairingPayload = nil;
         self.qrView.image = nil;
         self.qrPlaceholder.hidden = NO;
+        self.qrPlaceholder.text = @"No pairing yet. Tap Install / Repair, then Start Bridge - your QR and code appear here.";
         self.payloadView.text = @"QR payload will appear here once gateway.json exists "
                                 @"(Install / Repair, then Start Bridge, then Refresh).";
     }
@@ -1553,7 +1721,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.3.5");
+    SRBreadcrumb(@"main start v0.4.0");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
