@@ -14,7 +14,7 @@
 // NOT device-proven yet: built by CI, needs a real iPhone 7 test.
 
 #import <UIKit/UIKit.h>
-// QR picture removed v0.3.4: it crashed iPhone 7 iOS 15.8.5. Pairing is payload text + Copy button only.
+// QR picture removed v0.3.5: it crashed iPhone 7 iOS 15.8.5. Pairing is payload text + Copy button only.
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -53,7 +53,7 @@ static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
 static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.3.4";
+static NSString *const kAppVersion = @"0.3.5";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -745,6 +745,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         [self button:@"Restart Bridge" action:@selector(restartTapped) accent:NO],
         [self button:@"Refresh" action:@selector(refreshTapped) accent:NO],
     ]]];
+    [actions addArrangedSubview:[self button:@"Check Update (TrollStore one-tap)"
+                                      action:@selector(updateTapped) accent:NO]];
     [actions addArrangedSubview:[self label:
         @"Socket Ping and Dial Test connect to the tweak control socket, which "
          "briefly displaces the bridge's control connection. The bridge "
@@ -857,7 +859,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.4)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.3.5)");
     [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
     // shows exactly when main thread stopped responding.
@@ -1025,6 +1027,23 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     }];
 }
 
+- (void)updateTapped {
+    // TrollStore one-tap install scheme; URL is this version's IPA.
+    // Bump with kAppVersion each release.
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.3.5/SimRelayGateway-0.3.5.ipa";
+    NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
+                     [NSCharacterSet URLQueryAllowedCharacterSet]];
+    NSURL *url = [NSURL URLWithString:
+        [NSString stringWithFormat:@"apple-magnifier://install?url=%@", enc]];
+    SRBreadcrumb([NSString stringWithFormat:@"update tap %@", url]);
+    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL ok) {
+        if (!ok) {
+            [self showAlert:@"TrollStore link did not open"
+                    message:[NSString stringWithFormat:
+                @"Open this link in Safari instead:\n%@", ipa]];
+        }
+    }];
+}
 - (void)refreshTapped { [self refreshStatus]; }
 
 - (void)pingTapped {
@@ -1534,7 +1553,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.3.4");
+    SRBreadcrumb(@"main start v0.3.5");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
