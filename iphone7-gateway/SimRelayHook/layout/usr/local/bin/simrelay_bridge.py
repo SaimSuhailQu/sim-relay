@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.1"
+GW_VERSION = "0.3.2"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -651,6 +651,7 @@ class Bridge:
         self.audio_started = False
         self.audio_down = 0
         self.audio_up = 0
+        self.device = {"battery": -1, "charging": False, "signalLevel": -1, "carrier": ""}
 
         self.ctrl = UnixLink([self.ctrl_path]+[x for x in CTRL_SOCKS if x!=self.ctrl_path], "control", port=int(cfg.get("ctrlPort", CTRL_PORT)))
         self.audio = UnixLink([self.audio_path]+[x for x in AUDIO_SOCKS if x!=self.audio_path], "audio", port=int(cfg.get("audioPort", AUDIO_PORT)))
@@ -975,8 +976,15 @@ class Bridge:
             else:
                 gw_state = "idle"
             number = self.call["number"]
+        d = self.device
         self.broadcast_text({"type": "status", "sim": "iPhone 7 · SIM",
-                             "callState": gw_state, "callNumber": number})
+                             "callState": gw_state, "callNumber": number,
+                             "battery": d.get("battery", -1),
+                             "charging": bool(d.get("charging")),
+                             "signalLevel": d.get("signalLevel", -1),
+                             "carrier": d.get("carrier", ""),
+                             "audioSent": self.audio_down,
+                             "audioRecv": self.audio_up})
 
     def broadcast_call_state(self, state, number, name, owner):
         self.broadcast_text({"type": "call_state", "state": state,
@@ -1072,6 +1080,24 @@ class Bridge:
                 self.ctrl.drop()
                 time.sleep(0.5)
 
+    def device_loop(self):
+        while True:
+            try:
+                sk = socket.create_connection(("127.0.0.1", 18767), timeout=3)
+                sk.sendall(b"status\n")
+                data = b""
+                while b"\n" not in data:
+                    chunk = sk.recv(1024)
+                    if not chunk: break
+                    data += chunk
+                sk.close()
+                o = json.loads(data.decode("utf-8", "replace").strip() or "{}")
+                if isinstance(o, dict) and o:
+                    self.device.update(o)
+            except Exception:
+                pass
+            time.sleep(15)
+
     def audio_loop(self):
         """Read downlink PCM from the tweak's audio socket and forward it
         encrypted to the call owner only."""
@@ -1097,7 +1123,7 @@ class Bridge:
     def on_downlink(self, frame):
         with self.lock:
             owner = self.call.get("ownerId")
-            active = self.call.get("state") in ("active", "holding")
+            active = self.call.get("state") in ("active", "holding", "dialing")
         if not owner:
             if not getattr(self, "_no_owner_logged", False):
                 self._no_owner_logged = True
@@ -1106,6 +1132,8 @@ class Bridge:
         if not active:
             return
         self.audio_down += 1
+        if self.audio_down % 250 == 0:
+            log("audio downlink forwarded=%d uplink=%d owner=%s" % (self.audio_down, self.audio_up, owner))
         for sess in self.all_authed():
             if sess.device_id != owner:
                 continue
@@ -1239,7 +1267,7 @@ class Bridge:
             time.sleep(delay / 1000)
 
     def start(self):
-        for target in (self.ctrl_loop, self.audio_loop, self.local_loop,
+        for target in (self.ctrl_loop, self.audio_loop, self.device_loop, self.local_loop,
                        self.relay_loop):
             threading.Thread(target=target, daemon=True).start()
 

@@ -101,6 +101,7 @@ static void *audio_client_reader(void *arg) {
         if (uf % 250 == 0) sr_hook_log("audio","uplink frames=%ld downlink frames=%ld",uf,atomic_load(&gDownFrames));
         atomic_store(&gUplinkSeen, 1);
     }
+    atomic_store(&gUplinkSeen, 0);
     pthread_mutex_lock(&gSockLock);
     if (gClientFd == fd) gClientFd = -1;
     pthread_mutex_unlock(&gSockLock);
@@ -213,6 +214,9 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
             pcm[i] = (int16_t)lrintf(v * 32767.0f);
         }
         if (got > 0) sr_ring_write(&gDownRing, pcm, got);
+        // Privacy: once XS is sending uplink (owner answered/dialed),
+        // silence the iPhone 7 earpiece/speaker — audio only on XS.
+        if (atomic_load(&gUplinkSeen)) memset(b->mData, 0, b->mDataByteSize);
     } else if (bus == 1) {
         // Uplink: overwrite the buffer the call will send with audio from
         // the remote handset. Only when the bridge has sent frames.

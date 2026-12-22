@@ -1370,6 +1370,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     } else if (relay.authed) {
       text = '${relay.gatewayCount > 1 && relay.gatewayName.isNotEmpty ? '${relay.gatewayName} · ' : ''}${relay.activePath}'
           '${relay.battery >= 0 ? ' · ${relay.gwLabel} ${relay.battery}%${relay.charging ? ' charging' : ''}' : ''}'
+          '${relay.signalLevel >= 0 ? ' · signal ${relay.signalLevel}/4' : ''}'
           '${relay.rttMs != null ? ' · ${relay.rttMs} ms' : ''}';
       icon = relay.activePath == 'Internet relay' ? Icons.cloud_outlined : Icons.wifi;
       dot = green;

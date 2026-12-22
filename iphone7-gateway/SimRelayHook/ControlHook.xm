@@ -344,23 +344,46 @@ static NSString *sr_dial_variants(id center) {
     return found.count ? [found componentsJoinedByString:@","] : @"missing(tel: fallback)";
 }
 
-static BOOL sr_open_tel_url(NSString *number) {
+static void sr_open_tel_url(NSString *number) {
+    // SINGLE open, fire-and-forget. Device-proven 2026-12-22: each
+    // openSensitiveURL/openURL call blocks ~10s and returns nil even
+    // though the call goes through; trying both = 30s dial delay.
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"tel:%@", number]];
-    if (!url) return NO;
+    if (!url) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
+            SEL sel = [ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]
+                ? @selector(openSensitiveURL:withOptions:) : @selector(openURL:withOptions:);
+            id r = [ws performSelector:sel withObject:url withObject:nil];
+            sr_hook_log("dial", "single tel open -> %s (nil still dials, proven)", r ? "ok" : "nil");
+        } @catch (NSException *e) { sr_hook_log("dial", "tel open threw %s", e.name.UTF8String); }
+    });
+}
+static NSString *sr_device_status_json(void) {
+    int battery = -1; BOOL charging = NO; int signal = -1; NSString *carrier = @"";
     @try {
-        id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
-        if ([ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]) {
-            id r = [ws performSelector:@selector(openSensitiveURL:withOptions:) withObject:url withObject:nil];
-            sr_hook_log("dial", "openSensitiveURL tel -> %s", r ? "ok" : "nil");
-            if (r) return YES;
+        Class devCls = NSClassFromString(@"UIDevice");
+        id dev = devCls ? [devCls performSelector:@selector(currentDevice)] : nil;
+        [dev setValue:@YES forKey:@"batteryMonitoringEnabled"];
+        float lvl = [[dev valueForKey:@"batteryLevel"] floatValue];
+        if (lvl >= 0) battery = (int)lrintf(lvl * 100);
+        int st = [[dev valueForKey:@"batteryState"] intValue];
+        charging = (st == 2 || st == 3);
+    } @catch (NSException *e) {}
+    @try {
+        Class tmCls = NSClassFromString(@"SBTelephonyManager");
+        id tm = tmCls ? [tmCls performSelector:@selector(sharedTelephonyManager)] : nil;
+        for (NSString *k in @[@"signalStrengthBars", @"signalBars", @"_signalStrengthBars"]) {
+            @try { id v = [tm valueForKey:k]; if (v) { signal = [v intValue]; break; } } @catch (NSException *e) {}
         }
-        if ([ws respondsToSelector:@selector(openURL:withOptions:)]) {
-            id r = [ws performSelector:@selector(openURL:withOptions:) withObject:url withObject:nil];
-            sr_hook_log("dial", "openURL tel -> %s", r ? "ok" : "nil");
-            if (r) return YES;
-        }
-    } @catch (NSException *e) { sr_hook_log("dial", "tel open threw %s", e.name.UTF8String); }
-    return NO;
+        @try { id c = [tm valueForKey:@"operatorName"]; if ([c isKindOfClass:[NSString class]]) carrier = c; } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    if (signal > 4) signal = 4;
+    NSDictionary *o = @{@"battery": @(battery), @"charging": @(charging),
+                        @"signalLevel": @(signal), @"carrier": carrier};
+    NSData *j = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+    return j ? [[NSString alloc] initWithData:j encoding:NSUTF8StringEncoding] : @"{}";
 }
 static BOOL sr_forward_tel_to_springboard(NSString *number) {
     int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return NO;
@@ -381,12 +404,13 @@ static void *sr_sb_tel_loop(void *arg) {
         char buf[128]={0}; ssize_t n=read(fd,buf,sizeof(buf)-1);
         if(n<=0){close(fd);continue;}
         NSString *num=[[NSString stringWithUTF8String:buf] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        sr_hook_log("dial","SpringBoard tel request %s",num.UTF8String);
-        __block BOOL ok=NO; dispatch_semaphore_t sem=dispatch_semaphore_create(0);
-        dispatch_async(dispatch_get_main_queue(),^{ ok=sr_open_tel_url(num); dispatch_semaphore_signal(sem); });
-        dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC));
-        sr_hook_log("dial","SpringBoard tel open %s -> %s",num.UTF8String,ok?"ok":"nil");
-        const char *ack=ok?"ok\n":"nil\n"; write(fd,ack,strlen(ack)); close(fd);
+        if ([num isEqualToString:@"status"]) {
+            NSString *j = [sr_device_status_json() stringByAppendingString:@"\n"];
+            write(fd, j.UTF8String, strlen(j.UTF8String)); close(fd); continue;
+        }
+        sr_hook_log("dial","SpringBoard tel request %s (single open, instant ack)",num.UTF8String);
+        sr_open_tel_url(num);
+        write(fd,"ok\n",3); close(fd);
     } return NULL;
 }
 static int sr_bind_tcp(int port);
