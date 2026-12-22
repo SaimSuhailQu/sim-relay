@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.0"
+GW_VERSION = "0.3.1"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -892,7 +892,9 @@ class Bridge:
             with self.lock:
                 self.call.update(state="dialing", number=number, name="",
                                  ownerId=sess.device_id, uuid="")
+            log("dial attempt number=%s owner=%s" % (number, sess.device_id))
             if self.ctrl.send_json({"cmd": "dial", "number": number}):
+                log("dial sent to tweak number=%s" % number)
                 self.broadcast_call_state("dialing", number, "", sess.device_id)
             else:
                 with self.lock:
@@ -1017,7 +1019,11 @@ class Bridge:
                 self.broadcast_call_state("ended", o.get("number", ""), "", "")
                 self.broadcast_status()
             return
+        if ev == "dial_verify":
+            log("dial_verify status=%s number=%s" % (o.get("status"), o.get("number","")))
+            return
         if ev != "call_status":
+            log("tweak event %s" % ev)
             return
         status = o.get("status")
         state = STATE_FOR_STATUS.get(status)

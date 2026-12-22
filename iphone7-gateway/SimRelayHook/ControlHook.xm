@@ -174,6 +174,7 @@ static void sr_poll(CFRunLoopTimerRef timer, void *info) {
                    (call && ![uuid isEqualToString:gLastUuid ?: @""]) ||
                    (call && gLastStatus == 3);
     if (!changed) return;
+    sr_hook_log("call","status %d -> %d uuid=%s",gLastStatus,status,uuid.UTF8String);
     gLastStatus = status;
     gLastUuid = uuid;
     if (call) gLastNumber = sr_best_number(call);
@@ -365,20 +366,27 @@ static BOOL sr_forward_tel_to_springboard(NSString *number) {
     int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return NO;
     struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family=AF_INET;
     a.sin_port=htons(18767); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    struct timeval tv={2,0}; setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
-    if (connect(fd,(struct sockaddr*)&a,sizeof(a))!=0){close(fd);return NO;}
+    struct timeval tv={4,0}; setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+    if (connect(fd,(struct sockaddr*)&a,sizeof(a))!=0){sr_hook_log("dial","tel SpringBoard connect errno=%d %s",errno,strerror(errno));close(fd);return NO;}
     NSString *line=[NSString stringWithFormat:@"%@\n",number];
-    const char *b=line.UTF8String; ssize_t n=write(fd,b,strlen(b)); close(fd);
-    return n==(ssize_t)strlen(b);
+    const char *b=line.UTF8String; ssize_t n=write(fd,b,strlen(b));
+    char ack[16]={0}; ssize_t r=(n==(ssize_t)strlen(b))?read(fd,ack,sizeof(ack)-1):-1; close(fd);
+    sr_hook_log("dial","tel SpringBoard ack=%s",r>0?ack:"(none)");
+    return r>0 && strncmp(ack,"ok",2)==0;
 }
 static void *sr_sb_tel_loop(void *arg) {
     int lfd=(int)(intptr_t)arg;
     for (;;) { int fd=accept(lfd,NULL,NULL); if(fd<0){usleep(200000);continue;}
-        char buf[128]={0}; ssize_t n=read(fd,buf,sizeof(buf)-1); close(fd);
-        if(n<=0) continue;
+        char buf[128]={0}; ssize_t n=read(fd,buf,sizeof(buf)-1);
+        if(n<=0){close(fd);continue;}
         NSString *num=[[NSString stringWithUTF8String:buf] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         sr_hook_log("dial","SpringBoard tel request %s",num.UTF8String);
-        dispatch_async(dispatch_get_main_queue(),^{ sr_open_tel_url(num); });
+        __block BOOL ok=NO; dispatch_semaphore_t sem=dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(),^{ ok=sr_open_tel_url(num); dispatch_semaphore_signal(sem); });
+        dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC));
+        sr_hook_log("dial","SpringBoard tel open %s -> %s",num.UTF8String,ok?"ok":"nil");
+        const char *ack=ok?"ok\n":"nil\n"; write(fd,ack,strlen(ack)); close(fd);
     } return NULL;
 }
 static int sr_bind_tcp(int port);
@@ -401,19 +409,33 @@ static void sr_handle_command(NSString *line) {
         });
     } else if ([cmd isEqualToString:@"dial"]) {
         NSString *number = [o[@"number"] description] ?: @"";
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSString *detail = @"";
-            BOOL dialOk = sr_dial(number, &detail);
-            if (dialOk) sr_emit_event(@{ @"event": @"dial_ack", @"ok": @YES,
-                             @"number": number, @"detail": detail ?: @"" });
-            if (!dialOk) {
-                // tel: from callservicesd is silently dropped; SpringBoard
-                // hook (same tweak) opens it — app test call proved tel works there.
-                BOOL sent = sr_forward_tel_to_springboard(number);
-                sr_hook_log("dial", "tel fallback via SpringBoard sent=%d", sent);
-                sr_emit_event(@{ @"event": @"dial_ack", @"ok": @(sent),
-                    @"number": number, @"detail": [detail stringByAppendingString:sent ? @"; tel: via SpringBoard" : @"; tel fallback unreachable"] });
+        sr_hook_log("dial", "dial attempt %s (tel-primary)", number.UTF8String);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            // TU dial returns ok but silently never calls (device-proven
+            // 2026-12-22). tel: via SpringBoard is PRIMARY (app test call
+            // proved it); TU only if SpringBoard tel fails.
+            BOOL sent = sr_forward_tel_to_springboard(number);
+            sr_hook_log("dial", "tel-primary via SpringBoard ok=%d", sent);
+            if (sent) {
+                sr_emit_event(@{ @"event": @"dial_ack", @"ok": @YES,
+                    @"number": number, @"detail": @"tel: via SpringBoard (primary)" });
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    NSString *detail = @"";
+                    BOOL dialOk = sr_dial(number, &detail);
+                    sr_hook_log("dial", "TU secondary ok=%d detail=%s", dialOk, detail.UTF8String);
+                    sr_emit_event(@{ @"event": @"dial_ack", @"ok": @(dialOk),
+                        @"number": number, @"detail": [@"tel-primary failed; TU: " stringByAppendingString:detail ?: @""] });
+                });
             }
+            // Verify: report call state 4s after dial so bridge/XS log it.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                id call=nil; @try{call=[sr_call_center() valueForKey:@"currentCall"];}@catch(NSException *e){}
+                int st=sr_status_of(call);
+                sr_hook_log("dial","verify 4s after dial status=%d number=%s",st,number.UTF8String);
+                sr_emit_event(@{@"event":@"dial_verify",@"status":@(st),@"number":number});
+                sr_send_status_now(@"dial verify");
+            });
         });
     } else if ([cmd isEqualToString:@"answer"]) {
         dispatch_async(dispatch_get_main_queue(), ^{
