@@ -1019,6 +1019,9 @@ class Bridge:
                 self.broadcast_call_state("ended", o.get("number", ""), "", "")
                 self.broadcast_status()
             return
+        if ev == "action_ack":
+            log("action_ack %s ok=%s detail=%s" % (o.get("action"), o.get("ok"), o.get("detail","")))
+            return
         if ev == "dial_verify":
             log("dial_verify status=%s number=%s" % (o.get("status"), o.get("number","")))
             return

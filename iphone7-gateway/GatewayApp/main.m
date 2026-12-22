@@ -1042,16 +1042,17 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     // launchctl/persona/direct-spawn fallbacks in SRReviveHelper.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
         @try {
-            if (!SRHelperAlive()) {
-                NSString *log = SRReviveHelper([[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"gateway"]);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    self.lastActionTitle = @"Auto-revive helper";
-                    self.lastActionOutput = log;
-                    [self updateLogView]; [self refreshStatus];
-                });
-            } else {
-                dispatch_async(dispatch_get_main_queue(), ^{ [self refreshStatus]; });
-            }
+            NSString *log = @"";
+            if (!SRHelperAlive())
+                log = SRReviveHelper([[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"gateway"]);
+            // Full auto-repair on launch: bridge + sockets ensured, no taps.
+            NSDictionary *ens = SRHelperAlive() ? SRHelperRequest(@{@"cmd": @"ensure_all"}, 60) : nil;
+            NSString *out = [NSString stringWithFormat:@"%@\n== auto ensure_all ==\n%@", log, ens[@"output"] ?: @"(helper unreachable)"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.lastActionTitle = @"Auto-repair on launch";
+                self.lastActionOutput = out;
+                [self updateLogView]; [self refreshStatus];
+            });
         } @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"auto-revive exception %@", e.reason]); }
     });
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs

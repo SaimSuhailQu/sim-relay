@@ -81,7 +81,7 @@ static NSDictionary *handle(NSDictionary *req) {
     NSString *cmd = req[@"cmd"];
     int ex = 0; NSString *out = @""; BOOL ok = YES;
     if ([cmd isEqualToString:@"ping"]) {
-        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,install_repair,rotate_secret,userspace_reboot", getuid(), getpid()];
+        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,ensure_all,install_repair,rotate_secret,userspace_reboot", getuid(), getpid()];
     } else if ([cmd isEqualToString:@"config"]) {
         NSDictionary *c = readConfig();
         return @{@"ok": @(c != nil), @"output": c ? @"config read by helper" :
@@ -134,6 +134,16 @@ static NSDictionary *handle(NSDictionary *req) {
             " /var/jb/usr/bin/python3 -c \"import socket; print('LEG audio tcp OK' if socket.socket().connect_ex(('127.0.0.1',18766))==0 else 'LEG audio tcp MISSING - tweak not injected into mediaserverd')\"; "
             "[ -f /var/jb/tmp/simrelay_hook.log ] && echo 'LEG hook log present - injection happened, read lines above' || echo 'LEG hook log MISSING - dylib never loaded in any filtered process (filter/ElleKit/blacklist leg)'", &ex);
         ok = [out containsString:@"LEG ctrl tcp OK"];
+    } else if ([cmd isEqualToString:@"ensure_all"]) {
+        // Auto-repair on app launch: only touch what is actually down.
+        out = runShell(@"echo \"ensure uid=$(id -u)\"; "
+            "launchctl print system/com.simrelay.bridge >/dev/null 2>&1 || launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; "
+            "launchctl kickstart system/com.simrelay.bridge 2>&1; "
+            "if /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18766,18767)) else 1)\"; then echo 'LEG ctrl+audio+tel OK - no restart needed'; "
+            "else echo 'LEG socket missing - restarting callservicesd/mediaserverd/SpringBoard hooks'; killall -9 callservicesd mediaserverd 2>&1; "
+            "for i in $(seq 1 15); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18766)) else 1)\" && break; done; fi; "
+            "/var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766),('tel',18767)]]\"", &ex);
+        ok = [out containsString:@"LEG ctrl tcp OK"] || [out containsString:@"no restart needed"];
     } else if ([cmd isEqualToString:@"rotate_secret"]) {
         // Pairing secret leaked in an old log: mint a new one, restart bridge.
         out = runShell(@"/var/jb/usr/bin/python3 -c \"import json,secrets; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)); c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('pairing secret rotated - re-pair XS with new QR/payload')\" 2>&1; "

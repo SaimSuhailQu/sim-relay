@@ -47,6 +47,8 @@ static int gListenFd = -1;
 static _Atomic int gActive = 0;
 static _Atomic int gHwRate = 16000;
 static _Atomic int gUplinkSeen = 0;
+static _Atomic long gDownFrames = 0;
+static _Atomic long gUpFrames = 0;
 
 // ---------------------------------------------------------------------------
 // Socket side: server for the bridge
@@ -73,6 +75,8 @@ static void *sender_loop(void *arg) {
             continue;
         }
         filled = 0;
+        long df = atomic_fetch_add(&gDownFrames,1)+1;
+        if (df % 250 == 0) sr_hook_log("audio","downlink frames=%ld uplink frames=%ld rate=%d",df,atomic_load(&gUpFrames),atomic_load(&gHwRate));
         pthread_mutex_lock(&gSockLock);
         int fd = gClientFd;
         if (fd >= 0) send_all(fd, (const uint8_t *)frame, FRAME_BYTES);
@@ -93,6 +97,8 @@ static void *audio_client_reader(void *arg) {
         filled = 0;
         int16_t *pcm = (int16_t *)buf;
         sr_ring_write(&gUpRing, pcm, FRAME_SAMPLES);
+        long uf = atomic_fetch_add(&gUpFrames,1)+1;
+        if (uf % 250 == 0) sr_hook_log("audio","uplink frames=%ld downlink frames=%ld",uf,atomic_load(&gDownFrames));
         atomic_store(&gUplinkSeen, 1);
     }
     pthread_mutex_lock(&gSockLock);

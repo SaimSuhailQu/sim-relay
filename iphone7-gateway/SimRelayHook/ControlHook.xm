@@ -437,29 +437,37 @@ static void sr_handle_command(NSString *line) {
                 sr_send_status_now(@"dial verify");
             });
         });
-    } else if ([cmd isEqualToString:@"answer"]) {
+    } else if ([cmd isEqualToString:@"answer"] || [cmd isEqualToString:@"reject"] || [cmd isEqualToString:@"hangup"]) {
+        NSString *action = cmd;
         dispatch_async(dispatch_get_main_queue(), ^{
-            for (id call in sr_all_calls()) {
-                if (sr_call_bool(call, @"isIncoming") && !sr_call_bool(call, @"isEnded")) {
-                    SEL s = NSSelectorFromString(@"answer");
-                    if ([call respondsToSelector:s]) [call performSelector:s];
-                    break;
+            id call = nil;
+            for (id c in sr_all_calls()) if (!sr_call_bool(c, @"isEnded")) { call = c; break; }
+            if (!call) { @try { call = [sr_call_center() valueForKey:@"currentCall"]; } @catch (NSException *e) {} }
+            NSMutableString *detail = [NSMutableString string];
+            BOOL ok = NO;
+            if (!call) [detail appendString:@"no current call; "];
+            else {
+                NSArray *sels = [action isEqualToString:@"answer"]
+                    ? @[@"answer", @"_answer", @"answerWithCompletion:", @"accept"]
+                    : @[@"disconnect", @"decline", @"disconnectWithReason:", @"end", @"hangUp"];
+                for (NSString *name in sels) {
+                    SEL sel = NSSelectorFromString(name);
+                    if (![call respondsToSelector:sel]) { [detail appendFormat:@"%@ missing; ", name]; continue; }
+                    NSMethodSignature *sig = [call methodSignatureForSelector:sel];
+                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                    inv.target = call; inv.selector = sel;
+                    if (sig.numberOfArguments > 2) {
+                        if ([name hasSuffix:@"Reason:"]) { NSInteger r = [action isEqualToString:@"reject"] ? 2 : 1; [inv setArgument:&r atIndex:2]; }
+                        else { void (^cb)(void) = ^{}; [inv setArgument:&cb atIndex:2]; }
+                    }
+                    @try { [inv invoke]; ok = YES; [detail appendFormat:@"%@ invoked; ", name]; }
+                    @catch (NSException *e) { [detail appendFormat:@"%@ threw %@; ", name, e.name]; }
+                    if (ok) break;
                 }
             }
-        });
-    } else if ([cmd isEqualToString:@"reject"] || [cmd isEqualToString:@"hangup"]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            id center = sr_call_center();
-            id call = nil;
-            @try { call = [center valueForKey:@"currentCall"]; } @catch (NSException *e) { }
-            if (!call) return;
-            SEL s1 = NSSelectorFromString(@"disconnect");
-            SEL s2 = NSSelectorFromString(@"disconnectWithReason:");
-            if ([call respondsToSelector:s1]) {
-                [call performSelector:s1];
-            } else if ([call respondsToSelector:s2]) {
-                [call performSelector:s2 withObject:(__bridge id)(void *)(intptr_t)1];
-            }
+            sr_hook_log("call", "%s ok=%d %s", action.UTF8String, ok, detail.UTF8String);
+            sr_emit_event(@{@"event": @"action_ack", @"action": action, @"ok": @(ok), @"detail": detail});
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,1*NSEC_PER_SEC),dispatch_get_main_queue(),^{ sr_send_status_now(@"action verify"); });
         });
     } else if ([cmd isEqualToString:@"dtmf"]) {
         NSString *digit = [o[@"digit"] description] ?: @"";
