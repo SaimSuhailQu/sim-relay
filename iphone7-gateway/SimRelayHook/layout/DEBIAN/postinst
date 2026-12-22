@@ -15,6 +15,10 @@ if [ -d /var/jb/usr/lib/TweakInject ]; then
   ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib /var/jb/usr/lib/TweakInject/SimRelayHook.dylib
   ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist /var/jb/usr/lib/TweakInject/SimRelayHook.plist
 fi
+chmod 755 /var/jb/usr/local/bin/simrelay_bridge.py 2>/dev/null || true
+# Old bridge logged the pairing secret: purge log + rotate secret on install.
+: > /var/jb/tmp/simrelay_bridge.log 2>/dev/null || true
+/var/jb/usr/bin/python3 -c "import json,secrets,os; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)) if os.path.exists(p) else {}; c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); os.chmod(p,0o600); print('pairing secret rotated on install - re-pair XS')" 2>&1 || echo "secret rotate failed"
 # Do NOT bootout/kickstart helper now: when Install/Repair runs dpkg via
 # the helper, killing helper kills dpkg mid-configure -> half-configured.
 # Defer daemon restarts until dpkg has finished.

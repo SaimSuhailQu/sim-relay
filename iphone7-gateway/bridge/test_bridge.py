@@ -223,6 +223,24 @@ except socket.timeout:
     pass
 ok("uplink reaches tweak as 640 bytes", got == up_frame)
 
+# unknown/feature commands are graceful empties, never error banners
+for cmd, want in [("get_recordings","recordings"),("get_scheduled","scheduled_list"),
+                  ("get_shop","shop_queue"),("get_rules","rules")]:
+    enc_send({"type": cmd, "deviceId": device_id})
+    got = None
+    for _ in range(6):
+        k, o = recv_inner()
+        if k == "json" and o.get("type") in (want, "error"):
+            got = o; break
+    ok(cmd + " graceful empty", got is not None and got.get("type") == want)
+enc_send({"type": "totally_unknown_xyz", "deviceId": device_id})
+got = None
+for _ in range(6):
+    k, o = recv_inner()
+    if k == "json" and o.get("type") in ("unsupported", "error"):
+        got = o; break
+ok("unknown command graceful", got is not None and got.get("type") == "unsupported")
+
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
 sys.exit(0 if fails == 0 else 1)

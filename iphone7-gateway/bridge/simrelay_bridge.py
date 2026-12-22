@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.2.0"
+GW_VERSION = "0.3.0"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -594,36 +594,29 @@ class UnixLink:
                     pass
                 self.sock = None
 
-    def send_json(self, obj):
-        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+    def _send(self, data):
+        # Retry once on a fresh connection: a stale socket (daemon restarted)
+        # must not eat the first dial/hangup.
         with self.lock:
-            if self.sock is None and not self.ensure():
-                return False
-            try:
-                self.sock.sendall(data)
-                return True
-            except OSError:
+            for _ in range(2):
+                if self.sock is None and not self.ensure():
+                    return False
                 try:
-                    self.sock.close()
-                except Exception:
-                    pass
-                self.sock = None
-                return False
+                    self.sock.sendall(data)
+                    return True
+                except OSError:
+                    try:
+                        self.sock.close()
+                    except Exception:
+                        pass
+                    self.sock = None
+            return False
+
+    def send_json(self, obj):
+        return self._send((json.dumps(obj, separators=(",", ":")) + "\n").encode())
 
     def send_raw(self, data):
-        with self.lock:
-            if self.sock is None and not self.ensure():
-                return False
-            try:
-                self.sock.sendall(data)
-                return True
-            except OSError:
-                try:
-                    self.sock.close()
-                except Exception:
-                    pass
-                self.sock = None
-                return False
+        return self._send(data)
 
 
 # ---------------------------------------------------------------------------
@@ -878,6 +871,17 @@ class Bridge:
             self._send_sess(sess, {"type": "call_log", "items": []})
         elif t == "get_sms":
             self._send_sess(sess, {"type": "sms_list", "items": []})
+        elif t == "get_recordings":
+            self._send_sess(sess, {"type": "recordings", "items": []})
+        elif t == "get_scheduled":
+            self._send_sess(sess, {"type": "scheduled_list", "items": []})
+        elif t == "get_shop":
+            self._send_sess(sess, {"type": "shop_queue", "items": []})
+        elif t == "get_rules":
+            self._send_sess(sess, {"type": "rules", "rules": {}, "silentNow": False})
+        elif t == "get_diagnostics":
+            self._send_sess(sess, {"type": "diagnostics", "items": [],
+                                   "gateway": "iPhone 7 bridge " + GW_VERSION})
         elif t == "send_sms":
             self._send_sess(sess, {"type": "error", "message":
                 "SMS is not supported by the iPhone 7 gateway."})
@@ -891,8 +895,12 @@ class Bridge:
             if self.ctrl.send_json({"cmd": "dial", "number": number}):
                 self.broadcast_call_state("dialing", number, "", sess.device_id)
             else:
+                with self.lock:
+                    self.call.update(state="idle", ownerId="", uuid="")
                 self._send_sess(sess, {"type": "error", "message":
-                    "Gateway call service is not ready (tweak socket down)."})
+                    "iPhone 7 call service is not ready yet. Open SIM Relay GW on the iPhone 7 and tap Repair Helper + Sockets, then dial again."})
+                self.broadcast_call_state("ended", number, "", "")
+                self.broadcast_status()
         elif t == "answer":
             with self.lock:
                 if self.call.get("state") != "ringing":
@@ -900,11 +908,17 @@ class Bridge:
                                            "message": "No incoming call to answer."})
                     return
                 self.call["ownerId"] = sess.device_id
-            self.ctrl.send_json({"cmd": "answer"})
+            if not self.ctrl.send_json({"cmd": "answer"}):
+                self._send_sess(sess, {"type": "error", "message": "iPhone 7 call service is not ready yet - tap Repair in SIM Relay GW."})
         elif t == "reject":
             self.ctrl.send_json({"cmd": "reject"})
+            self.broadcast_call_state("ended", self.call.get("number", ""), "", "")
         elif t == "hangup":
             self.ctrl.send_json({"cmd": "hangup"})
+            with self.lock:
+                self.call.update(state="idle", ownerId="", uuid="")
+            self.broadcast_call_state("ended", self.call.get("number", ""), "", "")
+            self.broadcast_status()
         elif t == "dtmf":
             d = (o.get("digit") or "")[:1]
             if d:
@@ -921,13 +935,19 @@ class Bridge:
                                    "number": "+10000000000", "name": "Test ring",
                                    "ownerId": ""})
         elif t in ("block_number", "unblock_number", "set_lock", "revoke_device",
-                   "unrevoke_device", "get_diagnostics", "hold_call",
-                   "unhold_call", "reject_waiting"):
-            self._send_sess(sess, {"type": "error", "message":
-                "%s is not supported by the iPhone 7 gateway." % t})
+                   "unrevoke_device", "hold_call", "unhold_call",
+                   "reject_waiting", "set_mute", "swap_call", "set_recording",
+                   "set_sim_slot", "set_rules", "schedule_sms",
+                   "cancel_scheduled", "shop_done", "shop_clear_done"):
+            # Graceful no-op: feature not on iPhone 7 gateway, never an
+            # error banner on XS. Refresh status so UI settles.
+            log("unsupported command %s ignored (graceful)" % t)
+            self.broadcast_status()
         else:
-            self._send_sess(sess, {"type": "error", "message":
-                "Unknown command: %s" % t})
+            log("unknown command %r ignored (graceful)" % (t,))
+            self._send_sess(sess, {"type": "unsupported", "cmd": t or "",
+                                   "items": []})
+            self.broadcast_status()
 
     # -- broadcast to clients ---------------------------------------------
     def all_authed(self):
@@ -1262,6 +1282,11 @@ def load_config():
 
 
 def main():
+    try:
+        if os.path.getsize(LOG_PATH) > 262144:
+            open(LOG_PATH, "w").close()  # purge old logs (leaked secret)
+    except OSError:
+        pass
     cfg = load_config()
     log("SIM Relay iPhone 7 bridge %s starting (protocol v2)" % GW_VERSION)
     host = cfg.get("host") or ""

@@ -1,0 +1,1310 @@
+#!/usr/bin/env python3
+"""SIM Relay iPhone 7 gateway bridge (protocol v2, encrypted).
+
+Runs on a jailbroken iPhone 7 (rootless, /var/jb). It is the gateway side
+of the SIM Relay protocol v2, so the existing iOS app and web client pair
+with it exactly as they pair with the Android gateway:
+
+  * local WebSocket server on port 8765 (same-Wi-Fi path)
+  * WebSocket client to the internet relay (role=gateway)
+  * AES-256-GCM envelopes + SR2A audio frames, HKDF-SHA256 keys from
+    pairing code + QR pairing secret (code-only fallback supported)
+  * UNIX sockets to the SimRelayHook tweak:
+      control (newline JSON)  : dial / answer / reject / hangup / dtmf
+                                <- call_status events
+      audio   (640-byte PCM)  : downlink in, uplink out (16 kHz mono)
+
+Pure Python standard library only (AES-GCM and WebSocket are built in
+here) because pip packages are awkward on a rootless jailbreak.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+
+GW_VERSION = "0.3.0"
+DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
+CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
+LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
+CTRL_PORT = 18765
+AUDIO_PORT = 18766
+CTRL_SOCKS = ["/var/jb/tmp/simrelay_ctrl.sock", "/tmp/simrelay_ctrl.sock"]
+AUDIO_SOCKS = ["/var/jb/tmp/simrelay_audio.sock", "/tmp/simrelay_audio.sock"]
+CTRL_SOCK = CTRL_SOCKS[0]
+AUDIO_SOCK = AUDIO_SOCKS[0]
+LOCAL_PORT = 8765
+FRAME_BYTES = 640  # 320 samples x 16-bit mono @ 16 kHz = 20 ms
+CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+_log_lock = threading.Lock()
+
+
+def log(text):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + str(text)
+    with _log_lock:
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+        try:
+            sys.stderr.write(line + "\n")
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# AES-256-GCM (pure Python, FIPS 197 + NIST SP 800-38D)
+# ---------------------------------------------------------------------------
+
+def _gf_mul8(a, b):
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
+
+
+def _gf_inv8(a):
+    if a == 0:
+        return 0
+    r, b, e = 1, a, 254
+    while e:
+        if e & 1:
+            r = _gf_mul8(r, b)
+        b = _gf_mul8(b, b)
+        e >>= 1
+    return r
+
+
+def _rotl8(x, n):
+    return ((x << n) | (x >> (8 - n))) & 0xFF
+
+
+_SBOX = []
+for _i in range(256):
+    _x = _gf_inv8(_i)
+    _SBOX.append(_x ^ _rotl8(_x, 1) ^ _rotl8(_x, 2) ^ _rotl8(_x, 3) ^ _rotl8(_x, 4) ^ 0x63)
+
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else (a << 1) & 0xFF
+
+
+def _expand_key(key):
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
+    rcon = 1
+    for i in range(nk, 4 * (nr + 1)):
+        t = list(w[i - 1])
+        if i % nk == 0:
+            t = t[1:] + t[:1]
+            t = [_SBOX[b] for b in t]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        elif nk > 6 and i % nk == 4:
+            t = [_SBOX[b] for b in t]
+        w.append([w[i - nk][j] ^ t[j] for j in range(4)])
+    return [bytes(b for word in w[4 * r:4 * r + 4] for b in word) for r in range(nr + 1)]
+
+
+def _encrypt_block(rk, block):
+    s = [block[i] ^ rk[0][i] for i in range(16)]
+    last = len(rk) - 1
+    for r in range(1, last + 1):
+        s = [_SBOX[b] for b in s]
+        s[1], s[5], s[9], s[13] = s[5], s[9], s[13], s[1]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[15], s[3], s[7], s[11]
+        if r != last:
+            for c in range(4):
+                i = 4 * c
+                a0, a1, a2, a3 = s[i], s[i + 1], s[i + 2], s[i + 3]
+                t = a0 ^ a1 ^ a2 ^ a3
+                s[i] = a0 ^ t ^ _xtime(a0 ^ a1)
+                s[i + 1] = a1 ^ t ^ _xtime(a1 ^ a2)
+                s[i + 2] = a2 ^ t ^ _xtime(a2 ^ a3)
+                s[i + 3] = a3 ^ t ^ _xtime(a3 ^ a0)
+        k = rk[r]
+        s = [s[i] ^ k[i] for i in range(16)]
+    return bytes(s)
+
+
+_GCM_R = 0xE1000000000000000000000000000000
+
+
+def _ghash_mul(x, y):
+    z = 0
+    v = y
+    for i in range(127, -1, -1):
+        if (x >> i) & 1:
+            z ^= v
+        if v & 1:
+            v = (v >> 1) ^ _GCM_R
+        else:
+            v >>= 1
+    return z
+
+
+def _ghash(h, data):
+    y = 0
+    for i in range(0, len(data), 16):
+        block = int.from_bytes(data[i:i + 16].ljust(16, b"\0"), "big")
+        y = _ghash_mul(y ^ block, h)
+    return y
+
+
+def _gcm_ctr(rk, j0, data):
+    out = bytearray()
+    ctr = 2
+    for i in range(0, len(data), 16):
+        block = _encrypt_block(rk, j0[:12] + struct.pack(">I", ctr))
+        chunk = data[i:i + 16]
+        out.extend(a ^ b for a, b in zip(chunk, block))
+        ctr += 1
+    return bytes(out)
+
+
+def _gcm_tag(rk, h, j0, aad, ct):
+    p = (16 - len(aad) % 16) % 16
+    q = (16 - len(ct) % 16) % 16
+    data = aad + b"\0" * p + ct + b"\0" * q + \
+        struct.pack(">QQ", len(aad) * 8, len(ct) * 8)
+    s = _ghash(h, data)
+    e = int.from_bytes(_encrypt_block(rk, j0), "big")
+    return (s ^ e).to_bytes(16, "big")
+
+
+def aes_gcm_encrypt(key, nonce, aad, plaintext):
+    if len(nonce) != 12:
+        raise ValueError("nonce must be 12 bytes")
+    rk = _expand_key(key)
+    h = int.from_bytes(_encrypt_block(rk, bytes(16)), "big")
+    j0 = nonce + b"\0\0\0\1"
+    ct = _gcm_ctr(rk, j0, plaintext)
+    return ct + _gcm_tag(rk, h, j0, aad, ct)
+
+
+def aes_gcm_decrypt(key, nonce, aad, blob):
+    if len(nonce) != 12 or len(blob) < 16:
+        raise ValueError("bad nonce or ciphertext")
+    ct, tag = blob[:-16], blob[-16:]
+    rk = _expand_key(key)
+    h = int.from_bytes(_encrypt_block(rk, bytes(16)), "big")
+    j0 = nonce + b"\0\0\0\1"
+    if not hmac.compare_digest(_gcm_tag(rk, h, j0, aad, ct), tag):
+        raise ValueError("authentication failed")
+    return _gcm_ctr(rk, j0, ct)
+
+
+# ---------------------------------------------------------------------------
+# Protocol v2 crypto (mirror of Crypto.kt / protocol.mjs / sim_protocol.dart)
+# ---------------------------------------------------------------------------
+
+def hkdf(ikm, salt, info, length=32):
+    prk = hmac.new(salt if salt else bytes(32), ikm, hashlib.sha256).digest()
+    out = b""
+    t = b""
+    i = 1
+    while len(out) < length:
+        t = hmac.new(prk, t + info.encode() + bytes([i]), hashlib.sha256).digest()
+        out += t
+        i += 1
+    return out[:length]
+
+
+def derive_keys(code, secret, gw_salt, client_salt):
+    master = hkdf((code + ":" + secret).encode(), gw_salt + client_salt,
+                  "simrelay-v2-master")
+    return {
+        "c2g": hkdf(master, b"", "simrelay-v2-c2g"),
+        "g2c": hkdf(master, b"", "simrelay-v2-g2c"),
+    }
+
+
+def aad(direction, device_id):
+    return ("simrelay-v2|" + direction + "|" + device_id).encode()
+
+
+def b64e(data):
+    return base64.b64encode(data).decode()
+
+
+def b64d(text):
+    return base64.b64decode(text)
+
+
+def counter_of(nonce):
+    return int.from_bytes(nonce[4:12], "big")
+
+
+def nonce_for(prefix, counter):
+    return prefix + counter.to_bytes(8, "big")
+
+
+def sha256_hex(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def upgrade_error():
+    return ("Gateway is a protocol v2 endpoint (SIM Relay iPhone 7 bridge). "
+            "Update the app and pair again.")
+
+
+# ---------------------------------------------------------------------------
+# Minimal WebSocket (RFC 6455) — client and server, text + binary frames
+# ---------------------------------------------------------------------------
+
+class WSError(Exception):
+    pass
+
+
+class WS:
+    """One WebSocket connection. Reads happen in the owning thread; sends
+    are serialised with write_lock."""
+
+    def __init__(self, sock, is_client):
+        self.sock = sock
+        self.is_client = is_client
+        self.buf = bytearray()
+        self.write_lock = threading.Lock()
+        self.closed = False
+
+    # -- low level ---------------------------------------------------------
+    def _read_into(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise WSError("connection closed")
+            self.buf.extend(chunk)
+        data = bytes(self.buf[:n])
+        del self.buf[:n]
+        return data
+
+    def _send_frame(self, opcode, payload):
+        if self.closed:
+            raise WSError("closed")
+        head = bytearray([0x80 | opcode])
+        mask = self.is_client
+        n = len(payload)
+        mbit = 0x80 if mask else 0
+        if n < 126:
+            head.append(mbit | n)
+        elif n < 65536:
+            head.append(mbit | 126)
+            head.extend(struct.pack(">H", n))
+        else:
+            head.append(mbit | 127)
+            head.extend(struct.pack(">Q", n))
+        if mask:
+            key = os.urandom(4)
+            head.extend(key)
+            payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+        with self.write_lock:
+            self.sock.sendall(bytes(head) + payload)
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def send_binary(self, data):
+        self._send_frame(0x2, bytes(data))
+
+    def close(self, code=1000):
+        try:
+            self._send_frame(0x8, struct.pack(">H", code))
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+        self.closed = True
+
+    # -- receive -----------------------------------------------------------
+    def recv(self):
+        """Return (kind, payload): kind 'text' or 'binary'. Raises WSError
+        on close/EOF."""
+        frag_op = None
+        frag = bytearray()
+        while True:
+            b0, b1 = self._read_into(2)
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", self._read_into(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._read_into(8))[0]
+            if length > 4 * 1024 * 1024:
+                raise WSError("frame too large")
+            key = self._read_into(4) if masked else None
+            payload = self._read_into(length) if length else b""
+            if key:
+                payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x8:
+                raise WSError("close frame")
+            if opcode == 0x9:  # ping
+                try:
+                    self._send_frame(0xA, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x0:
+                if frag_op is None:
+                    continue
+                frag.extend(payload)
+                if fin:
+                    kind = "text" if frag_op == 0x1 else "binary"
+                    return kind, bytes(frag)
+                continue
+            if opcode in (0x1, 0x2):
+                if fin:
+                    return ("text" if opcode == 0x1 else "binary"), payload
+                frag_op = opcode
+                frag = bytearray(payload)
+                continue
+            raise WSError("unknown opcode %d" % opcode)
+
+
+def ws_connect(url, timeout=15):
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("ws", "wss"):
+        raise WSError("bad ws url")
+    host = u.hostname
+    port = u.port or (443 if u.scheme == "wss" else 80)
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    sock = socket.create_connection((host, port), timeout=timeout)
+    if u.scheme == "wss":
+        ctx = ssl.create_default_context()
+        sock = ctx.wrap_socket(sock, server_hostname=host)
+    sock.settimeout(None)
+    key = b64e(os.urandom(16))
+    req = ("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+           "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+           "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, key))
+    sock.sendall(req.encode())
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise WSError("handshake closed")
+        buf.extend(chunk)
+        if len(buf) > 65536:
+            raise WSError("handshake too big")
+    head, rest = bytes(buf).split(b"\r\n\r\n", 1)
+    if b" 101 " not in head.split(b"\r\n")[0]:
+        raise WSError("handshake rejected: " + head.split(b"\r\n")[0].decode("latin1"))
+    expect = base64.b64encode(hashlib.sha1(
+        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+    if expect.lower() not in head.lower():
+        raise WSError("bad Sec-WebSocket-Accept")
+    ws = WS(sock, is_client=True)
+    if rest:
+        ws.buf.extend(rest)
+    return ws
+
+
+def ws_accept(conn):
+    """Complete the server side of a WebSocket upgrade on conn."""
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            raise WSError("handshake closed")
+        buf.extend(chunk)
+        if len(buf) > 65536:
+            raise WSError("handshake too big")
+    head, rest = bytes(buf).split(b"\r\n\r\n", 1)
+    lines = head.decode("latin1").split("\r\n")
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    key = headers.get("sec-websocket-key", "")
+    if not key:
+        raise WSError("no websocket key")
+    accept = base64.b64encode(hashlib.sha1(
+        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+    conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                  "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n"
+                  % accept).encode())
+    ws = WS(conn, is_client=False)
+    if rest:
+        ws.buf.extend(rest)
+    return ws
+
+
+# ---------------------------------------------------------------------------
+# Gateway session (one paired client device)
+# ---------------------------------------------------------------------------
+
+class Session:
+    def __init__(self, device_id, device_name, transport, keys, nonce,
+                 via_relay, ws=None):
+        self.device_id = device_id
+        self.device_name = device_name or "iPhone"
+        self.transport = transport
+        self.keys = keys
+        self.auth_nonce = nonce
+        self.via_relay = via_relay
+        self.ws = ws
+        self.authed = False
+        self.strong = True
+        self.fallback = None
+        self.send_prefix = secrets.token_bytes(4)
+        self.send_counter = 0
+        self.last_recv = -1
+        self.send_lock = threading.Lock()
+        self.recv_lock = threading.Lock()
+
+    def encrypt_text(self, obj):
+        text = json.dumps(obj, separators=(",", ":"))
+        with self.send_lock:
+            nonce = nonce_for(self.send_prefix, self.send_counter)
+            self.send_counter += 1
+            ct = aes_gcm_encrypt(self.keys["g2c"], nonce,
+                                 aad("g2c", self.device_id), text.encode())
+        return json.dumps({"type": "enc", "v": 2, "d": self.device_id,
+                           "n": b64e(nonce), "c": b64e(ct)})
+
+    def encrypt_audio(self, frame):
+        with self.send_lock:
+            nonce = nonce_for(self.send_prefix, self.send_counter)
+            self.send_counter += 1
+            ct = aes_gcm_encrypt(self.keys["g2c"], nonce,
+                                 aad("g2c", self.device_id), frame)
+        dev = self.device_id.encode()
+        return b"SR2A" + bytes([len(dev)]) + dev + nonce + ct
+
+    def decrypt_text(self, nonce_b64, ct_b64):
+        try:
+            nonce = b64d(nonce_b64)
+            if len(nonce) != 12:
+                return None
+            ctr = counter_of(nonce)
+            with self.recv_lock:
+                if ctr <= self.last_recv:
+                    return None
+                pt = aes_gcm_decrypt(self.keys["c2g"], nonce,
+                                     aad("c2g", self.device_id), b64d(ct_b64))
+                self.last_recv = ctr
+                return pt.decode("utf-8")
+        except Exception:
+            return None
+
+    def decrypt_audio(self, nonce, ct):
+        try:
+            if len(nonce) != 12:
+                return None
+            ctr = counter_of(nonce)
+            with self.recv_lock:
+                if ctr <= self.last_recv:
+                    return None
+                pt = aes_gcm_decrypt(self.keys["c2g"], nonce,
+                                     aad("c2g", self.device_id), ct)
+                self.last_recv = ctr
+                return pt
+        except Exception:
+            return None
+
+
+def parse_audio(frame):
+    if len(frame) < 5 + 12 + 16 or frame[:4] != b"SR2A":
+        return None
+    id_len = frame[4]
+    if len(frame) < 5 + id_len + 12 + 16:
+        return None
+    device_id = frame[5:5 + id_len].decode("utf-8", "replace")
+    rest = frame[5 + id_len:]
+    return device_id, rest[:12], rest[12:]
+
+
+# ---------------------------------------------------------------------------
+# UNIX sockets to the tweak
+# ---------------------------------------------------------------------------
+
+class UnixLink:
+    """Reconnecting client: localhost TCP primary (daemon sandbox denies
+    unix socket files, proven on device), unix socket fallback."""
+
+    def __init__(self, path, name, on_connect=None, port=None):
+        self.paths = path if isinstance(path, list) else [path]
+        self.path = self.paths[0]
+        self.name = name
+        self.port = port
+        self.sock = None
+        self.lock = threading.Lock()
+        self.on_connect = on_connect
+
+    def ensure(self):
+        if self.sock is not None:
+            return True
+        cands = ([("tcp", self.port)] if self.port else []) + [("unix", p) for p in self.paths]
+        for kind, cand in cands:
+          try:
+            if kind == "tcp":
+                s = socket.create_connection(("127.0.0.1", cand), timeout=3)
+                s.settimeout(None)
+                label = "127.0.0.1:%d" % cand
+            else:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(cand)
+                label = cand
+            self.path = label
+            self.sock = s
+            if self.on_connect:
+                try:
+                    self.on_connect()
+                except Exception:
+                    pass
+            log("%s socket connected (%s)" % (self.name, self.path))
+            return True
+          except OSError:
+            self.sock = None
+            continue
+        return False
+
+    def drop(self):
+        with self.lock:
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except Exception:
+                    pass
+                self.sock = None
+
+    def _send(self, data):
+        # Retry once on a fresh connection: a stale socket (daemon restarted)
+        # must not eat the first dial/hangup.
+        with self.lock:
+            for _ in range(2):
+                if self.sock is None and not self.ensure():
+                    return False
+                try:
+                    self.sock.sendall(data)
+                    return True
+                except OSError:
+                    try:
+                        self.sock.close()
+                    except Exception:
+                        pass
+                    self.sock = None
+            return False
+
+    def send_json(self, obj):
+        return self._send((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+
+    def send_raw(self, data):
+        return self._send(data)
+
+
+# ---------------------------------------------------------------------------
+# Bridge core
+# ---------------------------------------------------------------------------
+
+STATE_FOR_STATUS = {1: "active", 2: "holding", 3: "dialing",
+                    4: "ringing", 5: "holding", 6: "ended", 7: "missed"}
+
+
+class Bridge:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.code = cfg["code"]
+        self.secret = cfg.get("secret", "")
+        self.relay = (cfg.get("relay") or "").strip()
+        self.local_port = int(cfg.get("localPort", LOCAL_PORT))
+        self.ctrl_path = cfg.get("ctrlSock", CTRL_SOCK)
+        self.audio_path = cfg.get("audioSock", AUDIO_SOCK)
+
+        self.sessions = {}          # device_id -> Session (internet relay)
+        self.local_sessions = {}    # id(ws) -> Session (local connections)
+        self.pending_relay = {}     # device_id -> (gw_salt, nonce)
+        self.pending_local = {}     # ws -> (gw_salt, nonce)
+        self.lock = threading.RLock()
+        self.relay_ws = None
+        self.relay_lock = threading.Lock()
+        self.relay_attempt = 0
+
+        self.call = {"state": "idle", "number": "", "name": "",
+                     "ownerId": "", "uuid": ""}
+        self.audio_started = False
+        self.audio_down = 0
+        self.audio_up = 0
+
+        self.ctrl = UnixLink([self.ctrl_path]+[x for x in CTRL_SOCKS if x!=self.ctrl_path], "control", port=int(cfg.get("ctrlPort", CTRL_PORT)))
+        self.audio = UnixLink([self.audio_path]+[x for x in AUDIO_SOCKS if x!=self.audio_path], "audio", port=int(cfg.get("audioPort", AUDIO_PORT)))
+
+    # -- transport helpers -------------------------------------------------
+    def _wire_send(self, sess, text=None, binary=None):
+        try:
+            if sess.via_relay:
+                with self.relay_lock:
+                    ws = self.relay_ws
+                    if ws is None or ws.closed:
+                        return False
+                    if text is not None:
+                        ws.send_text(text)
+                    else:
+                        ws.send_binary(binary)
+                return True
+            ws = sess.ws
+            if ws is None or ws.closed:
+                return False
+            if text is not None:
+                ws.send_text(text)
+            else:
+                ws.send_binary(binary)
+            return True
+        except Exception as e:
+            log("send failed (%s): %s" % (sess.device_name, e))
+            return False
+
+    def send_plain(self, text, via_relay, ws=None):
+        """Send plaintext handshake/error JSON. Relay is broadcast to all
+        clients (same as the Android gateway); local goes to that socket."""
+        try:
+            if via_relay:
+                with self.relay_lock:
+                    rws = self.relay_ws
+                    if rws is not None and not rws.closed:
+                        rws.send_text(text)
+            elif ws is not None and not ws.closed:
+                ws.send_text(text)
+        except Exception:
+            pass
+
+    # -- handshake ---------------------------------------------------------
+    def on_hello2_relay(self, o):
+        dev = (o.get("d") or o.get("deviceId") or "").strip()
+        if not dev:
+            return
+        try:
+            client_salt = b64d(o.get("clientSalt") or "")
+        except Exception:
+            return
+        if len(client_salt) != 16:
+            return
+        gw_salt = os.urandom(16)
+        nonce = b64e(os.urandom(16))
+        with self.lock:
+            self.pending_relay[dev] = (gw_salt, nonce)
+        ack = {"type": "hello2_ack", "v": 2, "d": dev,
+               "gwSalt": b64e(gw_salt), "nonce": nonce, "gwVersion": GW_VERSION}
+        self.send_plain(json.dumps(ack, separators=(",", ":")), True)
+
+    def on_auth2_hello(self, o, ws, via_relay):
+        dev = (o.get("d") or o.get("deviceId") or "").strip()
+        name = o.get("deviceName") or "iPhone"
+        if not dev:
+            return
+        try:
+            client_salt = b64d(o.get("clientSalt") or "")
+        except Exception:
+            return
+        if len(client_salt) != 16:
+            return
+        if via_relay:
+            pending = self.pending_relay.pop(dev, None)
+        else:
+            pending = self.pending_local.get(ws)
+        if pending is None:
+            self.send_plain(json.dumps(
+                {"type": "error", "d": dev,
+                 "message": "Handshake expired — reconnecting."}), via_relay, ws)
+            return
+        gw_salt, nonce = pending
+        strong = derive_keys(self.code, self.secret, gw_salt, client_salt)
+        sess = Session(dev, name, "internet" if via_relay else "local",
+                       strong, nonce, via_relay, ws=ws)
+        sess.fallback = derive_keys(self.code, "", gw_salt, client_salt)
+        with self.lock:
+            if via_relay:
+                self.sessions[dev] = sess
+            else:
+                self.local_sessions[_ws_key(ws)] = sess
+
+    # -- inbound frames ----------------------------------------------------
+    def on_text(self, ws, text, via_relay):
+        try:
+            o = json.loads(text)
+        except Exception:
+            return
+        t = o.get("type")
+        if t == "hello2":
+            if via_relay:
+                self.on_hello2_relay(o)
+            return
+        if t == "auth2_hello":
+            self.on_auth2_hello(o, ws, via_relay)
+            return
+        if t == "enc":
+            if via_relay:
+                self.on_enc(o)
+            else:
+                self._on_enc_local(ws, o)
+            return
+        if t in ("auth", "hello", "dial", "answer", "reject", "hangup",
+                 "ping", "get_status", "send_sms", "dtmf"):
+            dev = o.get("d") or ""
+            self.send_plain(json.dumps(
+                {"type": "error", "d": dev, "message": upgrade_error()}),
+                via_relay, ws)
+            return
+        log("ignored plaintext message: %r" % (t,))
+
+    def on_enc(self, o):
+        dev = o.get("d") or ""
+        with self.lock:
+            sess = self.sessions.get(dev)
+        if sess is None or not sess.via_relay or sess.device_id != dev:
+            return
+        plain = sess.decrypt_text(o.get("n", ""), o.get("c", ""))
+        if plain is None and not sess.authed and sess.fallback is not None:
+            fb = sess.fallback
+            sess.fallback = None
+            retry = Session(dev, sess.device_name, sess.transport, fb,
+                            sess.auth_nonce, True, ws=sess.ws)
+            retry.strong = False
+            with self.lock:
+                self.sessions[dev] = retry
+            sess = retry
+            plain = sess.decrypt_text(o.get("n", ""), o.get("c", ""))
+        if plain is None:
+            log("encrypted message failed verification from %s — dropped"
+                % sess.device_name)
+            return
+        try:
+            inner = json.loads(plain)
+        except Exception:
+            return
+        self.on_inner(sess, inner)
+
+    def on_binary(self, ws, data, via_relay):
+        parsed = parse_audio(data)
+        if not parsed:
+            return
+        dev, nonce, ct = parsed
+        with self.lock:
+            sess = self.sessions.get(dev) if via_relay else self.local_sessions.get(_ws_key(ws))
+        if sess is None or not sess.authed:
+            return
+        frame = sess.decrypt_audio(nonce, ct)
+        if frame is None:
+            return
+        # Privacy: uplink only from the call owner.
+        owner = self.call.get("ownerId")
+        if owner and owner == sess.device_id:
+            self.audio_up += 1
+            payload = frame[-FRAME_BYTES:] if len(frame) >= FRAME_BYTES else frame
+            if len(payload) == FRAME_BYTES:
+                self.audio.send_raw(payload)
+        else:
+            if not getattr(self, "_non_owner_logged", False):
+                self._non_owner_logged = True
+                log("Privacy: uplink frame from non-owner %s dropped (owner=%s)"
+                    % (sess.device_name, owner or "none"))
+
+    def on_inner(self, sess, o):
+        t = o.get("type")
+        if not sess.authed:
+            if t != "auth2":
+                self._send_sess(sess, {"type": "error",
+                                       "message": "Not authenticated — reconnecting."})
+                return
+            expected = sha256_hex(self.code + ":" + sess.auth_nonce)
+            if (o.get("token") or "") != expected:
+                log("Pairing FAILED for %s (%s)" % (sess.device_name, sess.transport))
+                self._send_sess(sess, {"type": "auth_fail", "message":
+                    "Pairing failed — wrong code. Scan the QR on the gateway."})
+                return
+            sess.authed = True
+            sess.device_name = (o.get("deviceName") or sess.device_name)
+            log("Paired %s (%s, %s)" % (sess.device_name, sess.transport,
+                "QR-secret" if sess.strong else "CODE-ONLY"))
+            if sess.via_relay:
+                with self.lock:
+                    self.sessions[sess.device_id] = sess
+            self._send_sess(sess, {"type": "auth_ok", "proto": 2,
+                                   "strongPairing": sess.strong,
+                                   "gwVersion": GW_VERSION})
+            self.broadcast_status()
+            self.send_call_snapshot(sess)
+            return
+        self.handle_command(sess, o)
+
+    def _send_sess(self, sess, obj):
+        self._wire_send(sess, text=sess.encrypt_text(obj))
+
+    # -- commands from clients --------------------------------------------
+    def handle_command(self, sess, o):
+        t = o.get("type")
+        if t == "ping":
+            self._send_sess(sess, {"type": "pong"})
+            self.broadcast_status()
+        elif t == "get_status":
+            self.broadcast_status()
+            self.send_call_snapshot(sess)
+        elif t == "get_contacts":
+            self._send_sess(sess, {"type": "contacts", "items": []})
+        elif t == "get_call_log":
+            self._send_sess(sess, {"type": "call_log", "items": []})
+        elif t == "get_sms":
+            self._send_sess(sess, {"type": "sms_list", "items": []})
+        elif t == "get_recordings":
+            self._send_sess(sess, {"type": "recordings", "items": []})
+        elif t == "get_scheduled":
+            self._send_sess(sess, {"type": "scheduled_list", "items": []})
+        elif t == "get_shop":
+            self._send_sess(sess, {"type": "shop_queue", "items": []})
+        elif t == "get_rules":
+            self._send_sess(sess, {"type": "rules", "rules": {}, "silentNow": False})
+        elif t == "get_diagnostics":
+            self._send_sess(sess, {"type": "diagnostics", "items": [],
+                                   "gateway": "iPhone 7 bridge " + GW_VERSION})
+        elif t == "send_sms":
+            self._send_sess(sess, {"type": "error", "message":
+                "SMS is not supported by the iPhone 7 gateway."})
+        elif t == "dial":
+            number = (o.get("number") or "").strip()
+            if not number:
+                return
+            with self.lock:
+                self.call.update(state="dialing", number=number, name="",
+                                 ownerId=sess.device_id, uuid="")
+            if self.ctrl.send_json({"cmd": "dial", "number": number}):
+                self.broadcast_call_state("dialing", number, "", sess.device_id)
+            else:
+                with self.lock:
+                    self.call.update(state="idle", ownerId="", uuid="")
+                self._send_sess(sess, {"type": "error", "message":
+                    "iPhone 7 call service is not ready yet. Open SIM Relay GW on the iPhone 7 and tap Repair Helper + Sockets, then dial again."})
+                self.broadcast_call_state("ended", number, "", "")
+                self.broadcast_status()
+        elif t == "answer":
+            with self.lock:
+                if self.call.get("state") != "ringing":
+                    self._send_sess(sess, {"type": "error",
+                                           "message": "No incoming call to answer."})
+                    return
+                self.call["ownerId"] = sess.device_id
+            if not self.ctrl.send_json({"cmd": "answer"}):
+                self._send_sess(sess, {"type": "error", "message": "iPhone 7 call service is not ready yet - tap Repair in SIM Relay GW."})
+        elif t == "reject":
+            self.ctrl.send_json({"cmd": "reject"})
+            self.broadcast_call_state("ended", self.call.get("number", ""), "", "")
+        elif t == "hangup":
+            self.ctrl.send_json({"cmd": "hangup"})
+            with self.lock:
+                self.call.update(state="idle", ownerId="", uuid="")
+            self.broadcast_call_state("ended", self.call.get("number", ""), "", "")
+            self.broadcast_status()
+        elif t == "dtmf":
+            d = (o.get("digit") or "")[:1]
+            if d:
+                self.ctrl.send_json({"cmd": "dtmf", "digit": d})
+        elif t == "audio_start":
+            self.audio_started = True
+            self.audio.ensure()
+        elif t == "audio_stop":
+            self.audio_started = False
+        elif t == "set_audio_mode":
+            pass  # iPhone 7 audio routing is fixed by the tweak
+        elif t == "test_ring":
+            self._send_sess(sess, {"type": "call_state", "state": "ringing",
+                                   "number": "+10000000000", "name": "Test ring",
+                                   "ownerId": ""})
+        elif t in ("block_number", "unblock_number", "set_lock", "revoke_device",
+                   "unrevoke_device", "hold_call", "unhold_call",
+                   "reject_waiting", "set_mute", "swap_call", "set_recording",
+                   "set_sim_slot", "set_rules", "schedule_sms",
+                   "cancel_scheduled", "shop_done", "shop_clear_done"):
+            # Graceful no-op: feature not on iPhone 7 gateway, never an
+            # error banner on XS. Refresh status so UI settles.
+            log("unsupported command %s ignored (graceful)" % t)
+            self.broadcast_status()
+        else:
+            log("unknown command %r ignored (graceful)" % (t,))
+            self._send_sess(sess, {"type": "unsupported", "cmd": t or "",
+                                   "items": []})
+            self.broadcast_status()
+
+    # -- broadcast to clients ---------------------------------------------
+    def all_authed(self):
+        with self.lock:
+            relay = [s for s in self.sessions.values() if s.via_relay and s.authed]
+            local = [s for s in self.local_sessions.values() if s.authed]
+        return relay + local
+
+    def broadcast_text(self, obj):
+        for sess in self.all_authed():
+            try:
+                self._send_sess(sess, obj)
+            except Exception:
+                pass
+
+    def broadcast_status(self):
+        with self.lock:
+            call_state = self.call["state"]
+            if call_state in ("dialing", "ringing", "holding"):
+                gw_state = call_state
+            elif call_state == "active":
+                gw_state = "active"
+            else:
+                gw_state = "idle"
+            number = self.call["number"]
+        self.broadcast_text({"type": "status", "sim": "iPhone 7 · SIM",
+                             "callState": gw_state, "callNumber": number})
+
+    def broadcast_call_state(self, state, number, name, owner):
+        self.broadcast_text({"type": "call_state", "state": state,
+                             "number": number or "", "name": name or "",
+                             "ownerId": owner or "", "muted": False,
+                             "canSwap": False})
+
+    def send_call_snapshot(self, sess):
+        with self.lock:
+            st = self.call["state"]
+        if st == "idle":
+            return
+        try:
+            self._send_sess(sess, {"type": "call_state", "state": st,
+                                   "number": self.call["number"],
+                                   "name": self.call["name"],
+                                   "ownerId": self.call["ownerId"],
+                                   "muted": False, "canSwap": False})
+        except Exception:
+            pass
+
+    # -- events from the tweak --------------------------------------------
+    def on_tweak_event(self, line):
+        try:
+            o = json.loads(line)
+        except Exception:
+            return
+        ev = o.get("event")
+        if ev == "pong":
+            log("tweak pong: %s" % o.get("detail", ""))
+            return
+        if ev == "dial_ack":
+            log("dial_ack ok=%s number=%s detail=%s" % (
+                o.get("ok"), o.get("number", ""), o.get("detail", "")))
+            if not o.get("ok"):
+                with self.lock:
+                    self.call.update(state="idle", ownerId="", uuid="")
+                self.broadcast_text({"type": "error", "message":
+                    "iPhone 7 gateway dial failed: %s" % o.get("detail", "unknown leg")})
+                self.broadcast_call_state("ended", o.get("number", ""), "", "")
+                self.broadcast_status()
+            return
+        if ev != "call_status":
+            return
+        status = o.get("status")
+        state = STATE_FOR_STATUS.get(status)
+        if state is None:
+            return
+        number = o.get("number") or self.call.get("number") or ""
+        name = o.get("name") or ""
+        uuid = o.get("uuid") or ""
+        with self.lock:
+            prev = self.call["state"]
+            owner = self.call["ownerId"]
+            if state in ("ended", "missed"):
+                self.call.update(state=state, number=number, name=name,
+                                 ownerId="", uuid=uuid)
+                self.audio_started = False
+                owner = ""
+            else:
+                self.call.update(state=state, number=number, name=name,
+                                 ownerId=owner, uuid=uuid)
+        log("call_status %s -> %s (%s)" % (prev, state, number))
+        self.broadcast_call_state(state, number, name, owner)
+        self.broadcast_status()
+
+    def ctrl_loop(self):
+        while True:
+            if not self.ctrl.ensure():
+                time.sleep(1.0)
+                continue
+            sock = self.ctrl.sock
+            buf = b""
+            try:
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        raise OSError("eof")
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line = line.strip()
+                        if line:
+                            self.on_tweak_event(line.decode("utf-8", "replace"))
+            except Exception:
+                self.ctrl.drop()
+                time.sleep(0.5)
+
+    def audio_loop(self):
+        """Read downlink PCM from the tweak's audio socket and forward it
+        encrypted to the call owner only."""
+        while True:
+            if not self.audio.ensure():
+                time.sleep(1.0)
+                continue
+            sock = self.audio.sock
+            buf = b""
+            try:
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        raise OSError("eof")
+                    buf += chunk
+                    while len(buf) >= FRAME_BYTES:
+                        frame, buf = buf[:FRAME_BYTES], buf[FRAME_BYTES:]
+                        self.on_downlink(frame)
+            except Exception:
+                self.audio.drop()
+                time.sleep(0.5)
+
+    def on_downlink(self, frame):
+        with self.lock:
+            owner = self.call.get("ownerId")
+            active = self.call.get("state") in ("active", "holding")
+        if not owner:
+            if not getattr(self, "_no_owner_logged", False):
+                self._no_owner_logged = True
+                log("Privacy: downlink frame with no call owner — sent to nobody")
+            return
+        if not active:
+            return
+        self.audio_down += 1
+        for sess in self.all_authed():
+            if sess.device_id != owner:
+                continue
+            try:
+                self._wire_send(sess, binary=sess.encrypt_audio(frame))
+            except Exception as e:
+                log("audio send failed: %s" % e)
+
+    # -- local WebSocket server (port 8765) --------------------------------
+    def local_loop(self):
+        while True:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind(("0.0.0.0", self.local_port))
+                srv.listen(8)
+            except OSError as e:
+                log("local server bind failed: %s" % e)
+                srv.close()
+                time.sleep(5)
+                continue
+            log("local WebSocket server on port %d" % self.local_port)
+            while True:
+                try:
+                    conn, addr = srv.accept()
+                except OSError:
+                    srv.close()
+                    time.sleep(1)
+                    break
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                threading.Thread(target=self.serve_local, args=(conn, addr,),
+                                 daemon=True).start()
+
+    def serve_local(self, conn, addr):
+        ws = None
+        try:
+            ws = ws_accept(conn)
+            gw_salt = os.urandom(16)
+            nonce = b64e(os.urandom(16))
+            with self.lock:
+                self.pending_local[ws] = (gw_salt, nonce)
+            ws.send_text(json.dumps({"type": "hello2", "v": 2,
+                                     "gwSalt": b64e(gw_salt), "nonce": nonce,
+                                     "gwVersion": GW_VERSION},
+                                    separators=(",", ":")))
+            while True:
+                kind, payload = ws.recv()
+                if kind == "text":
+                    self.on_text(ws, payload.decode("utf-8", "replace"), False)
+                else:
+                    self.on_binary(ws, payload, False)
+        except Exception as e:
+            if ws is not None:
+                log("local client %s disconnected: %s" % (addr[0], e))
+        finally:
+            with self.lock:
+                self.pending_local.pop(ws, None)
+                self.local_sessions.pop(_ws_key(ws), None)
+            if ws is not None:
+                ws.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self.broadcast_status()
+
+    def _on_enc_local(self, ws, o):
+        with self.lock:
+            sess = self.local_sessions.get(_ws_key(ws))
+        if sess is None or sess.device_id != (o.get("d") or ""):
+            return
+        plain = sess.decrypt_text(o.get("n", ""), o.get("c", ""))
+        if plain is None and not sess.authed and sess.fallback is not None:
+            fb = sess.fallback
+            sess.fallback = None
+            retry = Session(sess.device_id, sess.device_name, sess.transport,
+                            fb, sess.auth_nonce, False, ws=ws)
+            retry.strong = False
+            with self.lock:
+                self.local_sessions[_ws_key(ws)] = retry
+            sess = retry
+            plain = sess.decrypt_text(o.get("n", ""), o.get("c", ""))
+        if plain is None:
+            log("encrypted message failed verification (local) — dropped")
+            return
+        try:
+            self.on_inner(sess, json.loads(plain))
+        except Exception:
+            pass
+
+    # -- internet relay client ---------------------------------------------
+    def relay_loop(self):
+        if not self.relay:
+            log("no relay URL configured — internet path disabled")
+            return
+        url = self.relay.rstrip("/") + "/?room=" + urllib.parse.quote(self.code) \
+            + "&role=gateway"
+        while True:
+            try:
+                ws = ws_connect(url)
+                with self.relay_lock:
+                    self.relay_ws = ws
+                self.relay_attempt = 0
+                log("internet relay connected (encrypted protocol v2)")
+                self.broadcast_status()
+                while True:
+                    kind, payload = ws.recv()
+                    if kind == "text":
+                        self.on_text(ws, payload.decode("utf-8", "replace"), True)
+                    else:
+                        self.on_binary(ws, payload, True)
+            except Exception as e:
+                log("internet relay closed: %s" % e)
+            with self.relay_lock:
+                if self.relay_ws is not None:
+                    self.relay_ws.closed = True
+                    try:
+                        self.relay_ws.sock.close()
+                    except Exception:
+                        pass
+                self.relay_ws = None
+            # drop internet sessions; they re-auth on reconnect
+            with self.lock:
+                for dev in [d for d, s in self.sessions.items() if s.via_relay]:
+                    self.sessions.pop(dev, None)
+            ceiling = min(30000, 1000 * (2 ** min(self.relay_attempt, 10)))
+            self.relay_attempt += 1
+            delay = ceiling / 2 + secrets.randbelow(1000) / 1000 * (ceiling / 2)
+            log("relay reconnect in %.1fs (attempt %d)"
+                % (delay / 1000, self.relay_attempt))
+            time.sleep(delay / 1000)
+
+    def start(self):
+        for target in (self.ctrl_loop, self.audio_loop, self.local_loop,
+                       self.relay_loop):
+            threading.Thread(target=target, daemon=True).start()
+
+
+def _ws_key(ws):
+    if ws is None:
+        return 0
+    return id(ws)
+
+
+# ---------------------------------------------------------------------------
+# Config + entry point
+# ---------------------------------------------------------------------------
+
+def load_config():
+    cfg = {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log("config read failed (%s) — using defaults" % e)
+    changed = False
+    if not cfg.get("code"):
+        cfg["code"] = "".join(secrets.choice(CODE_CHARS) for _ in range(8))
+        changed = True
+    if "secret" not in cfg or not cfg.get("secret"):
+        cfg["secret"] = secrets.token_hex(16)
+        changed = True
+    if not cfg.get("relay"):
+        cfg["relay"] = DEFAULT_RELAY
+        changed = True
+    if changed:
+        try:
+            os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+            tmp = CONFIG_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2)
+            os.replace(tmp, CONFIG_PATH)
+            try:
+                os.chmod(CONFIG_PATH, 0o600)
+            except OSError:
+                pass
+            log("created gateway config at %s" % CONFIG_PATH)
+        except Exception as e:
+            log("could not save config (%s) — pairing values are temporary" % e)
+    return cfg
+
+
+def main():
+    try:
+        if os.path.getsize(LOG_PATH) > 262144:
+            open(LOG_PATH, "w").close()  # purge old logs (leaked secret)
+    except OSError:
+        pass
+    cfg = load_config()
+    log("SIM Relay iPhone 7 bridge %s starting (protocol v2)" % GW_VERSION)
+    host = cfg.get("host") or ""
+    if not host:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("192.0.2.1", 9))
+            host = s.getsockname()[0]
+            s.close()
+        except Exception:
+            host = "127.0.0.1"
+    log("pairing code=%s  relay=%s" % (cfg["code"], cfg.get("relay")))
+    log("QR payload ready in gateway app (secret not logged)")
+    bridge = Bridge(cfg)
+    bridge.start()
+    while True:
+        time.sleep(3600)
+
+
+if __name__ == "__main__":
+    main()
