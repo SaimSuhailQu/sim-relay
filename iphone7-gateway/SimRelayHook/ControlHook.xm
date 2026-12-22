@@ -429,7 +429,7 @@ static void sr_start_server(void) {
     const char *paths[]={CTRL_SOCK,CTRL_SOCK_ALT};
     for(int i=0;i<2;i++){int fd=sr_bind_one(paths[i]); if(fd<0)continue; if(gListenFd<0)gListenFd=fd;
       // accept loop reads gListenFd; pass fd via heap int for alt
-      int *arg=malloc(sizeof(int)); *arg=fd;
+      int *arg=(int*)malloc(sizeof(int)); *arg=fd;
       pthread_t th; if(pthread_create(&th,NULL,sr_accept_loop,arg)==0)pthread_detach(th);}
 }
 __attribute__((constructor))

@@ -128,7 +128,7 @@ static int bind_one(const char *path){
  chmod(path,0666); if(listen(fd,2)!=0){close(fd);return -1;} sr_hook_log("audio","listening on %s",path); return fd;}
 static void start_audio_server(void) {
  mkdir("/var/jb/tmp",0777); const char *paths[]={AUDIO_SOCK,AUDIO_SOCK_ALT}; int started=0;
- for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; if(gListenFd<0)gListenFd=fd; int *arg=malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th); started=1;}
+ for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; if(gListenFd<0)gListenFd=fd; int *arg=(int*)malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th); started=1;}
  if(started){pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);}
 }
 // ---------------------------------------------------------------------------
