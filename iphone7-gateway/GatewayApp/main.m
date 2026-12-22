@@ -484,7 +484,8 @@ static NSDictionary *SRHelperRequest(NSDictionary *req, NSTimeInterval seconds) 
 }
 static NSString *SRHelperMissingText(void) {
     return [NSString stringWithFormat:
-        @"Root helper not reachable (%@ missing/refused).\n\n"
+        @"The gateway helper is not running yet. Next step: tap Repair Helper + Sockets. "
+         "If it still says this, do the one-time install below (no laptop needed).\n\n"
          "ONE-TIME, no laptop: install the new .deb once - it contains the "
          "helper daemon + fixed tweak filter.\n"
          "1. Download in Safari on iPhone 7:\n%@\n"
@@ -695,21 +696,20 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     // Title
     [self.stack addArrangedSubview:[self label:@"SIM Relay — iPhone 7 Gateway"
                                           size:24 weight:UIFontWeightBold color:kText() mono:NO]];
+    [self.stack addArrangedSubview:[self label:@"≋≋≋  ≋≋≋  ≋≋≋  ≋≋≋  ≋≋≋  ≋≋≋"
+                                          size:14 weight:UIFontWeightRegular color:kAccent() mono:YES]];
     [self.stack addArrangedSubview:[self label:@"~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~"
                                           size:12 weight:UIFontWeightRegular color:kMuted() mono:YES]];
     [self.stack addArrangedSubview:[self label:
-        [NSString stringWithFormat:@"TrollStore control app v%@ · iOS 15 rootless (/var/jb) · "
-         "installs the tweak + bridge, controls the daemon, shows pairing.", kAppVersion]
+        [NSString stringWithFormat:@"Gateway app v%@ · Same look as SIM Relay on your other iPhone. "
+         "Tap Install / Repair, then pair. If something is wrong, the app says what to do next in plain words.", kAppVersion]
         size:13 weight:UIFontWeightRegular color:kMuted() mono:NO]];
 
     // Honest-status banner
     UIStackView *warn = [self cardWithTitle:nil];
     [warn addArrangedSubview:[self label:
-        @"Not device-proven yet. Root actions go through the simrelay-helper "
-         "daemon in the .deb (persona spawn was denied on device). If the "
-         "helper is missing, Install shows the one-time .deb steps. "
-         "Install/Repair restarts callservicesd + mediaserverd (installer does) — "
-         "do not run it during a live call."
+        @"Start here: tap Install / Repair Gateway. Then Socket Ping, then Dial Test. "
+         "Do not run Install during a live call. Technical details are in Logs at the bottom."
         size:13 weight:UIFontWeightRegular color:kWarn() mono:NO]];
 
     // Busy line
@@ -724,7 +724,21 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                            color:kMuted() mono:NO];
     [busyRow addArrangedSubview:self.spinner];
     [busyRow addArrangedSubview:self.busyLabel];
-    [self.stack addArrangedSubview:busyRow];
+    // Floating-pill style status bar, like the XS client dock/pill.
+    UIView *pill = [[UIView alloc] init];
+    pill.backgroundColor = SRColor(0x1E2129);
+    pill.layer.cornerRadius = 22;
+    pill.layer.borderWidth = 1;
+    pill.layer.borderColor = kBorder().CGColor;
+    busyRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:busyRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [busyRow.topAnchor constraintEqualToAnchor:pill.topAnchor constant:10],
+        [busyRow.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-10],
+        [busyRow.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16],
+        [busyRow.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
+    ]];
+    [self.stack addArrangedSubview:pill];
 
     // Actions
     UIStackView *actions = [self cardWithTitle:@"ACTIONS"];
@@ -1289,8 +1303,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 value:exists ? [NSString stringWithFormat:@"%@ %@\nmodified %@",
                                 spec[2], sock ? @"(socket)" : @"(exists, NOT a socket!)",
                                 SRAgeString(spec[2])]
-                             : [NSString stringWithFormat:@"%@ missing - tweak not loaded "
-                                @"in %@ yet (install + restart daemons / userspace reboot).",
+                             : [NSString stringWithFormat:@"Not ready yet - tap Repair Helper + Sockets. "
+                                @"(Technical: %@ missing, tweak not loaded in %@.)",
                                 spec[2],
                                 [spec[0] isEqualToString:@"ctrl"] ? @"callservicesd" : @"mediaserverd"]
                 state:exists && sock ? SRStateOK : SRStateBad]];
@@ -1435,7 +1449,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             [self updatePairingWithCode:code secret:secret relay:relay host:host];
             [self updateLogView];
             SRBreadcrumb(@"refresh done");
-            [self setBusy:NO text:@"Ready. Status refreshed (read-only). Tap Repair Helper + Sockets to fix."];
+            [self setBusy:NO text:@"Ready. If anything is red, tap Repair Helper + Sockets."];
         });
     });
 }
