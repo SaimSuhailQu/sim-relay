@@ -51,9 +51,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.2/com.simrelay.iphone7gateway_0.5.2_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.3/com.simrelay.iphone7gateway_0.5.3_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.4.2";
+static NSString *const kAppVersion = @"0.4.3";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -505,6 +505,7 @@ static NSString *SRReviveHelper(NSString *bundledDir) {
     [log appendString:@"LEG helper: not reachable, trying revive routes\n"];
     NSString *sh = SRFindShell() ?: @"/bin/sh";
     NSArray<NSString *> *scripts = @[
+        @"sudo -n /var/jb/usr/libexec/simrelay-revive 2>&1; echo \"[sudo revive exit $?]\"",
         @"launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[bootstrap exit $?]\"; launchctl kickstart -k system/com.simrelay.helper 2>&1; echo \"[kickstart exit $?]\"",
         @"sudo -n launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[sudo bootstrap exit $?]\"; sudo -n launchctl kickstart -k system/com.simrelay.helper 2>&1; echo \"[sudo kickstart exit $?]\"",
     ];
@@ -1026,8 +1027,25 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.2)");
-    [self setBusy:NO text:@"Ready. Tap Refresh to check status, or Repair Helper + Sockets to fix."];
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.4.3)");
+    [self setBusy:NO text:@"Ready. Checking helper, auto-reviving if needed..."];
+    // Auto-revive helper once per launch, background, guarded timeouts.
+    // Route: sudo NOPASSWD exact revive script (deb-installed), then
+    // launchctl/persona/direct-spawn fallbacks in SRReviveHelper.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @try {
+            if (!SRHelperAlive()) {
+                NSString *log = SRReviveHelper([[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"gateway"]);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.lastActionTitle = @"Auto-revive helper";
+                    self.lastActionOutput = log;
+                    [self updateLogView]; [self refreshStatus];
+                });
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{ [self refreshStatus]; });
+            }
+        } @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"auto-revive exception %@", e.reason]); }
+    });
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
     // shows exactly when main thread stopped responding.
     __block int beats = 0;
@@ -1229,7 +1247,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.2/SimRelayGateway-0.4.2.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.4.3/SimRelayGateway-0.4.3.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1760,7 +1778,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.4.2");
+    SRBreadcrumb(@"main start v0.4.3");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

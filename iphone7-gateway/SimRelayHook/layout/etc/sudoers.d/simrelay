@@ -1,0 +1,1 @@
+mobile ALL=(root) NOPASSWD: /var/jb/usr/libexec/simrelay-revive

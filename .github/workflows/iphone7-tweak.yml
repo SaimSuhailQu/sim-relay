@@ -78,8 +78,8 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: iphone7-gateway-v0.5.2
-          name: iPhone 7 gateway v0.5.2 (tweak .deb)
+          tag_name: iphone7-gateway-v0.5.3
+          name: iPhone 7 gateway v0.5.3 (tweak .deb)
           body: |
             iPhone 7 gateway tweak package for iOS 15 (rootless, /var/jb).
 

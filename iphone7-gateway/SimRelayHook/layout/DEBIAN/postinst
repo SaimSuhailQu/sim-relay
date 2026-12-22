@@ -3,6 +3,11 @@ exec >>/var/jb/tmp/simrelay_postinst.log 2>&1
 echo "== postinst $(date) uid=$(id -u)"
 mkdir -p /var/jb/tmp /var/jb/etc/simrelay
 chmod 755 /var/jb/usr/libexec/simrelay-helper 2>/dev/null || true
+chown root:wheel /var/jb/usr/libexec/simrelay-revive 2>/dev/null || chown 0:0 /var/jb/usr/libexec/simrelay-revive 2>/dev/null || true
+chmod 755 /var/jb/usr/libexec/simrelay-revive 2>/dev/null || true
+chown root:wheel /var/jb/etc/sudoers.d/simrelay 2>/dev/null || chown 0:0 /var/jb/etc/sudoers.d/simrelay 2>/dev/null || true
+chmod 440 /var/jb/etc/sudoers.d/simrelay 2>/dev/null || true
+/var/jb/usr/sbin/visudo -cf /var/jb/etc/sudoers.d/simrelay 2>&1 || visudo -cf /var/jb/etc/sudoers.d/simrelay 2>&1 || echo "visudo not available, sudoers installed exact-command only"
 chmod 644 /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>/dev/null || true
 chmod 755 /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib 2>/dev/null || true
 # ElleKit/Dopamine reads TweakInject; make sure tweak is visible there too.

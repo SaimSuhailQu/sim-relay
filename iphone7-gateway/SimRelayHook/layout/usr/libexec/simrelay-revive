@@ -1,0 +1,13 @@
+#!/var/jb/bin/sh
+# Root-only revive, invoked via sudo NOPASSWD exact-command rule.
+# No arguments accepted: fixed actions only, nothing user-controlled.
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin
+[ "$(id -u)" = "0" ] || { echo "revive: not root"; exit 1; }
+mkdir -p /var/jb/tmp
+launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1
+launchctl kickstart -k system/com.simrelay.helper 2>&1
+launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1
+launchctl kickstart -k system/com.simrelay.bridge 2>&1
+sleep 1
+ls -la /var/jb/tmp/simrelay_helper.sock 2>&1
+echo "revive done uid=$(id -u)"
