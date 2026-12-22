@@ -34,7 +34,7 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/theos
       APP_NAME: SimRelayGateway
-      IPA_NAME: SimRelayGateway-0.3.0.ipa
+      IPA_NAME: SimRelayGateway-0.3.1.ipa
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -126,7 +126,12 @@ jobs:
           echo "== Entitlements in signed binary:"
           ldid -e "$APP/GatewayApp" || true
           echo "== Binary:"
-          file "$APP/GatewayApp"
+          file "$APP/GatewayApp" "$APP/gateway/simrelay-helper"
+          # iPhone 7 is arm64 (not arm64e): fail CI if either binary is wrong arch.
+          file "$APP/GatewayApp" | grep -q "arm64" || { echo "::error::GatewayApp not arm64"; exit 1; }
+          file "$APP/gateway/simrelay-helper" | grep -q "arm64" || { echo "::error::simrelay-helper not arm64"; exit 1; }
+          if file "$APP/GatewayApp" "$APP/gateway/simrelay-helper" | grep -q "arm64e"; then echo "::error::arm64e binary will not run on iPhone 7"; exit 1; fi
+          ldid -e "$APP/GatewayApp" | grep -q "platform-application" || { echo "::error::entitlements missing after ldid"; exit 1; }
           otool -L "$APP/GatewayApp" | head -n 20
 
           # Package the IPA (Payload/*.app zipped at the root).
@@ -151,15 +156,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: simrelay-iphone7-gateway-app-ipa
-          path: SimRelayGateway-0.3.0.ipa
+          path: SimRelayGateway-0.3.1.ipa
           if-no-files-found: error
 
       - name: Publish release asset
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: iphone7-gateway-app-v0.3.0
-          name: iPhone 7 gateway app v0.3.0 (TrollStore IPA)
+          tag_name: iphone7-gateway-app-v0.3.1
+          name: iPhone 7 gateway app v0.3.1 (TrollStore IPA)
           body: |
             SIM Relay iPhone 7 gateway control app for iOS 15 (rootless
             Dopamine + TrollStore).
@@ -173,6 +178,6 @@ jobs:
             Note: built by CI but not yet run on a real iPhone 7. If root
             is denied, the app says so instead of faking success.
           files: |
-            SimRelayGateway-0.3.0.ipa
+            SimRelayGateway-0.3.1.ipa
             iphone7-gateway/SimRelayHook/packages/*.deb
           make_latest: false

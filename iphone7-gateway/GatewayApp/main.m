@@ -53,7 +53,38 @@ static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
 static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.0/com.simrelay.iphone7gateway_0.5.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.3.0";
+static NSString *const kAppVersion = @"0.3.1";
+
+// ---------------------------------------------------------------------------
+// Breadcrumb / crash log (readable next launch, shown in Logs)
+// ---------------------------------------------------------------------------
+static NSString *SRBreadcrumbPath(void) {
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *base = dirs.firstObject ?: NSTemporaryDirectory();
+    return [base stringByAppendingPathComponent:@"simrelay-gateway-breadcrumb.log"];
+}
+static void SRBreadcrumb(NSString *msg) {
+    @try {
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg ?: @""];
+        for (NSString *path in @[SRBreadcrumbPath(), @"/var/jb/tmp/simrelay_gateway_app.log"]) {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (!fh) { [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+                       fh = [NSFileHandle fileHandleForWritingAtPath:path]; }
+            if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+        }
+    } @catch (NSException *e) {}
+}
+static NSString *SRReadBreadcrumbs(void) {
+    @try {
+        NSString *t = [NSString stringWithContentsOfFile:SRBreadcrumbPath() encoding:NSUTF8StringEncoding error:nil];
+        if (!t.length) t = [NSString stringWithContentsOfFile:@"/var/jb/tmp/simrelay_gateway_app.log" encoding:NSUTF8StringEncoding error:nil];
+        if (t.length > 6000) t = [t substringFromIndex:t.length - 6000];
+        return t.length ? t : @"(no breadcrumb log yet)";
+    } @catch (NSException *e) { return @"(breadcrumb log unreadable)"; }
+}
+static void SRUncaught(NSException *e) {
+    SRBreadcrumb([NSString stringWithFormat:@"UNCAUGHT %@: %@ stack=%@", e.name, e.reason, e.callStackSymbols]);
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -143,6 +174,15 @@ static UIImage *SRQRImage(NSString *payload, CGFloat points) {
 // Returns @{output, exit, spawnError, personaUsed, timedOut, signal}
 static NSDictionary *SRSpawnCapture(NSString *exe, NSArray<NSString *> *args,
                                     BOOL usePersona, NSTimeInterval timeout) {
+    // Only ever called from an explicit user tap (Repair/Install/etc.),
+    // never from launch or Refresh (v0.3.0 launch crash).
+    SRBreadcrumb([NSString stringWithFormat:@"spawn exe=%@ persona=%d timeout=%.0f", exe, usePersona, timeout]);
+    if (!exe.length || access(exe.fileSystemRepresentation, X_OK) != 0) {
+        return @{@"output": [NSString stringWithFormat:@"[spawn skipped: %@ not executable]", exe ?: @"(nil)"],
+                 @"exit": @-1, @"spawnError": @(ENOENT), @"personaUsed": @NO,
+                 @"timedOut": @NO, @"signal": @0};
+    }
+    if (timeout <= 0 || timeout > 300) timeout = 20;
     NSMutableString *notes = [NSMutableString string];
     for (int attempt = 0; attempt < (usePersona ? 2 : 1); attempt++) {
         BOOL persona = usePersona && attempt == 0;
@@ -620,6 +660,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    SRBreadcrumb(@"viewDidLoad start (launch is read-only, no spawn/revive)");
     self.view.backgroundColor = kBG();
     self.rowValues = [NSMutableDictionary dictionary];
     self.actionButtons = [NSMutableArray array];
@@ -809,7 +850,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    [self refreshStatus];
+    SRBreadcrumb(@"viewDidLoad done, scheduling read-only refresh");
+    dispatch_async(dispatch_get_main_queue(), ^{ [self refreshStatus]; });
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -826,7 +868,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
 - (void)updateLogView {
     self.logView.text = [NSString stringWithFormat:
-        @"=== Bridge log tail (%@) ===\n%@\n\n=== Last action: %@ ===\n%@",
+        @"=== Breadcrumb / crash log (previous launches) ===\n%@\n\n=== Bridge log tail (%@) ===\n%@\n\n=== Last action: %@ ===\n%@",
+        SRReadBreadcrumbs(),
         kBridgeLog, self.bridgeLogTail ?: @"(none)",
         self.lastActionTitle.length ? self.lastActionTitle : @"(none yet)",
         self.lastActionOutput ?: @""];
@@ -846,8 +889,16 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     if (self.busy) return;
     [self.view endEditing:YES];
     [self setBusy:YES text:[NSString stringWithFormat:@"Working: %@ …", title]];
+    SRBreadcrumb([NSString stringWithFormat:@"action start: %@", title]);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *output = work() ?: @"(no output)";
+        NSString *output = nil;
+        @try { output = work() ?: @"(no output)"; }
+        @catch (NSException *e) {
+            output = [NSString stringWithFormat:@"[app] Caught exception in %@: %@: %@\nStack: %@",
+                      title, e.name, e.reason, e.callStackSymbols];
+            SRBreadcrumb(output);
+        }
+        SRBreadcrumb([NSString stringWithFormat:@"action done: %@", title]);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.lastActionTitle = title;
             self.lastActionOutput = output;
@@ -1113,6 +1164,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [diag appendFormat:@"\nLAST ACTION: %@\n%@\n\nBRIDGE LOG TAIL\n%@\n",
      self.lastActionTitle ?: @"", self.lastActionOutput ?: @"",
      self.bridgeLogTail ?: @""];
+    [diag appendFormat:@"\nBREADCRUMB LOG\n%@\n", SRReadBreadcrumbs()];
     [UIPasteboard generalPasteboard].string = diag;
     [self showAlert:@"Copied"
             message:@"Diagnostics copied to the clipboard (pairing secret redacted)."];
@@ -1124,7 +1176,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
 - (NSDictionary *)entry:(NSString *)key title:(NSString *)title
                   value:(NSString *)value state:(SRState)state {
-    return @{@"key": key, @"title": title, @"value": value ?: @"", @"state": @(state)};
+    return @{@"key": key ?: @"?", @"title": title ?: @"?", @"value": value ?: @"", @"state": @(state)};
 }
 
 - (NSString *)readTail:(NSString *)path maxBytes:(NSUInteger)maxBytes {
@@ -1154,9 +1206,13 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self setBusy:YES text:@"Refreshing status …"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
-        // Auto-revive helper on refresh (no terminal), then status.
-        if (!SRHelperAlive()) { (void)SRReviveHelper([self bundledGatewayDir]); }
-        NSDictionary *helper = SRHelperRequest(@{@"cmd": @"status"}, 30);
+        // READ-ONLY refresh (v0.3.1): no spawn/persona/sudo/helper-revive
+        // here or on launch - that auto-revive crashed v0.3.0 on open.
+        // Revive runs only on explicit Repair/Install/Start taps.
+        SRBreadcrumb(@"refresh start (read-only)");
+        NSDictionary *helper = nil;
+        @try { helper = SRHelperRequest(@{@"cmd": @"status"}, 5); }
+        @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"refresh helper exception %@: %@", e.name, e.reason]); }
         NSString *helperOut = [helper[@"output"] isKindOfClass:[NSString class]]
             ? helper[@"output"] : nil;
 
@@ -1171,14 +1227,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         // Python
         NSString *py = @"/var/jb/usr/bin/python3";
         if (access(py.fileSystemRepresentation, X_OK) == 0) {
-            NSDictionary *r = SRSpawnCapture(py, @[@"--version"], NO, 5);
-            NSString *v = [r[@"output"] stringByTrimmingCharactersInSet:
-                           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            // No spawn on refresh (crash-proof launch); existence only.
             [entries addObject:[self entry:@"python" title:@"Python 3"
-                value:v.length ? [NSString stringWithFormat:@"%@ (%@)", py, v]
-                               : [NSString stringWithFormat:@"%@ exists; --version probe gave no output (exit %@)",
-                                  py, r[@"exit"]]
-                state:v.length ? SRStateOK : SRStateWarn]];
+                value:[NSString stringWithFormat:@"%@ present (executable)", py]
+                state:SRStateOK]];
         } else {
             [entries addObject:[self entry:@"python" title:@"Python 3"
                 value:[NSString stringWithFormat:@"%@ MISSING - install 'Python 3' in Sileo.", py]
@@ -1360,9 +1412,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
         [entries addObject:[self entry:@"app" title:@"This app"
             value:[NSString stringWithFormat:
-                @"v%@ uid=%d gid=%d bundle=%@\nRoot actions go through simrelay-helper "
-                 "(uid 0 daemon in the .deb); persona spawn was denied on device.",
-                kAppVersion, (int)getuid(), (int)getgid(), [NSBundle mainBundle].bundlePath]
+                @"v%@ uid=%d gid=%d bundle=%@\nLaunch/Refresh are read-only (no spawn/revive); "
+                 "repair runs only on explicit tap. Breadcrumb log: %@",
+                kAppVersion, (int)getuid(), (int)getgid(), [NSBundle mainBundle].bundlePath,
+                SRBreadcrumbPath()]
             state:SRStateNeutral]];
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1381,7 +1434,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             self.bridgeLogTail = tail.length ? tail : @"(bridge log empty or unreadable)";
             [self updatePairingWithCode:code secret:secret relay:relay host:host];
             [self updateLogView];
-            [self setBusy:NO text:@"Ready. Status refreshed."];
+            SRBreadcrumb(@"refresh done");
+            [self setBusy:NO text:@"Ready. Status refreshed (read-only). Tap Repair Helper + Sockets to fix."];
         });
     });
 }
@@ -1441,6 +1495,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 @end
 
 int main(int argc, char *argv[]) {
+    NSSetUncaughtExceptionHandler(&SRUncaught);
+    SRBreadcrumb(@"main start v0.3.1");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
