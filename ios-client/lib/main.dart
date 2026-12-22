@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.6';
+const appVersion = '1.6.7';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -188,6 +188,7 @@ class Relay {
   bool otpAutoCopy = false; // set from prefs by Home
   // v1.6.0: active gateway (line) + ring style, set from prefs.
   String gatewayName = '';
+  String get gwLabel => gatewayName.isEmpty ? 'gateway' : gatewayName;
   int gatewayCount = 0;
   String ringMode = 'sound_vibrate'; // sound_vibrate|vibrate|silent
   bool hapticsOn = true;
@@ -325,7 +326,7 @@ class Relay {
     if ((mode == 'internet' || mode == 'auto') && relayUrl.isNotEmpty) paths.add('internet');
     if (paths.isEmpty) {
       status = mode == 'local'
-          ? 'Enter S8 local IP in Settings'
+          ? 'Enter $gwLabel local IP in Settings'
           : 'Enter relay URL in Settings';
       onChange(); return;
     }
@@ -351,7 +352,7 @@ class Relay {
     // Mid-call reconnect: the SIM call continues on the S8; keep the
     // call screen and say so plainly instead of dropping to idle.
     status = callState == 'active'
-        ? 'Reconnecting · $label… call continues on S8'
+        ? 'Reconnecting · $label… call continues on $gwLabel'
         : 'Connecting · $label…';
     onChange();
     diag('Connecting via $label: $url');
@@ -369,7 +370,7 @@ class Relay {
       diag('$label encrypted handshake did not complete in 5s');
       if (path == 'internet' && idx + 1 >= paths.length) {
         status = 'Gateway did not answer encrypted handshake — '
-            'update the S8 gateway app to v$appVersion (both sides must update)';
+            'update the $gwLabel gateway app to v$appVersion (both sides must update)';
         onChange();
       }
       _attemptFailed(paths, idx, code, host, relayUrl, gen);
@@ -422,7 +423,7 @@ class Relay {
       // retries recover a mid-call drop; the cap stops battery burn.
       final delayMs = Backoff.delayMs(_retryAttempt++, math.Random().nextDouble());
       status = callState == 'active'
-          ? 'Connection lost — call continues on S8, reconnecting in ${(delayMs / 1000).toStringAsFixed(0)}s'
+          ? 'Connection lost — call continues on $gwLabel, reconnecting in ${(delayMs / 1000).toStringAsFixed(0)}s'
           : 'Disconnected — reconnecting in ${(delayMs / 1000).toStringAsFixed(0)}s';
       diag('Reconnect backoff attempt $_retryAttempt: ${delayMs}ms');
       onChange();
@@ -499,7 +500,7 @@ class Relay {
           _authTimer?.cancel(); _terminalError = true;
           status = 'Gateway app is an old version — update the S8 gateway '
               'to v$appVersion, then tap refresh (both sides must update)';
-          diag('Old plaintext gateway refused — upgrade needed on S8');
+          diag('Old plaintext gateway refused — upgrade needed on $gwLabel');
           try { ch?.sink.close(); } catch (_) {}
           break;
         case 'error':
@@ -605,7 +606,7 @@ class Relay {
           if (dd != defaultDialer) {
             defaultDialer = dd;
             diag(dd ? 'Gateway is default phone app — answer/end enabled'
-                    : 'Gateway is NOT default phone app — answer/end may fail; set it on the S8');
+                    : 'Gateway is NOT default phone app — answer/end may fail; set it on $gwLabel');
           }
         }
         if (o.containsKey('callControlsLocked')) {
@@ -613,8 +614,8 @@ class Relay {
           if (locked != callControlsLocked) {
             callControlsLocked = locked;
             diag(locked
-                ? 'S8 call controls LOCKED — nobody can answer/end from the gateway phone'
-                : 'S8 call controls unlocked/off — Answer/End available on the gateway phone');
+                ? '$gwLabel call controls LOCKED — nobody can answer/end from the gateway phone'
+                : '$gwLabel call controls unlocked/off — Answer/End available on the gateway phone');
           }
         }
         if (o['devices'] is List) devices = o['devices'] as List;
@@ -1368,7 +1369,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       dot = green;
     } else if (relay.authed) {
       text = '${relay.gatewayCount > 1 && relay.gatewayName.isNotEmpty ? '${relay.gatewayName} · ' : ''}${relay.activePath}'
-          '${relay.battery >= 0 ? ' · S8 ${relay.battery}%${relay.charging ? ' charging' : ''}' : ''}'
+          '${relay.battery >= 0 ? ' · ${relay.gwLabel} ${relay.battery}%${relay.charging ? ' charging' : ''}' : ''}'
           '${relay.rttMs != null ? ' · ${relay.rttMs} ms' : ''}';
       icon = relay.activePath == 'Internet relay' ? Icons.cloud_outlined : Icons.wifi;
       dot = green;
@@ -2656,8 +2657,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(children: [
                   field(devName, 'This device name (e.g. iPhone XS)'),
-                  field(code, 'Pairing code (from S8 gateway)'),
-                  field(host, 'S8 local IP (same Wi-Fi mode)'),
+                  field(code, 'Pairing code (from gateway)'),
+                  field(host, 'Gateway local IP (same Wi-Fi mode)'),
                   field(relayUrl, 'Internet relay URL (wss://…)'),
                   SegmentedButton<String>(
                     style: SegmentedButton.styleFrom(
@@ -2710,7 +2711,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       if (q == null) {
                         if (!mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                            content: Text('That is not a SIM Relay pairing QR. Scan the QR on the S8 gateway screen.')));
+                            content: Text('That is not a SIM Relay pairing QR. Scan the QR on the gateway screen.')));
                         return;
                       }
                       setSheet(() {
@@ -2776,15 +2777,35 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         if (q['relay']!.isNotEmpty) relayUrl.text = q['relay']!;
                         mode = 'auto';
                       });
+                      // Paste = iPhone 7 gateway: create/select its own
+                      // profile, never overwrite the S8 profile.
+                      var gws = decodeGateways(p.getString('gateways'));
+                      GatewayProfile? target;
+                      for (final g in gws) {
+                        if (g.code == q['code'] || g.name == 'iPhone 7') { target = g; break; }
+                      }
+                      if (target == null) {
+                        target = GatewayProfile(
+                            id: 'gw-${DateTime.now().millisecondsSinceEpoch}',
+                            name: 'iPhone 7',
+                            relayUrl: Relay.defaultRelayUrl);
+                        gws.add(target);
+                      }
+                      target.name = 'iPhone 7';
+                      await p.setString('gateways', encodeGateways(gws));
+                      await p.setString('activeGatewayId', target.id);
+                      relay.gatewayName = 'iPhone 7';
+                      relay.gatewayCount = gws.length;
                       await saveActiveGatewayPairing(p,
                           code: code.text, host: host.text,
                           relayUrl: relayUrl.text, mode: 'auto',
                           secret: q['secret']);
-                      relay.diag('Paired by pasted payload into ${relay.gatewayName} - connecting (auto)');
+                      relay.diag('Switched active gateway to iPhone 7 by pasted payload - connecting (auto)');
                       relay.connect();
+                      if (mounted) setState(() {});
                       if (!mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                          content: Text('Pairing saved - connecting to gateway...')));
+                          content: Text('Switched to iPhone 7 gateway - connecting...')));
                     })),
                   const SizedBox(height: 12),
                   SizedBox(width: double.infinity, child: FilledButton(
@@ -2902,7 +2923,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 }),
               ])),
               const SizedBox(height: 20),
-              _section('Gateway health (S8)'),
+              _section('Gateway health (${relay.gwLabel})'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 ListTile(dense: true,
                   leading: Icon(relay.charging ? Icons.battery_charging_full
@@ -2925,8 +2946,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       : 'Not connected',
                       style: const TextStyle(color: ink)),
                   subtitle: Text(relay.callControlsLocked == true
-                      ? 'S8 call controls LOCKED (PIN) — iPhone has full control'
-                      : 'S8 call controls unlocked/off',
+                      ? '$gwLabel call controls LOCKED (PIN) — iPhone has full control'
+                      : '$gwLabel call controls unlocked/off',
                       style: const TextStyle(color: dim))),
               ])),
               const SizedBox(height: 20),
@@ -2947,7 +2968,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     )),
               ])),
               const SizedBox(height: 20),
-              _section('Gateway pickup — how the S8 hears the caller'),
+              _section('Gateway pickup — how ${relay.gwLabel} hears the caller'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start, children: [

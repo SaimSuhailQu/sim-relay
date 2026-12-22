@@ -257,24 +257,36 @@ static BOOL sr_dial(NSString *number, NSString **detailOut) {
         @try { [req setValue:@(NO) forKey:@"showUIPrompt"]; }
         @catch (NSException *e) { [detail appendFormat:@"showUIPrompt threw %@; ", e.name]; }
 
-        SEL dialSel = NSSelectorFromString(@"dialWithRequest:error:");
-        if (![center respondsToSelector:dialSel]) {
-            [detail appendString:@"TUCallCenter dialWithRequest:error: missing"];
-            *detailOut = detail; return NO;
+        // iOS 15.8.5: dialWithRequest:error: missing (device pong).
+        // Probe known TUCallCenter dial variants in order.
+        NSArray *variants = @[@"dialWithRequest:error:", @"_dialWithRequest:completion:",
+            @"dialWithRequest:completion:", @"dialWithRequest:", @"_dialWithRequest:",
+            @"initiateCallWithRequest:error:", @"placeCallWithRequest:error:"];
+        for (NSString *name in variants) {
+            SEL dialSel = NSSelectorFromString(name);
+            if (![center respondsToSelector:dialSel]) {
+                [detail appendFormat:@"%@ missing; ", name]; continue;
+            }
+            NSMethodSignature *sig = [center methodSignatureForSelector:dialSel];
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            inv.target = center; inv.selector = dialSel;
+            NSError *err = nil;
+            void (^completion)(id) = ^(id r){};
+            [inv setArgument:&req atIndex:2];
+            if (sig.numberOfArguments > 3) {
+                if ([name hasSuffix:@"error:"]) [inv setArgument:&err atIndex:3];
+                else [inv setArgument:&completion atIndex:3];
+            }
+            [inv invoke];
+            const char *rt = sig.methodReturnType;
+            BOOL ok = YES;
+            if (rt[0] == 'B' || rt[0] == 'c') { BOOL r = NO; [inv getReturnValue:&r]; ok = r; }
+            else if (rt[0] == '@') { __unsafe_unretained id r = nil; [inv getReturnValue:&r]; [detail appendFormat:@"returned %@; ", r ?: @"nil"]; }
+            if (err) { ok = NO; [detail appendFormat:@"NSError %@ %ld %@; ", err.domain, (long)err.code, err.localizedDescription]; }
+            [detail appendFormat:@"%@ ok=%@", name, ok ? @"YES" : @"NO"];
+            *detailOut = detail; return ok;
         }
-        NSMethodSignature *sig = [center methodSignatureForSelector:dialSel];
-        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-        inv.target = center; inv.selector = dialSel;
-        NSError *err = nil;
-        [inv setArgument:&req atIndex:2];
-        [inv setArgument:&err atIndex:3];
-        [inv invoke];
-        const char *rt = sig.methodReturnType;
-        BOOL ok = YES;
-        if (rt[0] == 'B' || rt[0] == 'c') { BOOL r = NO; [inv getReturnValue:&r]; ok = r; }
-        else if (rt[0] == '@') { __unsafe_unretained id r = nil; [inv getReturnValue:&r]; ok = (r != nil); [detail appendFormat:@"returned %@; ", r ?: @"nil"]; }
-        if (err) { ok = NO; [detail appendFormat:@"NSError %@ %ld %@; ", err.domain, (long)err.code, err.localizedDescription]; }
-        [detail appendFormat:@"dialWithRequest:error: ok=%@", ok ? @"YES" : @"NO"];
+        [detail appendString:@"no TUCallCenter dial variant; tel: fallback"];
         *detailOut = detail;
         return ok;
     } @catch (NSException *e) {
@@ -284,6 +296,15 @@ static BOOL sr_dial(NSString *number, NSString **detailOut) {
     }
 }
 
+static NSString *sr_dial_variants(id center) {
+    if (!center) return @"missing(no center)";
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSString *n in @[@"dialWithRequest:error:", @"_dialWithRequest:completion:",
+        @"dialWithRequest:completion:", @"dialWithRequest:", @"_dialWithRequest:",
+        @"initiateCallWithRequest:error:", @"placeCallWithRequest:error:"])
+        if ([center respondsToSelector:NSSelectorFromString(n)]) [found addObject:n];
+    return found.count ? [found componentsJoinedByString:@","] : @"missing(tel: fallback)";
+}
 static void sr_handle_command(NSString *line) {
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *o = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -299,7 +320,7 @@ static void sr_handle_command(NSString *line) {
                     center ? @"ok" : @"nil",
                     NSClassFromString(@"TUDialRequest") ? @"ok" : @"missing",
                     NSClassFromString(@"TUHandle") ? @"ok" : @"missing",
-                    (center && [center respondsToSelector:NSSelectorFromString(@"dialWithRequest:error:")]) ? @"ok" : @"missing"] });
+                    sr_dial_variants(center)] });
         });
     } else if ([cmd isEqualToString:@"dial"]) {
         NSString *number = [o[@"number"] description] ?: @"";
