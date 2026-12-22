@@ -14,7 +14,7 @@
 // NOT device-proven yet: built by CI, needs a real iPhone 7 test.
 
 #import <UIKit/UIKit.h>
-#import <CoreImage/CoreImage.h>
+// CoreImage REMOVED v0.3.3: CIContext/CIQRCodeGenerator SIGSEGV on iPhone 7 iOS 15.8.5 (crash .ips: updatePairing -> CIContext -> GLContext pc0). Pairing is payload text + Copy button only.
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -149,25 +149,6 @@ static NSString *SRLocalIP(void) {
     return en0 ?: fallback;
 }
 
-static UIImage *SRQRImage(NSString *payload, CGFloat points) {
-    if (!payload.length || payload.length > 2000) return nil;
-    @try {
-    CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
-    if (!filter) return nil;
-    [filter setValue:[payload dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
-    [filter setValue:@"M" forKey:@"inputCorrectionLevel"];
-    CIImage *image = filter.outputImage;
-    if (!image) return nil;
-    CGFloat scale = points / MAX(image.extent.size.width, 1);
-    CIImage *scaled = [image imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
-    CIContext *ctx = [CIContext contextWithOptions:nil];
-    CGImageRef cg = [ctx createCGImage:scaled fromRect:scaled.extent];
-    if (!cg) return nil;
-    UIImage *ui = [UIImage imageWithCGImage:cg];
-    CGImageRelease(cg);
-    return ui;
-    } @catch (NSException *e) { return nil; }
-}
 
 // ---------------------------------------------------------------------------
 // Process spawn with capture (persona root override + plain fallback)
@@ -1517,17 +1498,11 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             @"simrelay://pair?code=%@&host=%@&relay=%@&s=%@",
             code, host ?: @"", relayEnc ?: @"", secret];
         self.payloadView.text = self.pairingPayload;
-        NSString *payloadCopy = [self.pairingPayload copy];
-        self.qrPlaceholder.text = @"Making QR code…";
+        self.qrView.image = nil;
         self.qrPlaceholder.hidden = NO;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            UIImage *qr = SRQRImage(payloadCopy, 440);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (![self.pairingPayload isEqualToString:payloadCopy]) return;
-                self.qrView.image = qr;
-                self.qrPlaceholder.hidden = qr != nil;
-                if (!qr) self.qrPlaceholder.text = @"QR generation failed - use the payload text below.";
-            });
+        self.qrPlaceholder.text = @"Pairing ready. Tap Copy Pairing Payload below,
+then paste it in SIM Relay on your other iPhone.
+(QR picture removed - it crashed this phone.)";
         });
     } else {
         self.pairingPayload = nil;
