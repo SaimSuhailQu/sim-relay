@@ -30,7 +30,7 @@ concurrency:
 jobs:
   gateway-app:
     name: Build tweak .deb + TrollStore IPA
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       THEOS: ${{ github.workspace }}/theos
       APP_NAME: SimRelayGateway
