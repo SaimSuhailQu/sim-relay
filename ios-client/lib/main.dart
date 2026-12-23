@@ -1004,6 +1004,25 @@ class Relay {
     });
   }
   Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
+  Future<void> sendTestToneLoopback() async {
+    diag('TEST loopback: sending 2s tone, gateway echoes it back');
+    testToneUntil = DateTime.now().add(const Duration(seconds: 5));
+    await startAudio();
+    send({'type': 'test_loopback'});
+    final sess = _session;
+    if (sess == null || !authed) { diag('TEST loopback: not connected'); return; }
+    for (var n = 0; n < 100; n++) {
+      final frame = Uint8List(640);
+      final bd = ByteData.view(frame.buffer);
+      for (var i = 0; i < 320; i++) {
+        final v = (9000 * _sin(2 * 3.141592653589793 * 880 * (n * 320 + i) / 16000)).round();
+        bd.setInt16(i * 2, v, Endian.little);
+      }
+      try { ch?.sink.add(sess.encryptAudio(frame)); } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 20));
+    }
+    diag('TEST loopback: tone sent');
+  }
   bool _droppedAudioLogged = false;
   DateTime? testToneUntil;
   void _playAudio(Uint8List frame) {
@@ -3298,6 +3317,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       style: TextStyle(color: dim)),
                   value: speaker,
                   onChanged: (v) => _setSpeaker(v, persist: true),
+                ),
+                ListTile(
+                  title: const Text('Voice test: hear tone from gateway', style: TextStyle(color: ink)),
+                  subtitle: const Text('Gateway sends a 2s tone. Hear it = downlink + earpiece/speaker route OK.', style: TextStyle(color: dim)),
+                  trailing: const Icon(Icons.volume_up, color: green),
+                  onTap: () => relay.send({'type': 'test_tone'}),
+                ),
+                ListTile(
+                  title: const Text('Voice test: send tone, hear it back (loopback)', style: TextStyle(color: ink)),
+                  subtitle: const Text('Sends a 2s tone up; gateway echoes it back. Hear it = uplink + downlink OK.', style: TextStyle(color: dim)),
+                  trailing: const Icon(Icons.loop, color: green),
+                  onTap: () => relay.sendTestToneLoopback(),
                 ),
               ])),
               const SizedBox(height: 20),

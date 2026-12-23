@@ -828,6 +828,14 @@ class Bridge:
         frame = sess.decrypt_audio(nonce, ct)
         if frame is None:
             return
+        # Voice test loopback: echo uplink straight back as downlink.
+        if getattr(self, "_loopback_dev", "") == sess.device_id and time.time() < getattr(self, "_loopback_until", 0):
+            buf = getattr(self, "_lb_carry", b"") + frame
+            while len(buf) >= FRAME_BYTES:
+                self._wire_send(sess, binary=sess.encrypt_audio(buf[:FRAME_BYTES]))
+                buf = buf[FRAME_BYTES:]
+            self._lb_carry = buf
+            return
         # Privacy: uplink only from the call owner.
         owner = self.call.get("ownerId")
         if owner and owner == sess.device_id:
@@ -969,6 +977,12 @@ class Bridge:
             d = (o.get("digit") or "")[:1]
             if d:
                 self.ctrl.send_json({"cmd": "dtmf", "digit": d})
+        elif t == "test_tone":
+            self.send_test_tone(sess)
+        elif t == "test_loopback":
+            self._loopback_until = time.time() + 6
+            self._loopback_dev = sess.device_id
+            log("test loopback armed for %s" % sess.device_name)
         elif t == "audio_start":
             self.audio_started = True
             self.audio.ensure()
@@ -1180,10 +1194,37 @@ class Bridge:
                 pass
             time.sleep(15)
 
+    def send_test_tone(self, sess=None):
+        """Easy voice test: 880Hz tone, 2s, exact 640B frames paced 20ms."""
+        def _run():
+            import math, struct as _st
+            targets = [sess] if sess else []
+            if not targets:
+                with self.lock:
+                    targets = [x for x in list(self.sessions.values()) + list(self.local_sessions.values()) if x.authed]
+            for x in targets:
+                self._send_sess(x, {"type": "test_tone"})
+            time.sleep(0.3)
+            for n in range(100):
+                frame = _st.pack("<%dh" % 320, *[int(9000 * math.sin(2 * math.pi * 880 * (n * 320 + i) / 16000)) for i in range(320)])
+                for x in targets:
+                    self._wire_send(x, binary=x.encrypt_audio(frame))
+                time.sleep(0.02)
+            log("test tone sent to %d client(s)" % len(targets))
+        threading.Thread(target=_run, daemon=True).start()
+
     def audio_loop(self):
         """Read downlink PCM from the tweak's audio socket and forward it
         encrypted to the call owner only."""
+        _tone_mtime = 0
         while True:
+            try:
+                _m = os.path.getmtime("/var/jb/tmp/simrelay_test_tone")
+                if _m != _tone_mtime:
+                    if _tone_mtime: self.send_test_tone()
+                    _tone_mtime = _m
+            except OSError:
+                pass
             if not self.audio.ensure():
                 time.sleep(1.0)
                 continue

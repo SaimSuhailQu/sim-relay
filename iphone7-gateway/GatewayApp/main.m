@@ -966,6 +966,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [actions addArrangedSubview:self.numberField];
     [actions addArrangedSubview:[self buttonRow:@[
         [self button:@"Dial Test" action:@selector(dialTapped) accent:NO],
+        [self button:@"Send Tone to XS" action:@selector(testToneTapped) accent:NO],
         [self button:@"Copy Diagnostics" action:@selector(copyDiagnosticsTapped) accent:NO],
     ]]];
 
@@ -1346,6 +1347,12 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)testToneTapped {
+    [self performAction:@"Send Tone to XS" refreshAfter:NO work:^NSString *{
+        NSDictionary *r = SRHelperRequest(@{@"cmd": @"test_tone"}, 10);
+        return r[@"output"] ?: @"Tone requested - listen on XS.";
+    }];
+}
 - (void)runDialTest:(NSString *)number {
     [self performAction:@"Dial Test" refreshAfter:NO work:^NSString *{
         NSMutableString *out = [NSMutableString stringWithFormat:

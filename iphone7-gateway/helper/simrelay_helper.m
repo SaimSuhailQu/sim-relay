@@ -152,6 +152,10 @@ static NSDictionary *handle(NSDictionary *req) {
             "for i in $(seq 1 15); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18766)) else 1)\" && break; done; fi; "
             "/var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766),('tel',18767)]]\"", &ex);
         ok = [out containsString:@"LEG ctrl tcp OK"] || [out containsString:@"no restart needed"];
+    } else if ([cmd isEqualToString:@"test_tone"]) {
+        // Bridge polls this file and sends a 2s tone to paired XS.
+        [@"tone" writeToFile:@"/var/jb/tmp/simrelay_test_tone" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        out = @"Test tone sent to XS (2s, 880Hz). Hear it on XS = downlink OK.";
     } else if ([cmd isEqualToString:@"rotate_secret"]) {
         // Pairing secret leaked in an old log: mint a new one, restart bridge.
         out = runShell(@"/var/jb/usr/bin/python3 -c \"import json,secrets; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)); c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('pairing secret rotated - re-pair XS with new QR/payload')\" 2>&1; "
