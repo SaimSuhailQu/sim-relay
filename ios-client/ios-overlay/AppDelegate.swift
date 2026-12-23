@@ -270,6 +270,10 @@ import LocalAuthentication
     }
     micTapInstalled = true; micStartedAt = Date()
     do { try engine.start() } catch { micTapInstalled = false; return "engine failed: \(error.localizedDescription)" }
+    // Earpiece default: voiceChat + playAndRecord can land on Speaker
+    // (device diag route=[Speaker]) despite override .none before start.
+    // Re-assert after engine start; .none = receiver/earpiece.
+    try? session.overrideOutputAudioPort(speakerRoute ? .speaker : .none)
     player.play()
     let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
     return "running in=\(Int(inFormat.sampleRate))Hz route=[\(route)] micPerm=\(session.recordPermission.rawValue) tap=\(micTapInstalled) category=\(session.category.rawValue) mode=\(session.mode.rawValue) dropped=\(droppedFrames)"
@@ -482,6 +486,15 @@ import LocalAuthentication
     // with nothing ever turning it off — the always-on mic indicator.
     // Mic runs only when Dart explicitly starts it for an active call.
     guard callAudioActive, engine.isRunning else { return peak }
+    // Route watchdog: if earpiece chosen but route flipped to Speaker
+    // (route change / engine rebuild), force receiver again.
+    if !speakerRoute {
+      let outs = AVAudioSession.sharedInstance().currentRoute.outputs
+      if outs.contains(where: { $0.portType == .builtInSpeaker }) &&
+         !outs.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .headphones }) {
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+      }
+    }
     // Jitter buffer (v1.6.4, voice breaking up on internet path):
     // prime ~60ms before starting playback so network jitter does
     // not starve the player every frame; cap backlog at ~320ms and

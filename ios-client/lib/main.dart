@@ -1094,10 +1094,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   // speaker=true, so every call was on loudspeaker). Persisted as
   // 'speakerDefault'; Settings toggle and in-call toggle share it.
   bool speaker = false;
-  Future<void> _setSpeaker(bool v) async {
+  Future<void> _setSpeaker(bool v, {bool persist = false}) async {
     if (mounted) setState(() => speaker = v);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('speakerDefault', v);
+    // In-call toggle is session-only: earpiece is the default every call
+    // (voice was speaker-only because one tap persisted forever).
+    // Only the Settings toggle persists the default.
+    if (persist) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('speakerDefault', v);
+    }
     try {
       await Relay.audioChannel.invokeMethod('set_speaker', v);
     } catch (_) {}
@@ -3288,11 +3293,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   subtitle: const Text(
                       'Off = calls start on the earpiece. On = calls '
                       'start on loudspeaker. The in-call Speaker/Earpiece '
-                      'button changes and remembers the same choice. '
+                      'button changes this call only. '
                       'Bluetooth/headphones still win when connected.',
                       style: TextStyle(color: dim)),
                   value: speaker,
-                  onChanged: (v) => _setSpeaker(v),
+                  onChanged: (v) => _setSpeaker(v, persist: true),
                 ),
               ])),
               const SizedBox(height: 20),
