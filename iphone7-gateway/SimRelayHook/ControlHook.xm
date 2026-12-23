@@ -17,6 +17,7 @@
 // the daemon.
 
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -374,10 +375,29 @@ static NSString *sr_device_status_json(void) {
     @try {
         Class tmCls = NSClassFromString(@"SBTelephonyManager");
         id tm = tmCls ? [tmCls performSelector:@selector(sharedTelephonyManager)] : nil;
-        for (NSString *k in @[@"signalStrengthBars", @"signalBars", @"_signalStrengthBars"]) {
-            @try { id v = [tm valueForKey:k]; if (v) { signal = [v intValue]; break; } } @catch (NSException *e) {}
+        for (NSString *k in @[@"signalStrengthBars", @"signalBars", @"_signalStrengthBars",
+                              @"signalStrength", @"_signalStrength", @"bars", @"_bars",
+                              @"signalLevel", @"currentSignalStrength"]) {
+            @try { id v = [tm valueForKey:k]; if (v) { int n=[v intValue]; if (n>0) { signal=n; break; } } } @catch (NSException *e) {}
         }
-        @try { id c = [tm valueForKey:@"operatorName"]; if ([c isKindOfClass:[NSString class]]) carrier = c; } @catch (NSException *e) {}
+        // signalStrength may be dBm (negative) or 0-100 percent: map to 0-4.
+        if (signal < 0 && signal >= -120) signal = signal >= -70 ? 4 : signal >= -85 ? 3 : signal >= -100 ? 2 : signal >= -110 ? 1 : 0;
+        else if (signal > 4) signal = signal >= 75 ? 4 : signal >= 50 ? 3 : signal >= 25 ? 2 : 1;
+        for (NSString *k in @[@"operatorName", @"carrierName", @"_operatorName", @"networkName"]) {
+            @try { id c = [tm valueForKey:k]; if ([c isKindOfClass:[NSString class]] && [c length]) { carrier=c; break; } } @catch (NSException *e) {}
+        }
+    } @catch (NSException *e) {}
+    if (![carrier length]) @try {
+        // CoreTelephony carrier (public-ish, no entitlement in SpringBoard).
+        dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+        Class niCls = NSClassFromString(@"CTTelephonyNetworkInfo");
+        id ni = niCls ? [[niCls alloc] init] : nil;
+        id prov = nil;
+        @try { prov = [ni valueForKey:@"serviceSubscriberCellularProviders"]; } @catch (NSException *e) {}
+        id car = nil;
+        if ([prov isKindOfClass:[NSDictionary class]]) car = [prov.allValues firstObject];
+        if (!car) @try { car = [ni valueForKey:@"subscriberCellularProvider"]; } @catch (NSException *e) {}
+        @try { id c=[car valueForKey:@"carrierName"]; if ([c isKindOfClass:[NSString class]]) carrier=c; } @catch (NSException *e) {}
     } @catch (NSException *e) {}
     if (signal > 4) signal = 4;
     NSDictionary *o = @{@"battery": @(battery), @"charging": @(charging),

@@ -133,6 +133,7 @@ class Relay {
   String status = 'Not connected', sim = '';
   String activePath = ''; // 'Same Wi-Fi' | 'Internet relay' (auto mode)
   int battery = -1, signalLevel = -1;
+  String carrier = '';
   bool charging = false;
   List<dynamic> blocked = <dynamic>[];
   int unreadSms = 0;
@@ -575,7 +576,7 @@ class Relay {
         final queued = List.of(_sendQueue); _sendQueue.clear();
         for (final q in queued) { _sendRaw(q); }
         refreshAll(); _startPing();
-        if ((callState == 'active' || callState == 'holding') && isCallOwner) {
+        if ((callState == 'active' || callState == 'holding' || callState == 'dialing') && isCallOwner) {
           diag('Mid-call reconnect: resuming audio');
           startAudio();
         }
@@ -622,6 +623,7 @@ class Relay {
         if (o['battery'] is num) battery = (o['battery'] as num).toInt();
         charging = o['charging'] == true;
         if (o['signalLevel'] is num) signalLevel = (o['signalLevel'] as num).toInt();
+        if (o['carrier'] != null) carrier = '${o['carrier']}';
         if (o['blocked'] is List) blocked = o['blocked'] as List;
         if (o['audioSent'] is num) gwAudioSent = (o['audioSent'] as num).toInt();
         if (o['audioRecv'] is num) gwAudioRecv = (o['audioRecv'] as num).toInt();
@@ -659,7 +661,7 @@ class Relay {
           _armCallWatchdog();
           if (callState == 'ringing') _startRingAlerts();
           // Adopted active call must start audio too (was silent).
-          if ((callState == 'active' || callState == 'holding') && isCallOwner) startAudio();
+          if ((callState == 'active' || callState == 'holding' || callState == 'dialing') && isCallOwner) startAudio();
         }
         if (['idle', 'ended', 'missed'].contains(gwState) &&
             ['ringing', 'active', 'dialing', 'holding'].contains(callState)) {
@@ -765,7 +767,7 @@ class Relay {
         if (callState == 'active') { answering = false; diag('Telecom ACTIVE received, owner=$callOwnerId me=$deviceId'); }
         // v1.6.3: engine started at answer tap kept ringing-era route/
         // format; rebuild once at ACTIVE for answered incoming calls.
-        if ((callState == 'active' || callState == 'holding') && isCallOwner)
+        if ((callState == 'active' || callState == 'holding' || callState == 'dialing') && isCallOwner)
           startAudio(force: wasAnswering && callState == 'active');
         if (callState == 'active' && !isCallOwner) {
           callState = 'answered_elsewhere'; stopAudio();
@@ -840,7 +842,10 @@ class Relay {
       callName = ''; callOwnerId = deviceId; callOwnerName = deviceName;
       audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
       _armCallWatchdog(); onChange();
-      // Mic stays off while dialing; it starts when the call is active.
+      // Start engine at dial: ringback/downlink plays in dialing and
+      // mic uplink is ready the instant the far side answers.
+      diag('Dial tapped — audio engine starting, owner claimed locally');
+      startAudio();
     }
     if (o['type'] == 'answer') { _stopRingAlerts(); answering = true; callOwnerId = deviceId; callOwnerName = deviceName; _droppedAudioLogged = false; diag('Answer tapped at ${DateTime.now().toIso8601String()} — audio engine starting, owner claimed locally'); startAudio(); }
     if (o['type'] == 'hangup' || o['type'] == 'reject') _armEndWatchdog();
@@ -965,7 +970,7 @@ class Relay {
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
       // Mic uplink only while the call is actually active and ours.
       if (data is Uint8List && isCallOwner && !muted &&
-          callState != 'holding' && (callState == 'active' || answering)) {
+          callState != 'holding' && (callState == 'active' || callState == 'dialing' || answering)) {
         audioTxFrames++;
         try {
           final sess = _session;
@@ -992,7 +997,7 @@ class Relay {
     // Only during an active call on the answering device. Idle frames
     // must never reach native play() (it used to auto-start the mic).
     final toneActive = testToneUntil != null && DateTime.now().isBefore(testToneUntil!);
-    if (((callState != 'active' && callState != 'holding' && !answering) || !isCallOwner) && !toneActive) {
+    if (((callState != 'active' && callState != 'holding' && callState != 'dialing' && !answering) || !isCallOwner) && !toneActive) {
       if (!_droppedAudioLogged) {
         _droppedAudioLogged = true;
         diag('Audio frame received but not played: state=$callState owner=$isCallOwner');
@@ -1370,7 +1375,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     } else if (relay.authed) {
       text = '${relay.gatewayCount > 1 && relay.gatewayName.isNotEmpty ? '${relay.gatewayName} · ' : ''}${relay.activePath}'
           '${relay.battery >= 0 ? ' · ${relay.gwLabel} ${relay.battery}%${relay.charging ? ' charging' : ''}' : ''}'
-          '${relay.signalLevel >= 0 ? ' · signal ${relay.signalLevel}/4' : ''}'
+          '${relay.signalLevel >= 0 ? ' · signal ${relay.signalLevel}/4' : ''}${relay.carrier.isNotEmpty ? ' · ${relay.carrier}' : ''}'
           '${relay.rttMs != null ? ' · ${relay.rttMs} ms' : ''}';
       icon = relay.activePath == 'Internet relay' ? Icons.cloud_outlined : Icons.wifi;
       dot = green;
