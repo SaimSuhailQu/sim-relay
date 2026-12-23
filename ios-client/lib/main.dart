@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.19';
+const appVersion = '1.6.22';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -145,6 +145,9 @@ class Relay {
   int audioTxFrames = 0; // uplink (mic) frames sent this call
   final List<int> _micCarry = []; // exact 640B mic framing carry
   int gwAudioSent = -1, gwAudioRecv = -1; // gateway counters from status
+  int lastPlaybackPeak = 0, maxPlaybackPeak = 0;
+  int micFramesSeen = 0, micPeak = 0;
+  String voiceVerdict = ''; bool voiceDiagRunning = false;
   int gwAudioPeak = 0, gwAudioSilent = 0; bool gwAudioHeard = false;
   String gwAudioSource = '';
   String gwAudioMode = 'voicecall';
@@ -892,6 +895,7 @@ class Relay {
       ..writeln('Audio frames down=$audioFrames up=$audioTxFrames '
           'gateway sent=$gwAudioSent recv=$gwAudioRecv source=$gwAudioSource')
       ..writeln('Gateway health: ${jsonEncode(health)}')
+      ..writeln('Voice verdict: ${voiceVerdict.isEmpty ? '(not run - Settings > Call audio > Voice diagnosis)' : voiceVerdict}')
       ..writeln()
       ..writeln('Audit log:')
       ..writeln(auditLog.isEmpty ? '(empty)' : auditLog.join('\n'))
@@ -997,7 +1001,15 @@ class Relay {
     } catch (e) { diag('Call audio start failed: $e'); }
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
       // Mic uplink only while the call is actually active and ours.
-      if (data is Uint8List && audioTxFrames == 0) diag('First mic frame state=$callState owner=$isCallOwner muted=$muted');
+      if (data is Uint8List) {
+        micFramesSeen++;
+        final bd = ByteData.view(data.buffer, data.offsetInBytes, data.length);
+        for (var i = 0; i + 1 < data.length; i += 2) {
+          final v = bd.getInt16(i, Endian.little).abs();
+          if (v > micPeak) micPeak = v;
+        }
+        if (audioTxFrames == 0 && micFramesSeen == 1) diag('First mic frame state=$callState owner=$isCallOwner muted=$muted');
+      }
       if (data is Uint8List && isCallOwner && !muted &&
           callState != 'holding' && (callState == 'active' || callState == 'dialing' || answering)) {
         // Exact 640-byte framing: mic tap chunks are ~682B (1024@48k ->
@@ -1020,6 +1032,61 @@ class Relay {
     });
   }
   Future<void> stopAudio() async { _audioReady = false; try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
+
+  /// Easy one-tap XS + gateway (iPhone 7 / S8) voice diagnosis:
+  /// tone down, loopback up+down, mic capture, route - plain verdict.
+  Future<String> runVoiceDiagnosis() async {
+    if (voiceDiagRunning) return voiceVerdict;
+    voiceDiagRunning = true; onChange();
+    final lines = <String>['VOICE DIAGNOSIS v$appVersion'];
+    try {
+      lines.add('${authed ? '✓' : '✗'} Connection: ${authed ? 'connected ($activePath, gateway $gwLabel)' : 'NOT connected - pair/connect first'}');
+      if (!authed) {
+        lines.add('VERDICT: fix connection first, then run again.');
+        voiceVerdict = lines.join('\n'); diag(voiceVerdict); return voiceVerdict;
+      }
+      // 1) Gateway -> XS tone (downlink + playback peak + route).
+      var down0 = audioFrames; maxPlaybackPeak = 0;
+      diag('VOICE DIAG 1/3 gateway tone...');
+      send({'type': 'test_tone'});
+      await Future.delayed(const Duration(milliseconds: 3500));
+      final toneDown = audioFrames - down0;
+      final tonePeak = maxPlaybackPeak;
+      lines.add('${toneDown > 20 && tonePeak > 100 ? '✓' : '✗'} Tone gateway→XS: down=$toneDown peak=$tonePeak ${toneDown == 0 ? '(no frames arrived)' : tonePeak <= 100 ? '(frames silent)' : '(heard? loudspeaker)'}');
+      // 2) XS -> gateway -> XS loopback (uplink framing + bridge echo).
+      down0 = audioFrames; maxPlaybackPeak = 0;
+      diag('VOICE DIAG 2/3 loopback tone...');
+      await sendTestToneLoopback();
+      await Future.delayed(const Duration(milliseconds: 1800));
+      final loopDown = audioFrames - down0;
+      lines.add('${loopDown > 20 && maxPlaybackPeak > 100 ? '✓' : '✗'} Loopback XS→gateway→XS: down=$loopDown peak=$maxPlaybackPeak');
+      // 3) XS mic capture (speak during this) + native route.
+      final mic0 = micFramesSeen; micPeak = 0;
+      diag('VOICE DIAG 3/3 mic - speak now...');
+      await _startTestPlayback();
+      await Future.delayed(const Duration(seconds: 3));
+      final micDelta = micFramesSeen - mic0;
+      String route = 'unknown';
+      try { route = '${await audioChannel.invokeMethod('audio_status')}'; } catch (e) { route = 'audio_status failed: $e'; }
+      lines.add('${micDelta > 5 && micPeak > 200 ? '✓' : '✗'} Mic XS: frames=$micDelta peak=$micPeak ${micDelta == 0 ? '(no mic frames - permission/engine)' : micPeak <= 200 ? '(mic silent - speak louder/closer)' : ''}');
+      lines.add('Route XS: $route');
+      send({'type': 'get_status'});
+      await Future.delayed(const Duration(milliseconds: 700));
+      lines.add('Counters: XS down=$audioFrames up=$audioTxFrames · gateway sent=$gwAudioSent recv=$gwAudioRecv peak=$gwAudioPeak heard=$gwAudioHeard source=$gwAudioSource · call=$callState owner=$isCallOwner');
+      final toneOk = toneDown > 20 && tonePeak > 100;
+      final loopOk = loopDown > 20;
+      final micOk = micDelta > 5 && micPeak > 200;
+      lines.add('VERDICT: ${!toneOk ? 'downlink/playback leg failing (gateway tone did not arrive loud on XS).' : !loopOk ? 'uplink/bridge echo leg failing (XS tone did not come back).' : !micOk ? 'XS mic leg failing.' : 'tone + loopback + mic all pass - if a real call is still silent/broken, fault is call capture/inject on gateway (use Diag ON + test call).'}');
+    } catch (e) {
+      lines.add('VERDICT: diagnosis error: $e');
+    } finally {
+      voiceDiagRunning = false;
+      voiceVerdict = lines.join('\n');
+      diag(voiceVerdict);
+      onChange();
+    }
+    return voiceVerdict;
+  }
   Future<void> sendTestToneLoopback() async {
     diag('TEST loopback: sending 2s tone, gateway echoes it back');
     testToneUntil = DateTime.now().add(const Duration(seconds: 6));
@@ -1078,7 +1145,7 @@ class Relay {
         bd.setInt16(i, v, Endian.little);
       }
     }
-    audioChannel.invokeMethod('play', out).then((peak) { if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames frameBytes=${frame.length} path=$activePath rtt=${rttMs ?? '-'}ms jitter=${jitterMs.toStringAsFixed(0)}ms state=$callState'); }).catchError((_) => null);
+    audioChannel.invokeMethod('play', out).then((peak) { if (peak is num) { lastPlaybackPeak = peak.toInt(); if (lastPlaybackPeak > maxPlaybackPeak) maxPlaybackPeak = lastPlaybackPeak; } if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames frameBytes=${frame.length} path=$activePath rtt=${rttMs ?? '-'}ms jitter=${jitterMs.toStringAsFixed(0)}ms state=$callState'); }).catchError((_) => null);
   }
 }
 
@@ -3348,6 +3415,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       style: TextStyle(color: dim)),
                   value: speaker,
                   onChanged: (v) => _setSpeaker(v, persist: true),
+                ),
+                ListTile(
+                  title: const Text('Voice diagnosis (easy) — tap, then speak when asked', style: TextStyle(color: ink)),
+                  subtitle: Text(relay.voiceDiagRunning ? 'Running: tone, loopback, mic (speak!)…' : relay.voiceVerdict.isEmpty ? 'One tap checks tone, loopback, mic, down/up, peak and route, then gives a plain verdict.' : relay.voiceVerdict, style: const TextStyle(color: dim)),
+                  trailing: const Icon(Icons.fact_check_outlined, color: green),
+                  onTap: relay.voiceDiagRunning ? null : () async {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Voice diagnosis running — speak during step 3')));
+                    final verdict = await relay.runVoiceDiagnosis();
+                    if (!mounted) return;
+                    showDialog<void>(context: context, builder: (_) => AlertDialog(
+                      backgroundColor: graphiteCard,
+                      title: const Text('Voice verdict', style: TextStyle(color: ink)),
+                      content: SingleChildScrollView(child: Text(verdict, style: const TextStyle(color: dim, fontSize: 13))),
+                      actions: [
+                        TextButton(onPressed: () async { await Clipboard.setData(ClipboardData(text: verdict)); }, child: const Text('Copy')),
+                        TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK')),
+                      ],
+                    ));
+                  },
                 ),
                 ListTile(
                   title: const Text('Voice test: hear tone from gateway', style: TextStyle(color: ink)),

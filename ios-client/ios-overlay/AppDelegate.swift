@@ -81,6 +81,7 @@ import LocalAuthentication
       case "keepalive_start": result(self?.startKeepalive() ?? "no self")
       case "keepalive_stop": self?.stopKeepalive(); result(nil)
       case "keepalive_status": result(self?.keepaliveStatus() ?? "unknown")
+      case "audio_status": result(self?.audioStatus() ?? "no self")
       case "play":
         if let data = call.arguments as? FlutterStandardTypedData { result(self?.play(data.data) ?? 0) } else { result(0) }
       case "set_speaker":
@@ -199,6 +200,13 @@ import LocalAuthentication
     let req = BGAppRefreshTaskRequest(identifier: "com.simrelay.refresh")
     req.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
     try? BGTaskScheduler.shared.submit(req)
+  }
+
+  func audioStatus() -> String {
+    let session = AVAudioSession.sharedInstance()
+    let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+    let input = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+    return "route=[\(route)] input=[\(input)] engine=\(engine.isRunning) callAudio=\(callAudioActive) micFrames=\(micFrames) micRaw=\(micRawFrames) tap=\(micTapInstalled) micPerm=\(session.recordPermission.rawValue) category=\(session.category.rawValue) mode=\(session.mode.rawValue) speakerPref=\(speakerRoute) testSpeaker=\(testSpeaker) dropped=\(droppedFrames) micErr=\(micLastError)"
   }
   private func keepaliveStatus() -> String {
     let running = keepaliveEngine?.isRunning ?? false
