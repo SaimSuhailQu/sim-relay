@@ -68,6 +68,7 @@ class AudioBridge(private val ctx: Context,
     @Volatile private var supervisorAlive = false
     @Volatile private var restartRequested = false
     private val playQueue = ArrayBlockingQueue<ByteArray>(8)
+    @Volatile private var shizukuClient: ShizukuCaptureClient? = null
 
     private fun sourcesFor(mode: String): List<Int> =
         if (mode == "acoustic") listOf(
@@ -145,7 +146,8 @@ class AudioBridge(private val ctx: Context,
         enforcePrivacy("telecom ACTIVE")
         if (!running) { diag("Audio ACTIVE but not running — start will use ACTIVE timeouts"); return }
         diag("Audio capture restart requested at telecom ACTIVE (was $captureSourceUsed captured=$framesCaptured silent=$silentFrames peak=$lastPeak)")
-        synchronized(lock) { restartRequested = true; generation++ }
+        shizukuClient?.setCallActive(true)
+        if (mode != "shizuku") synchronized(lock) { restartRequested = true; generation++ }
         startTrack()
     }
 
@@ -165,6 +167,7 @@ class AudioBridge(private val ctx: Context,
             try { track?.stop(); track?.release() } catch (e: Exception) { }
             track = null
         }
+        shizukuClient?.stop(); shizukuClient = null
         captureSourceUsed = "none"
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -256,6 +259,10 @@ class AudioBridge(private val ctx: Context,
         try {
             while (true) {
                 synchronized(lock) { if (!running) { supervisorAlive = false; return } }
+                if (mode == "shizuku" && runShizukuCapture()) {
+                    synchronized(lock) { restartRequested = false }
+                    continue
+                }
                 runCaptureCycle()
                 synchronized(lock) { restartRequested = false }
             }
@@ -264,6 +271,41 @@ class AudioBridge(private val ctx: Context,
             synchronized(lock) { supervisorAlive = false }
             releaseRecord("supervisor died")
         }
+    }
+
+    /** Shizuku mode (Android 11+): shell-UID UserService captures
+     *  VOICE_DOWNLINK/VOICE_CALL, frames arrive over AIDL. Returns
+     *  false when Shizuku is not ready so the supervisor falls back
+     *  to Normal sources instead of silence. Privacy route is the
+     *  Normal one (speaker OFF) — enforcePrivacy only turns the
+     *  speaker on for acoustic. */
+    private fun runShizukuCapture(): Boolean {
+        diag("Shizuku pickup selected: ${ShizukuCapture.status()}")
+        if (!ShizukuCapture.ready()) {
+            diag("Shizuku pickup unavailable — falling back to Normal capture sources this call")
+            return false
+        }
+        captureSourceUsed = "SHIZUKU"
+        val client = ShizukuCaptureClient({ frame ->
+            var peak = 0; var i = 0
+            while (i + 1 < frame.size) {
+                val v = (frame[i].toInt() and 0xFF) or (frame[i + 1].toInt() shl 8)
+                val a = if (v > 32767) 65536 - v else v
+                if (a > peak) peak = a
+                i += 2
+            }
+            lastPeak = peak; framesCaptured++
+            if (peak > 64 && callActive) heardSoundEver = true else silentFrames++
+            recordDown?.invoke(frame)
+            send(frame)
+        }, diag)
+        shizukuClient = client
+        if (!client.start()) { shizukuClient = null; return false }
+        client.setCallActive(callActive)
+        while (running) Thread.sleep(200)
+        client.stop()
+        if (shizukuClient === client) shizukuClient = null
+        return true
     }
 
     /** One pass over the source list, cycling until sound locks,

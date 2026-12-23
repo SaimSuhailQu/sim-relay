@@ -1,0 +1,54 @@
+name: Build Shizuku gateway APK
+# Separate from main build.yml: Shizuku Android 11+ capture branch.
+# Does not build iOS or touch the iPhone 7 gateway/diag workflows.
+on:
+  push: {branches: ['feat/shizuku-android11'], tags: ['android-v*']}
+  workflow_dispatch:
+permissions: {contents: write}
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v3
+        with: {gradle-version: '8.7'}
+      - name: Decode release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIM_RELAY_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "SIM_RELAY_KEYSTORE_BASE64 secret missing"; exit 1; }
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/sim-relay-release.p12"
+      - name: Build gateway APK (signed)
+        working-directory: android-gateway
+        env:
+          SIM_RELAY_KEYSTORE_PASSWORD: ${{ secrets.SIM_RELAY_KEYSTORE_PASSWORD }}
+          SIM_RELAY_KEY_ALIAS: ${{ secrets.SIM_RELAY_KEY_ALIAS }}
+        run: |
+          export SIM_RELAY_KEYSTORE_PATH="$RUNNER_TEMP/sim-relay-release.p12"
+          gradle testReleaseUnitTest --stacktrace
+          gradle assembleRelease --stacktrace
+      - name: Verify signature + rename + measure
+        run: |
+          APK=android-gateway/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK" || { echo "Signed APK missing"; ls -l android-gateway/app/build/outputs/apk/release/; exit 1; }
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
+          "$AAPT" dump badging "$APK" | grep -E "package:|application: label"
+          cp "$APK" sim-relay-gateway-shizuku.apk
+          ls -l sim-relay-gateway-shizuku.apk
+      - uses: actions/upload-artifact@v4
+        with: {name: gateway-shizuku-apk, path: sim-relay-gateway-shizuku.apk}
+      - name: Release APK on android-v tag
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: sim-relay-gateway-shizuku.apk
+          body: |
+            SIM Relay Gateway with Shizuku pickup (Android 11+ only).
+            Install Shizuku, start it via wireless debugging (restart after every reboot),
+            then in SIM Relay Gateway tap "Gateway pickup" until Shizuku and allow permission.
+            Normal and Speaker pickup unchanged; Shizuku falls back to Normal if not ready.
+            Not device-proven until a test call hears clear voice both ways with gateway silent.

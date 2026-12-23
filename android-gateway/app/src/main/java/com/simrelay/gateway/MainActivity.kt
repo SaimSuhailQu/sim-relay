@@ -303,9 +303,20 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Save relay + restart gateway (phones reconnect in a few seconds)"; setOnClickListener {
             Prefs.setRelayUrl(this@MainActivity, relayInput.text.toString().trim())
             stopService(Intent(this@MainActivity, GatewayService::class.java)); startGateway() } })
-        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = if (Prefs.audioMode(this@MainActivity) == "voicecall") "Gateway pickup: Normal — private (recommended)" else "Gateway pickup: Speaker pickup — NOT private, people near S8 can hear"; setOnClickListener {
-            val next = if (Prefs.audioMode(this@MainActivity) == "voicecall") "acoustic" else "voicecall"
-            Prefs.setAudioMode(this@MainActivity, next); text = if (next == "voicecall") "Gateway pickup: Normal — private (recommended)" else "Gateway pickup: Speaker pickup — NOT private, people near S8 can hear"; Toast.makeText(this@MainActivity, if (next == "acoustic") "Speaker pickup: NOT private — people near S8 can hear. Applies from next call" else "Normal private pickup. Applies from next call", Toast.LENGTH_SHORT).show() } })
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            fun label(m: String) = when (m) {
+                "acoustic" -> "Gateway pickup: Speaker pickup — NOT private, people near S8 can hear"
+                "shizuku" -> "Gateway pickup: Shizuku — private, Android 11+ only (${ShizukuCapture.status()})"
+                else -> "Gateway pickup: Normal — private (recommended)" }
+            text = label(Prefs.audioMode(this@MainActivity)); setOnClickListener {
+            val next = when (Prefs.audioMode(this@MainActivity)) {
+                "voicecall" -> "shizuku"; "shizuku" -> "acoustic"; else -> "voicecall" }
+            Prefs.setAudioMode(this@MainActivity, next); text = label(next)
+            if (next == "shizuku") ShizukuCapture.requestPermission(1001)
+            Toast.makeText(this@MainActivity, when (next) {
+                "acoustic" -> "Speaker pickup: NOT private — people near S8 can hear. Applies from next call"
+                "shizuku" -> "Shizuku pickup: ${ShizukuCapture.status()}. Applies from next call"
+                else -> "Normal private pickup. Applies from next call" }, Toast.LENGTH_LONG).show() } })
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background running (battery exemption)"; setOnClickListener {
             try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })

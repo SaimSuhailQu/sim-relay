@@ -1,6 +1,6 @@
 plugins{id 'com.android.application'; id 'org.jetbrains.kotlin.android'}
 android{namespace 'com.simrelay.gateway'; compileSdk 34
- defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 29; versionName '1.6.5'}
+ defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 30; versionName '1.7.0'}
  signingConfigs{release{
    // Keystore comes from CI secrets (see .github/workflows/build.yml).
    // v1+v2 signing: Android 9 (Galaxy S8) sideload must verify.
@@ -17,9 +17,12 @@ android{namespace 'com.simrelay.gateway'; compileSdk 34
  }}
  buildTypes{release{minifyEnabled false; signingConfig signingConfigs.release}}
  lint{abortOnError false; checkReleaseBuilds false}
+ buildFeatures{aidl true}
  compileOptions{sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17}
  kotlinOptions{jvmTarget='17'}}
-dependencies{implementation 'org.java-websocket:Java-WebSocket:1.5.6'
+dependencies{implementation 'dev.rikka.shizuku:api:13.1.5'
+ implementation 'dev.rikka.shizuku:provider:13.1.5'
+ implementation 'org.java-websocket:Java-WebSocket:1.5.6'
  implementation 'com.google.zxing:core:3.5.3'
  compileOnly 'org.json:json:20240303'
  testImplementation 'junit:junit:4.13.2'
