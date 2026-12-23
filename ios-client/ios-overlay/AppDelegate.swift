@@ -449,7 +449,7 @@ import LocalAuthentication
     var peak = 0
     data.withUnsafeBytes { raw in
       let src = raw.bindMemory(to: Int16.self)
-      for i in 0..<Int(frames) { let v = Float(src[i]) / 32768.0; peak = max(peak, abs(Int(src[i]))); let g = v * 1.5; out[0][i] = g / (1 + abs(g) * 0.15) // was 3x + gateway 12x AGC = clipping/broken }
+      for i in 0..<Int(frames) { let v = Float(src[i]) / 32768.0; peak = max(peak, abs(Int(src[i]))); let g = v * 1.5; out[0][i] = g / (1 + abs(g) * 0.15) } // was 3x + gateway 12x AGC = clipping/broken
     }
     // NEVER auto-start call audio here: a stray/late audio frame while
     // idle used to switch the microphone on (playAndRecord + input tap)

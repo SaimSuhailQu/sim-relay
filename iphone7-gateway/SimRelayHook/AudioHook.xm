@@ -439,11 +439,10 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
     if(bus==0){atomic_store(&gFmtRate,rate);atomic_store(&gFmtChannels,fmt.mChannelsPerFrame);
       atomic_store(&gFmtBits,fmt.mBitsPerChannel);atomic_store(&gFmtFlags,(int)fmt.mFormatFlags);}
     if (bus != 1) {
-        float src[4096], tmp[4096], peak=0;
+        float src[4096], peak=0;
         uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
         if(count==0)return st;
         SRUnitStat *ust=unit_stat(unit,bus,rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
-        long now=(long)time(NULL);
         if(ust->renders%250==0) sr_hook_log("audio","unit %p bus=%u subtype=%c%c%c%c rate=%d ch=%d bits=%d renders=%ld peak=%d/1000 recent=%d/1000 selected=%d",
           unit,bus,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,
           rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,ust->renders,ust->peakMilli,ust->recentPeakMilli,
