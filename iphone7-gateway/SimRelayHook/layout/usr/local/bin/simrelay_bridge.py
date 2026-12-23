@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.9"
+GW_VERSION = "0.3.10"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -831,10 +831,15 @@ class Bridge:
         # Privacy: uplink only from the call owner.
         owner = self.call.get("ownerId")
         if owner and owner == sess.device_id:
-            self.audio_up += 1
-            payload = frame[-FRAME_BYTES:] if len(frame) >= FRAME_BYTES else frame
-            if len(payload) == FRAME_BYTES:
-                self.audio.send_raw(payload)
+            # Exact framing: never truncate a chunk to its last 640B
+            # (chopped mic chunks = periodic buzz). Buffer the PCM stream
+            # and forward only whole 20ms frames, carrying remainder.
+            buf = getattr(self, "_up_carry", b"") + frame
+            while len(buf) >= FRAME_BYTES:
+                self.audio_up += 1
+                self.audio.send_raw(buf[:FRAME_BYTES])
+                buf = buf[FRAME_BYTES:]
+            self._up_carry = buf
         else:
             if not getattr(self, "_non_owner_logged", False):
                 self._non_owner_logged = True
@@ -937,7 +942,7 @@ class Bridge:
             if not self.ctrl.send_json({"cmd": "answer"}):
                 self._send_sess(sess, {"type": "error", "message": "iPhone 7 call service is not ready yet - tap Repair in SIM Relay GW."})
         elif t in ("hangup", "reject"):
-            # v0.3.9: do not declare ended until hook confirms; keep
+            # v0.3.10: do not declare ended until hook confirms; keep
             # re-sending hangup while tweak still reports a live call
             # (XS hangup did not cut iPhone 7, device-proven).
             self.hangup_generation += 1

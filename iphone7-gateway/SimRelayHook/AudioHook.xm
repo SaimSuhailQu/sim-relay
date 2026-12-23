@@ -331,6 +331,17 @@ static void write_sample(uint8_t *p, const AudioStreamBasicDescription *f, float
 static uint32_t buffer_to_mono(AudioBufferList *io, UInt32 frames, const AudioStreamBasicDescription *f, float *out, uint32_t cap, float *peakOut) {
     uint32_t ch=f->mChannelsPerFrame; if(ch==0)ch=io->mNumberBuffers; if(ch==0||ch>8)ch=1;
     uint32_t bytes=(f->mBitsPerChannel+7)/8; if(bytes==0)bytes=4;
+    // Exact-format guard (bzumm fix): ASBD queried on the wrong scope can
+    // disagree with the actual buffer. Trust mDataByteSize/frames stride:
+    // a single interleaved buffer whose stride is 2*bytes is stereo even
+    // if ASBD says mono (reading it as mono = L/R buzz), and vice versa.
+    if(frames && io->mNumberBuffers==1 && io->mBuffers[0].mDataByteSize>=frames*bytes){
+      uint32_t stride=io->mBuffers[0].mDataByteSize/frames;
+      if(stride==bytes) ch=1;
+      else if(stride==bytes*2) ch=2;
+      else if(stride==bytes*4) ch=4;
+    }
+    if(io->mNumberBuffers>1 && ch>io->mNumberBuffers && !(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved)) ch=io->mNumberBuffers;
     uint32_t n=frames<cap?frames:cap; float peak=0;
     int nonInter=(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved)!=0 || io->mNumberBuffers>=ch;
     for(uint32_t i=0;i<n;i++){ float sum=0; uint32_t used=0;
@@ -344,6 +355,10 @@ static uint32_t buffer_to_mono(AudioBufferList *io, UInt32 frames, const AudioSt
 static void mono_to_buffer(AudioBufferList *io, UInt32 frames, const AudioStreamBasicDescription *f, const float *in, uint32_t inCount) {
     uint32_t ch=f->mChannelsPerFrame; if(ch==0)ch=io->mNumberBuffers; if(ch==0||ch>8)ch=1;
     uint32_t bytes=(f->mBitsPerChannel+7)/8; if(bytes==0)bytes=4;
+    if(frames && io->mNumberBuffers==1 && io->mBuffers[0].mDataByteSize>=frames*bytes){
+      uint32_t stride=io->mBuffers[0].mDataByteSize/frames;
+      if(stride==bytes) ch=1; else if(stride==bytes*2) ch=2; else if(stride==bytes*4) ch=4;
+    }
     int nonInter=(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved)!=0 || io->mNumberBuffers>=ch;
     for(uint32_t i=0;i<frames;i++){ float v=i<inCount?in[i]:0;
       for(uint32_t c=0;c<ch;c++){ uint8_t *base=NULL; uint32_t off=0;
@@ -374,6 +389,13 @@ static int sr_select_source(AudioUnit unit, UInt32 bus, int rate, float peak, ui
   else if(selLoud && now-selLoud>3) take=1;
   else if(now-selLoud>5) take=1;
   else if(now-gSelectedSince<3 && (int)(peak*1000)>selRecent*2 && selRecent>0) take=1; // early correction only
+  // Mixed graph (device diag: 48k sila/spp3 + 16k nbeq/bem2/sila): a native
+  // 16k call unit always beats a 48k graph unit - no decimation, no aliasing.
+  { int selRate=0; pthread_mutex_lock(&gUnitLock);
+    for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==gSelectedBus){selRate=gUnits[i].rate;break;}
+    pthread_mutex_unlock(&gUnitLock);
+    if(rate==16000 && selRate>16000) take=1;
+    if(rate>16000 && selRate==16000) take=0; }
   if(take){
     gSelectedUnit=(void*)unit; gSelectedBus=bus; gSelectedSince=now;
     sr_hook_log("audio","selected downlink unit %p bus=%u subtype=%c%c%c%c rate=%d peak=%d/1000",unit,bus,
@@ -390,10 +412,27 @@ static uint32_t sr_resample_stateful(const float *src,uint32_t count,int rate,Au
   if(rate==16000){ uint32_t n=count<cap?count:cap; memcpy(out,src,n*sizeof(float)); return n; }
   if(gRsRate!=rate || gRsUnit!=(void*)unit || gRsBus!=bus){ gRsRate=rate; gRsUnit=(void*)unit; gRsBus=bus; gRsPhase=-1.0; gRsLast=count?src[0]:0; }
   double step=(double)rate/16000.0; double pos=gRsPhase; uint32_t o=0;
+  // Anti-alias: linear interpolation decimating 48k->16k folds >8kHz energy
+  // back as buzz (bzumm). Use a Hann-windowed sinc FIR, cutoff at output
+  // Nyquist, width scaled by step. Upsampling keeps linear interp.
+  int half = step>1.0 ? (int)(step*4.0) : 0;
   while(pos < (double)count-1.0 && o<cap){
-    long i0=(long)floor(pos); float frac=(float)(pos-(double)i0);
-    float a=(i0<0)?gRsLast:src[i0]; float b=src[i0+1];
-    out[o++]=a*(1.0f-frac)+b*frac; pos+=step;
+    if(half>0){
+      double acc=0, wsum=0;
+      for(int k=-half;k<=half;k++){
+        long idx=(long)floor(pos)+k; double x=(pos-(double)idx)/step;
+        double sinc = (fabs(x)<1e-9)?1.0:sin(M_PI*x)/(M_PI*x);
+        double win = 0.5+0.5*cos(M_PI*(double)k/(double)(half+1));
+        double w=sinc*win; float v=(idx<0)?gRsLast:(idx<(long)count?src[idx]:src[count-1]);
+        acc+=w*v; wsum+=w;
+      }
+      out[o++]=(float)(wsum!=0?acc/wsum:0);
+    } else {
+      long i0=(long)floor(pos); float frac=(float)(pos-(double)i0);
+      float a=(i0<0)?gRsLast:src[i0]; float b=src[i0+1];
+      out[o++]=a*(1.0f-frac)+b*frac;
+    }
+    pos+=step;
   }
   gRsPhase=pos-(double)count; if(count)gRsLast=src[count-1];
   return o;
@@ -412,11 +451,10 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
   int feederLoud = gIsPrimary && (nowMs-atomic_load(&gFeederLoudMs)<2000) && atomic_load(&gFeederActiveFd)>=0;
   if(!feederLoud){
     atomic_store(&gDownPeakMilli,(int)(peak*1000));
-    float gain=atomic_load(&gGainMilli)/1000.0f;
-    if(peak>0.01f){ float want=0.35f/peak; if(want<0.5f)want=0.5f; if(want>4.0f)want=4.0f;
-      gain += (want-gain)*(want<gain?0.20f:0.02f); atomic_store(&gGainMilli,(int)(gain*1000)); }
+    // No per-chunk AGC: gain pumping every render chunk amplitude-modulated
+    // the voice into bzumm. Peak is already healthy; fixed unity gain.
+    atomic_store(&gGainMilli,1000);
     float tmp[4096];
-    for(uint32_t i=0;i<count;i++){ float v=src[i]*gain; src[i]=v/(1.0f+fabsf(v)*0.15f); }
     uint32_t got=sr_resample_stateful(src,count,rate,unit,bus,tmp,4096);
     int16_t pcm[4096];
     for(uint32_t i=0;i<got;i++){ float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f); }

@@ -212,7 +212,7 @@ import LocalAuthentication
     if engine.isRunning && !force && micTapInstalled && Date().timeIntervalSince(micStartedAt) < 2 { player.play(); return "already running (mic starting) micRaw=\(micRawFrames)" }
     // Engine running >2s with zero tap callbacks = dead mic (micFrames=0
     // device proof): fall through and rebuild instead of trusting tap flag.
-    // v1.6.18: engine running but tap removed (keepalive/interruption)
+    // v1.6.19: engine running but tap removed (keepalive/interruption)
     // = downlink plays, mic dead up=0 (device-proven). Rebuild below.
     if engine.isRunning {
       // Rebuild at telecom ACTIVE (v1.6.3): drop ringing-era tap/route.
@@ -475,7 +475,7 @@ import LocalAuthentication
     var peak = 0
     data.withUnsafeBytes { raw in
       let src = raw.bindMemory(to: Int16.self)
-      for i in 0..<Int(frames) { let v = Float(src[i]) / 32768.0; peak = max(peak, abs(Int(src[i]))); let g = v * 1.5; out[0][i] = g / (1 + abs(g) * 0.15) } // was 3x + gateway 12x AGC = clipping/broken
+      for i in 0..<Int(frames) { let v = Float(src[i]) / 32768.0; peak = max(peak, abs(Int(src[i]))); out[0][i] = v } // unity gain: AGC/soft-clip pumping = bzumm
     }
     // NEVER auto-start call audio here: a stray/late audio frame while
     // idle used to switch the microphone on (playAndRecord + input tap)
@@ -486,12 +486,17 @@ import LocalAuthentication
     // prime ~60ms before starting playback so network jitter does
     // not starve the player every frame; cap backlog at ~320ms and
     // drop beyond that to bound latency. Re-prime after underrun.
-    if scheduledFrames > 2880 { droppedFrames += 1; return peak } // cap ~180ms: stale backlog = broken/late voice
+    // Jitter buffer: prime 120ms before (re)starting so 20ms frames with
+    // network jitter don't starve the player into bzumm gaps; cap 320ms,
+    // dropping oldest backlog is impossible in PlayerNode, so drop new
+    // frames beyond cap. Underrun (backlog hits 0) re-primes.
+    if scheduledFrames > 5120 { droppedFrames += 1; return peak }
     scheduledFrames += Int(frames)
     player.scheduleBuffer(buffer) { [weak self] in
       DispatchQueue.main.async { self?.scheduledFrames = max(0, (self?.scheduledFrames ?? 0) - Int(frames)) }
     }
-    player.play() // play immediately; priming gate could leave short calls silent
+    if !player.isPlaying && scheduledFrames >= 1920 { player.play() }
+    else if player.isPlaying { player.play() }
     return peak
   }
 

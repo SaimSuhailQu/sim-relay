@@ -10,8 +10,8 @@ set -e
 
 JB=/var/jb
 REPO=https://raw.githubusercontent.com/SaimSuhailQu/sim-relay/main/iphone7-gateway
-REL=https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.7
-DEB=com.simrelay.iphone7gateway_0.6.7_iphoneos-arm64.deb
+REL=https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.8
+DEB=com.simrelay.iphone7gateway_0.6.8_iphoneos-arm64.deb
 
 if [ "$(id -u)" != "0" ]; then
     echo "ERROR: run this as root. Type 'su' first (default password: alpine)." >&2

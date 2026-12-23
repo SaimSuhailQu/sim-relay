@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.18';
+const appVersion = '1.6.19';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -143,6 +143,7 @@ class Relay {
   DateTime? lastAudioFrame;
   int audioFrames = 0; // downlink frames received this call
   int audioTxFrames = 0; // uplink (mic) frames sent this call
+  final List<int> _micCarry = []; // exact 640B mic framing carry
   int gwAudioSent = -1, gwAudioRecv = -1; // gateway counters from status
   int gwAudioPeak = 0, gwAudioSilent = 0; bool gwAudioHeard = false;
   String gwAudioSource = '';
@@ -983,11 +984,22 @@ class Relay {
       if (data is Uint8List && audioTxFrames == 0) diag('First mic frame state=$callState owner=$isCallOwner muted=$muted');
       if (data is Uint8List && isCallOwner && !muted &&
           callState != 'holding' && (callState == 'active' || callState == 'dialing' || answering)) {
-        audioTxFrames++;
-        try {
-          final sess = _session;
-          if (sess != null && authed) ch?.sink.add(sess.encryptAudio(data));
-        } catch (_) {}
+        // Exact 640-byte framing: mic tap chunks are ~682B (1024@48k ->
+        // 341 samples); sending them raw made the bridge keep only the
+        // last 640B, chopping every chunk = periodic buzz. Accumulate
+        // and emit only whole 20ms frames, carrying the remainder.
+        _micCarry.addAll(data);
+        while (_micCarry.length >= 640) {
+          final frame = Uint8List.fromList(_micCarry.sublist(0, 640));
+          _micCarry.removeRange(0, 640);
+          audioTxFrames++;
+          try {
+            final sess = _session;
+            if (sess != null && authed) ch?.sink.add(sess.encryptAudio(frame));
+          } catch (_) {}
+        }
+      } else if (data is Uint8List) {
+        _micCarry.clear();
       }
     });
   }
