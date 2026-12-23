@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.6"
+GW_VERSION = "0.3.7"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -564,7 +564,7 @@ class UnixLink:
         for kind, cand in cands:
           try:
             if kind == "tcp":
-                s = socket.create_connection(("127.0.0.1", cand), timeout=3)
+                s = socket.create_connection(("127.0.0.1", cand), timeout=3); s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 s.settimeout(None)
                 label = "127.0.0.1:%d" % cand
             else:
