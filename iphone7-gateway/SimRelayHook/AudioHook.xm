@@ -31,6 +31,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <math.h>
+#include <time.h>
 #import "RingBuffer.h"
 #import "HookLog.h"
 
@@ -56,6 +57,37 @@ static _Atomic int gFmtRate = 0;
 static _Atomic int gFmtChannels = 0;
 static _Atomic int gFmtBits = 0;
 static _Atomic int gFmtFlags = 0;
+// Per-unit selection: mediaserverd renders MANY units (mixers, converters,
+// unrelated 48kHz clients). Capturing every bus-0 and zeroing it after copy
+// silenced inner graph units before the outer/final unit rendered them, so
+// forwarded downlink was peak=0 while voice stayed on iPhone 7 (device proof
+// 2026-12-23: down=281 peak=0). Track each unit, forward ONLY the selected
+// call unit, zero ONLY that unit and only after capturing non-silent audio.
+typedef struct { void *unit; UInt32 bus; int rate; int ch; int bits; uint32_t subtype;
+  long renders; int peakMilli; int recentPeakMilli; long lastSeen; long lastLoud; } SRUnitStat;
+static SRUnitStat gUnits[48];
+static pthread_mutex_t gUnitLock = PTHREAD_MUTEX_INITIALIZER;
+static void *gSelectedUnit = NULL;
+static long gSelectedSince = 0;
+static uint32_t unit_subtype(AudioUnit u){
+  AudioComponent comp = AudioComponentInstanceGetComponent(u);
+  if(!comp) return 0; AudioComponentDescription d; memset(&d,0,sizeof(d));
+  if(AudioComponentGetDescription(comp,&d)!=noErr) return 0; return d.componentSubType;
+}
+static SRUnitStat* unit_stat(AudioUnit u, UInt32 bus, int rate, int ch, int bits, float peak){
+  long now=(long)time(NULL); SRUnitStat *st=NULL,*empty=NULL,*oldest=NULL;
+  pthread_mutex_lock(&gUnitLock);
+  for(int i=0;i<48;i++){ SRUnitStat *c=&gUnits[i];
+    if(c->unit==(void*)u && c->bus==bus){st=c;break;}
+    if(!c->unit && !empty) empty=c;
+    if(c->unit && (!oldest || c->lastSeen<oldest->lastSeen)) oldest=c; }
+  if(!st){ st=empty?empty:oldest; memset(st,0,sizeof(*st)); st->unit=(void*)u; st->bus=bus; st->subtype=unit_subtype(u); }
+  st->rate=rate; st->ch=ch; st->bits=bits; st->renders++; st->lastSeen=now;
+  int pm=(int)(peak*1000); if(pm>st->peakMilli)st->peakMilli=pm;
+  st->recentPeakMilli = pm>st->recentPeakMilli ? pm : (st->recentPeakMilli*15)/16;
+  if(pm>10) st->lastLoud=now;
+  pthread_mutex_unlock(&gUnitLock); return st;
+}
 
 // ---------------------------------------------------------------------------
 // Socket side: server for the bridge
@@ -272,21 +304,59 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
         float src[4096], tmp[4096], peak=0;
         uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
         if(count==0)return st;
+        SRUnitStat *ust=unit_stat(unit,bus,rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
+        long now=(long)time(NULL);
+        if(ust->renders%250==0) sr_hook_log("audio","unit %p bus=%u subtype=%c%c%c%c rate=%d ch=%d bits=%d renders=%ld peak=%d/1000 recent=%d/1000 selected=%d",
+          unit,bus,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,
+          rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,ust->renders,ust->peakMilli,ust->recentPeakMilli,
+          gSelectedUnit==(void*)unit?1:0);
+        // Select: loudest recent bus-0 at call rate; prefer vpio/rioc.
+        // Re-select if current selection silent >2s and this unit is loud.
+        int callRate=(rate==8000||rate==16000||rate==24000||rate==32000);
+        int pref=(ust->subtype=='vpio'||ust->subtype=='rioc');
+        if(callRate && peak>0.01f){
+          int take=0;
+          if(!gSelectedUnit) take=1;
+          else if(gSelectedUnit==(void*)unit) take=1;
+          else {
+            // find selected stat recent peak / last loud
+            int selRecent=0; long selLoud=0;
+            pthread_mutex_lock(&gUnitLock);
+            for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==0){selRecent=gUnits[i].recentPeakMilli;selLoud=gUnits[i].lastLoud;break;}
+            pthread_mutex_unlock(&gUnitLock);
+            if(now-selLoud>2 && (int)(peak*1000)>selRecent) take=1;
+            if(pref && now-gSelectedSince>2 && (int)(peak*1000)>=selRecent) take=1;
+          }
+          if(take && gSelectedUnit!=(void*)unit){
+            gSelectedUnit=(void*)unit; gSelectedSince=now;
+            sr_hook_log("audio","selected downlink unit %p subtype=%c%c%c%c rate=%d peak=%d/1000",unit,
+              (char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,rate,(int)(peak*1000));
+          }
+        }
+        if(gSelectedUnit!=(void*)unit) return st; // never capture/zero non-selected units
         atomic_store(&gDownPeakMilli,(int)(peak*1000));
-        // AGC: cellular float can sit at -30dB; lift toward 0.5 peak, max 12x.
         float gain=atomic_load(&gGainMilli)/1000.0f;
         if(peak>0.002f){float want=0.5f/peak; if(want<1)want=1; if(want>12)want=12;
           gain = want<gain ? gain*0.7f+want*0.3f : gain*0.95f+want*0.05f;
           atomic_store(&gGainMilli,(int)(gain*1000));}
-        for(uint32_t i=0;i<count;i++){float v=src[i]*gain; src[i]=v/(1+fabsf(v)*0.25f);} // soft limit
+        for(uint32_t i=0;i<count;i++){float v=src[i]*gain; src[i]=v/(1+fabsf(v)*0.25f);}
         uint32_t got=resample_mono(src,count,rate,tmp,4096,16000);
         int16_t pcm[4096];
         for(uint32_t i=0;i<got;i++){float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f);}
         if(got>0)sr_ring_write(&gDownRing,pcm,got);
-        if(atomic_load(&gUplinkSeen)) for(uint32_t i=0;i<ioData->mNumberBuffers;i++)
+        // Zero local ONLY after capturing non-silent audio from selected unit.
+        if(peak>0.002f && atomic_load(&gUplinkSeen)) for(uint32_t i=0;i<ioData->mNumberBuffers;i++)
             if(ioData->mBuffers[i].mData)memset(ioData->mBuffers[i].mData,0,ioData->mBuffers[i].mDataByteSize);
     } else if (bus == 1) {
         if(!atomic_load(&gUplinkSeen))return st;
+        // Inject only into selected call unit (same vpio/rioc), never all bus-1.
+        uint32_t styp=unit_subtype(unit); if(gSelectedUnit && gSelectedUnit!=(void*)unit && styp!='vpio' && styp!='rioc'){
+          float pk=0; float tmp2[64]; buffer_to_mono(ioData,frames<64?frames:64,&fmt,tmp2,64,&pk);
+          SRUnitStat *ust=unit_stat(unit,bus,rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,pk);
+          if(ust->renders%250==0) sr_hook_log("audio","unit %p bus=1 subtype=%c%c%c%c rate=%d peak=%d/1000 selected=0 (no inject)",unit,
+            (char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,rate,(int)(pk*1000));
+          return st;
+        }
         uint32_t need=(uint32_t)(((uint64_t)frames*16000)/rate)+4; if(need>4096)need=4096;
         int16_t pcm[4096]; uint32_t have=sr_ring_read(&gUpRing,pcm,need); if(have==0)return st;
         float src[4096],dst[4096],peak=0;
