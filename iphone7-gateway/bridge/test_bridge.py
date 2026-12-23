@@ -258,6 +258,46 @@ bridge.hangup_pending_until = time.time() + 12
 bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923001234567"}')
 ok("status0 confirms hangup ended", bridge.call["state"] == "ended" and bridge.hangup_pending_until == 0)
 
+# hear-tone: test_tone command -> precursor + 100 loud 640B frames
+bridge.call.update(state="idle", ownerId="", uuid="")
+enc_send({"type": "test_tone", "deviceId": device_id})
+tone_msgs = 0; tone_frames = 0; tone_peak = 0
+import struct as _st
+deadline = time.time() + 5
+while time.time() < deadline and tone_frames < 100:
+    k, o = recv_inner(timeout=5)
+    if k == "binary":
+        dev, n, c = m.parse_audio(o)
+        pt = m.aes_gcm_decrypt(c_keys["g2c"], n, m.aad("g2c", device_id), c)
+        tone_frames += 1
+        tone_peak = max(tone_peak, max(abs(x) for x in _st.unpack("<%dh" % (len(pt)//2), pt)))
+    elif o.get("type") == "test_tone":
+        tone_msgs += 1
+ok("hear tone precursor + 100 frames", tone_msgs >= 1 and tone_frames == 100)
+ok("hear tone loud (peak>=10000)", tone_peak >= 10000)
+
+# send-tone loopback: arm, send 100 frames, get 100 echoed back
+enc_send({"type": "test_loopback", "deviceId": device_id})
+time.sleep(0.2)
+import math as _math
+for nn in range(100):
+    fr = _st.pack("<%dh" % 320, *[int(16000 * _math.sin(2*_math.pi*880*(nn*320+i)/16000)) for i in range(320)])
+    n = m.nonce_for(prefix, counter[0]); counter[0] += 1
+    ct = m.aes_gcm_encrypt(c_keys["c2g"], n, m.aad("c2g", device_id), fr)
+    ws.send_binary(b"SR2A" + bytes([len(device_id)]) + device_id.encode() + n + ct)
+    time.sleep(0.005)
+lb_frames = 0; lb_peak = 0
+deadline = time.time() + 5
+while time.time() < deadline and lb_frames < 100:
+    k, o = recv_inner(timeout=5)
+    if k == "binary":
+        dev, n, c = m.parse_audio(o)
+        pt = m.aes_gcm_decrypt(c_keys["g2c"], n, m.aad("g2c", device_id), c)
+        lb_frames += 1
+        lb_peak = max(lb_peak, max(abs(x) for x in _st.unpack("<%dh" % (len(pt)//2), pt)))
+ok("loopback echoes 100 frames", lb_frames == 100)
+ok("loopback loud (peak>=10000)", lb_peak >= 10000)
+
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
 sys.exit(0 if fails == 0 else 1)

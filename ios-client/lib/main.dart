@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.22';
+const appVersion = '1.6.23';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -977,7 +977,22 @@ class Relay {
   }
   bool _audioReady = false;
   final List<Uint8List> _toneQueue = [];
+  int _testGen = 0;
+  /// Hear-tone tap: start XS playback LOCALLY first (loudspeaker engine
+  /// ready + tone gate open), then ask the gateway. Previously XS only
+  /// started playback when the gateway's test_tone message arrived, so
+  /// a lost/delayed message on the iPhone 7 bridge meant frames were
+  /// dropped by the idle gate and nothing was heard (Android worked
+  /// because its broadcast landed first). 2026-12-24.
+  Future<void> hearTone() async {
+    diag('TEST hear tone tapped - starting XS playback, asking gateway');
+    testToneUntil = DateTime.now().add(const Duration(seconds: 6));
+    await _startTestPlayback();
+    testToneUntil = DateTime.now().add(const Duration(seconds: 6));
+    send({'type': 'test_tone'});
+  }
   Future<void> _startTestPlayback() async {
+    final gen = ++_testGen;
     // Idle test must be HEARD: loudspeaker + media mode, restore after.
     try { await audioChannel.invokeMethod('set_test_speaker', true); } catch (_) {}
     await startAudio();
@@ -986,7 +1001,11 @@ class Relay {
     final q = List<Uint8List>.from(_toneQueue); _toneQueue.clear();
     for (final f in q) _playAudio(f, fromQueue: true);
     if (q.isNotEmpty) diag('TEST TONE flushed ${q.length} queued frames');
-    Future.delayed(const Duration(seconds: 5), () async {
+    Future.delayed(const Duration(seconds: 7), () async {
+      // Generation guard: a previous test's stop timer must never kill
+      // the next test (hear then send within 5s = silent, device).
+      if (gen != _testGen) return;
+      if (testToneUntil != null && DateTime.now().isBefore(testToneUntil!)) return;
       if (callState != 'active' && callState != 'dialing' && !answering) {
         try { await audioChannel.invokeMethod('set_test_speaker', false); } catch (_) {}
         stopAudio();
@@ -1048,7 +1067,7 @@ class Relay {
       // 1) Gateway -> XS tone (downlink + playback peak + route).
       var down0 = audioFrames; maxPlaybackPeak = 0;
       diag('VOICE DIAG 1/3 gateway tone...');
-      send({'type': 'test_tone'});
+      await hearTone();
       await Future.delayed(const Duration(milliseconds: 3500));
       final toneDown = audioFrames - down0;
       final tonePeak = maxPlaybackPeak;
@@ -1091,6 +1110,7 @@ class Relay {
     diag('TEST loopback: sending 2s tone, gateway echoes it back');
     testToneUntil = DateTime.now().add(const Duration(seconds: 6));
     await _startTestPlayback();
+    testToneUntil = DateTime.now().add(const Duration(seconds: 6));
     send({'type': 'test_loopback'});
     final sess = _session;
     if (sess == null || !authed) { diag('TEST loopback: not connected'); return; }
@@ -3439,7 +3459,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   title: const Text('Voice test: hear tone from gateway', style: TextStyle(color: ink)),
                   subtitle: const Text('Gateway sends a 2s tone. Hear it = downlink + earpiece/speaker route OK.', style: TextStyle(color: dim)),
                   trailing: const Icon(Icons.volume_up, color: green),
-                  onTap: () => relay.send({'type': 'test_tone'}),
+                  onTap: () => relay.hearTone(),
                 ),
                 ListTile(
                   title: const Text('Voice test: send tone, hear it back (loopback)', style: TextStyle(color: ink)),

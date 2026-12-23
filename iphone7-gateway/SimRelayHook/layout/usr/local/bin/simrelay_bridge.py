@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.12"
+GW_VERSION = "0.3.13"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -832,7 +832,10 @@ class Bridge:
         if getattr(self, "_loopback_dev", "") == sess.device_id and time.time() < getattr(self, "_loopback_until", 0):
             buf = getattr(self, "_lb_carry", b"") + frame
             while len(buf) >= FRAME_BYTES:
-                self._wire_send(sess, binary=sess.encrypt_audio(buf[:FRAME_BYTES]))
+                if self._wire_send(sess, binary=sess.encrypt_audio(buf[:FRAME_BYTES])):
+                    self._lb_echoed = getattr(self, "_lb_echoed", 0) + 1
+                    if self._lb_echoed == 1:
+                        log("test loopback first echo frame -> %s" % sess.device_name)
                 buf = buf[FRAME_BYTES:]
             self._lb_carry = buf
             return
@@ -980,11 +983,17 @@ class Bridge:
             if d:
                 self.ctrl.send_json({"cmd": "dtmf", "digit": d})
         elif t == "test_tone":
+            log("test tone requested by %s (%s)" % (sess.device_name, sess.transport))
             self.send_test_tone(sess)
         elif t == "test_loopback":
             self._loopback_until = time.time() + 6
             self._loopback_dev = sess.device_id
-            log("test loopback armed for %s" % sess.device_name)
+            self._lb_carry = b""
+            self._lb_echoed = 0
+            # Precursor so XS opens its idle tone gate/playback even if
+            # its local start raced the first echoed frames.
+            self._send_sess(sess, {"type": "test_tone"})
+            log("test loopback armed for %s (%s)" % (sess.device_name, sess.transport))
         elif t == "audio_start":
             self.audio_started = True
             self.audio.ensure()
@@ -1202,33 +1211,49 @@ class Bridge:
         """Easy voice test: 880Hz tone, 2s, exact 640B frames paced 20ms."""
         def _run():
             import math, struct as _st
-            targets = [sess] if sess else []
-            if not targets:
-                with self.lock:
-                    targets = [x for x in list(self.sessions.values()) + list(self.local_sessions.values()) if x.authed]
+            with self.lock:
+                pool = [x for x in list(self.sessions.values()) + list(self.local_sessions.values()) if x.authed]
+            if sess is not None:
+                # Same handset may hold local + relay sessions; tone to
+                # every live session of that device so the path XS is
+                # actually listening on always gets it.
+                targets = [x for x in pool if x.device_id == sess.device_id] or [sess]
+            else:
+                targets = pool
             for x in targets:
                 self._send_sess(x, {"type": "test_tone"})
             time.sleep(0.3)
+            sent = 0
             for n in range(100):
-                frame = _st.pack("<%dh" % 320, *[int(9000 * math.sin(2 * math.pi * 880 * (n * 320 + i) / 16000)) for i in range(320)])
+                frame = _st.pack("<%dh" % 320, *[int(12000 * math.sin(2 * math.pi * 880 * (n * 320 + i) / 16000)) for i in range(320)])
                 for x in targets:
-                    self._wire_send(x, binary=x.encrypt_audio(frame))
+                    if self._wire_send(x, binary=x.encrypt_audio(frame)):
+                        sent += 1
                 time.sleep(0.02)
-            log("test tone sent to %d client(s)" % len(targets))
+            log("test tone sent %d frame(s) to %d session(s)" % (sent, len(targets)))
         threading.Thread(target=_run, daemon=True).start()
 
-    def audio_loop(self):
-        """Read downlink PCM from the tweak's audio socket and forward it
-        encrypted to the call owner only."""
+    def tone_watch_loop(self):
+        """Gateway-app Send Tone: helper touches the file, bridge sends.
+        Own thread: audio_loop blocks in recv once connected and never
+        rechecked the file, so the button silently did nothing."""
         _tone_mtime = 0
         while True:
             try:
                 _m = os.path.getmtime("/var/jb/tmp/simrelay_test_tone")
                 if _m != _tone_mtime:
-                    if _tone_mtime: self.send_test_tone()
+                    if _tone_mtime:
+                        log("test tone requested from gateway app")
+                        self.send_test_tone()
                     _tone_mtime = _m
             except OSError:
                 pass
+            time.sleep(0.5)
+
+    def audio_loop(self):
+        """Read downlink PCM from the tweak's audio socket and forward it
+        encrypted to the call owner only."""
+        while True:
             if not self.audio.ensure():
                 time.sleep(1.0)
                 continue
@@ -1448,7 +1473,7 @@ class Bridge:
 
     def start(self):
         for target in (self.ctrl_loop, self.audio_loop, self.device_loop, self.local_loop,
-                       self.relay_loop, self.gate_loop):
+                       self.relay_loop, self.gate_loop, self.tone_watch_loop):
             threading.Thread(target=target, daemon=True).start()
 
 
