@@ -27,6 +27,13 @@ import LocalAuthentication
   // preference, default OFF). Stored even before a call starts so a
   // pre-answer toggle / Settings choice applies at startAudio.
   private var speakerRoute = false
+  // Idle voice-test playback (down=200 not heard, 2026-12-23): test tone
+  // played at earpiece/voiceChat volume while user holds phone away.
+  // Test mode forces loudspeaker + .default mode (media volume); the
+  // call route preference is restored when test mode ends. Calls are
+  // never affected: Dart clears test mode on dial/answer.
+  private var testSpeaker = false
+  private var effectiveSpeaker: Bool { testSpeaker || speakerRoute }
   private var scheduledFrames = 0 // playback backlog, for jitter control
   private var droppedFrames = 0 // jitter-cap drops (quality counter)
   private var observersRegistered = false
@@ -85,6 +92,14 @@ import LocalAuthentication
         if self?.callAudioActive == true {
           try? AVAudioSession.sharedInstance()
             .overrideOutputAudioPort(speaker ? .speaker : .none)
+        }
+        result(nil)
+      case "set_test_speaker":
+        let on = (call.arguments as? Bool) ?? false
+        self?.testSpeaker = on
+        if self?.callAudioActive == true {
+          try? AVAudioSession.sharedInstance()
+            .overrideOutputAudioPort((self?.effectiveSpeaker ?? false) ? .speaker : .none)
         }
         result(nil)
       case "scan_qr":
@@ -202,11 +217,12 @@ import LocalAuthentication
       // .allowBluetooth keeps Bluetooth/headphones winning when
       // connected; the override below only forces loudspeaker when
       // the user explicitly chose it.
-      try session.setCategory(.playAndRecord, mode: .voiceChat,
-                              options: [.allowBluetooth])
+      try session.setCategory(.playAndRecord,
+                              mode: testSpeaker ? .default : .voiceChat,
+                              options: testSpeaker ? [.allowBluetooth, .defaultToSpeaker] : [.allowBluetooth])
       try session.setPreferredIOBufferDuration(0.02)
       try session.setActive(true)
-      try? session.overrideOutputAudioPort(speakerRoute ? .speaker : .none)
+      try? session.overrideOutputAudioPort(effectiveSpeaker ? .speaker : .none)
     } catch { return "session failed: \(error.localizedDescription)" }
     if engine.isRunning && !force && micTapInstalled && micRawFrames > 0 { player.play(); return "already running micFrames=\(micFrames) micRaw=\(micRawFrames)" }
     if engine.isRunning && !force && micTapInstalled && Date().timeIntervalSince(micStartedAt) < 2 { player.play(); return "already running (mic starting) micRaw=\(micRawFrames)" }
@@ -273,7 +289,7 @@ import LocalAuthentication
     // Earpiece default: voiceChat + playAndRecord can land on Speaker
     // (device diag route=[Speaker]) despite override .none before start.
     // Re-assert after engine start; .none = receiver/earpiece.
-    try? session.overrideOutputAudioPort(speakerRoute ? .speaker : .none)
+    try? session.overrideOutputAudioPort(effectiveSpeaker ? .speaker : .none)
     player.play()
     let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
     return "running in=\(Int(inFormat.sampleRate))Hz route=[\(route)] micPerm=\(session.recordPermission.rawValue) tap=\(micTapInstalled) category=\(session.category.rawValue) mode=\(session.mode.rawValue) dropped=\(droppedFrames)"
@@ -488,7 +504,7 @@ import LocalAuthentication
     guard callAudioActive, engine.isRunning else { return peak }
     // Route watchdog: if earpiece chosen but route flipped to Speaker
     // (route change / engine rebuild), force receiver again.
-    if !speakerRoute {
+    if !effectiveSpeaker {
       let outs = AVAudioSession.sharedInstance().currentRoute.outputs
       if outs.contains(where: { $0.portType == .builtInSpeaker }) &&
          !outs.contains(where: { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP || $0.portType == .headphones }) {

@@ -793,12 +793,9 @@ class Relay {
         gatewayDiagnostics = '${o['text'] ?? ''}';
         break;
       case 'test_tone':
-        diag('TEST TONE from gateway — starting audio engine, route in next line');
-        testToneUntil = DateTime.now().add(const Duration(seconds: 4));
-        startAudio();
-        Future.delayed(const Duration(seconds: 4), () {
-          if (callState != 'active' && !answering) stopAudio();
-        });
+        diag('TEST TONE from gateway — loudspeaker test playback, route in next line');
+        testToneUntil = DateTime.now().add(const Duration(seconds: 5));
+        _startTestPlayback();
         break;
       case 'diag':
         diag('Gateway: ${o['message']}');
@@ -974,9 +971,28 @@ class Relay {
     send({'type': 'set_rules', 'rules': patch});
     onChange();
   }
+  bool _audioReady = false;
+  final List<Uint8List> _toneQueue = [];
+  Future<void> _startTestPlayback() async {
+    // Idle test must be HEARD: loudspeaker + media mode, restore after.
+    try { await audioChannel.invokeMethod('set_test_speaker', true); } catch (_) {}
+    await startAudio();
+    // Flush tone frames that arrived while the engine was starting
+    // (down counted them, native dropped them = down=200 silent).
+    final q = List<Uint8List>.from(_toneQueue); _toneQueue.clear();
+    for (final f in q) _playAudio(f, fromQueue: true);
+    if (q.isNotEmpty) diag('TEST TONE flushed ${q.length} queued frames');
+    Future.delayed(const Duration(seconds: 5), () async {
+      if (callState != 'active' && callState != 'dialing' && !answering) {
+        try { await audioChannel.invokeMethod('set_test_speaker', false); } catch (_) {}
+        stopAudio();
+      }
+    });
+  }
   Future<void> startAudio({bool force = false}) async {
     try {
       final r = await audioChannel.invokeMethod('start', force);
+      _audioReady = true;
       diag('Call audio engine: $r');
     } catch (e) { diag('Call audio start failed: $e'); }
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
@@ -1003,11 +1019,11 @@ class Relay {
       }
     });
   }
-  Future<void> stopAudio() async { try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
+  Future<void> stopAudio() async { _audioReady = false; try { await audioChannel.invokeMethod('stop'); } catch (_) {} }
   Future<void> sendTestToneLoopback() async {
     diag('TEST loopback: sending 2s tone, gateway echoes it back');
-    testToneUntil = DateTime.now().add(const Duration(seconds: 5));
-    await startAudio();
+    testToneUntil = DateTime.now().add(const Duration(seconds: 6));
+    await _startTestPlayback();
     send({'type': 'test_loopback'});
     final sess = _session;
     if (sess == null || !authed) { diag('TEST loopback: not connected'); return; }
@@ -1015,7 +1031,7 @@ class Relay {
       final frame = Uint8List(640);
       final bd = ByteData.view(frame.buffer);
       for (var i = 0; i < 320; i++) {
-        final v = (9000 * math.sin(2 * 3.141592653589793 * 880 * (n * 320 + i) / 16000)).round();
+        final v = (16000 * math.sin(2 * 3.141592653589793 * 880 * (n * 320 + i) / 16000)).round();
         bd.setInt16(i * 2, v, Endian.little);
       }
       try { ch?.sink.add(sess.encryptAudio(frame)); } catch (_) {}
@@ -1025,7 +1041,7 @@ class Relay {
   }
   bool _droppedAudioLogged = false;
   DateTime? testToneUntil;
-  void _playAudio(Uint8List frame) {
+  void _playAudio(Uint8List frame, {bool fromQueue = false}) {
     // Count reception BEFORE the play gate: ↓0 must mean no frames
     // arrived, not frames dropped by state/owner gating.
     if (audioFrames == 0) diag('First downlink audio frame received (state=$callState answering=$answering owner=$isCallOwner)');
@@ -1047,7 +1063,22 @@ class Relay {
       }
       return;
     }
-    audioChannel.invokeMethod('play', frame).then((peak) { if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames'); }).catchError((_) => null);
+    if (toneActive && !_audioReady && !fromQueue) {
+      if (_toneQueue.length < 150) _toneQueue.add(frame);
+      return;
+    }
+    var out = frame;
+    if (toneActive && callState != 'active' && callState != 'dialing') {
+      // Idle test gain: tone amplitude was 0.27FS at earpiece volume.
+      out = Uint8List.fromList(frame);
+      final bd = ByteData.view(out.buffer);
+      for (var i = 0; i + 1 < out.length; i += 2) {
+        var v = bd.getInt16(i, Endian.little) * 2;
+        if (v > 30000) v = 30000; if (v < -30000) v = -30000;
+        bd.setInt16(i, v, Endian.little);
+      }
+    }
+    audioChannel.invokeMethod('play', out).then((peak) { if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames'); }).catchError((_) => null);
   }
 }
 
