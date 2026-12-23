@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.5"
+GW_VERSION = "0.3.6"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -648,6 +648,7 @@ class Bridge:
 
         self.call = {"state": "idle", "number": "", "name": "",
                      "ownerId": "", "uuid": ""}
+        self._decrypt_fail = {}   # device/key -> last failure log time
         self.audio_started = False
         self.audio_down = 0
         self.audio_up = 0
@@ -792,8 +793,18 @@ class Bridge:
             sess = retry
             plain = sess.decrypt_text(o.get("n", ""), o.get("c", ""))
         if plain is None:
-            log("encrypted message failed verification from %s — dropped"
-                % sess.device_name)
+            # Usually the phone still has an old pairing secret after a
+            # secret change. Log once per 30s and tell an unauthenticated
+            # phone plainly instead of dropping every frame silently.
+            now = time.time()
+            if now - self._decrypt_fail.get(dev, 0) >= 30:
+                self._decrypt_fail[dev] = now
+                log("encrypted message failed verification from %s - pairing secret mismatch or wrong code (dropped)"
+                    % sess.device_name)
+                if not sess.authed:
+                    self.send_plain(json.dumps({"type": "error", "d": dev,
+                        "message": "Pairing failed - the gateway pairing secret changed. On XS open Settings and scan the new QR on the gateway, or paste the new pairing payload."},
+                        separators=(",", ":")), True)
             return
         try:
             inner = json.loads(plain)
@@ -1032,6 +1043,17 @@ class Bridge:
             return
         if ev == "dial_verify":
             log("dial_verify status=%s number=%s" % (o.get("status"), o.get("number","")))
+            st = STATE_FOR_STATUS.get(o.get("status"))
+            if st in ("dialing", "ringing", "active", "holding"):
+                with self.lock:
+                    self.call["state"] = st
+                    if o.get("number"):
+                        self.call["number"] = o.get("number")
+                    owner = self.call.get("ownerId", "")
+                    number = self.call.get("number", "")
+                    name = self.call.get("name", "")
+                self.broadcast_call_state(st, number, name, owner)
+                self.broadcast_status()
             return
         if ev != "call_status":
             log("tweak event %s" % ev)
@@ -1217,7 +1239,15 @@ class Bridge:
             sess = retry
             plain = sess.decrypt_text(o.get("n", ""), o.get("c", ""))
         if plain is None:
-            log("encrypted message failed verification (local) — dropped")
+            now = time.time()
+            key = "local:%s" % sess.device_id
+            if now - self._decrypt_fail.get(key, 0) >= 30:
+                self._decrypt_fail[key] = now
+                log("encrypted message failed verification (local) - pairing secret mismatch or wrong code (dropped)")
+                if not sess.authed:
+                    self.send_plain(json.dumps({"type": "error", "d": sess.device_id,
+                        "message": "Pairing failed - the gateway pairing secret changed. Scan the new QR on the gateway."},
+                        separators=(",", ":")), False, ws)
             return
         try:
             self.on_inner(sess, json.loads(plain))

@@ -53,9 +53,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.6.3/com.simrelay.iphone7gateway_0.6.3_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.4/com.simrelay.iphone7gateway_0.6.4_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.5.3";
+static NSString *const kAppVersion = @"0.5.4";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -498,6 +498,21 @@ static NSString *SRHelperMissingText(void) {
          "this app with no terminal.\n\n"
          "Persona-spawn root was proven denied on this phone, so the app "
          "no longer pretends that route works.", kHelperSock, kDebURL];
+}
+// Return one "== header" section of helper status output, without the
+// header, up to the next "== " header line. Keeps multi-line launchctl
+// output intact so the Bridge daemon row is never blank.
+static NSString *SRHelperSection(NSString *out, NSString *header) {
+    if (!out.length || !header.length) return @"";
+    NSRange r = [out rangeOfString:header];
+    if (r.location == NSNotFound) return @"";
+    NSUInteger from = NSMaxRange(r);
+    NSRange next = [out rangeOfString:@"\n== " options:0
+                              range:NSMakeRange(from, out.length - from)];
+    NSUInteger end = next.location == NSNotFound ? out.length : next.location;
+    return [[out substringWithRange:NSMakeRange(from, end - from)]
+            stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 
@@ -1035,7 +1050,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.3)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.4)");
     [self setBusy:NO text:@"Ready. Checking helper, auto-reviving if needed..."];
     // Auto-revive helper once per launch, background, guarded timeouts.
     // Route: sudo NOPASSWD exact revive script (deb-installed), then
@@ -1184,11 +1199,11 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         }
         // Helper restarts itself (deferred) after dpkg; wait for new helper.
         for (int i = 0; i < 10 && !SRHelperAlive(); i++) sleep(1);
-        NSDictionary *rot = SRHelperRequest(@{@"cmd": @"rotate_secret"}, 60);
+        // Pairing secret is KEPT across installs so the paired XS keeps
+        // working. Re-pair XS only if it reports pairing failed.
         NSDictionary *rep = SRHelperRequest(@{@"cmd": @"repair_all"}, 120);
-        NSString *rotOut = [NSString stringWithFormat:@"\n== pairing secret ==\n%@\nRe-pair XS: paste new payload (Settings > Paste & connect) or scan new QR.", rot[@"output"] ?: @"(rotate no reply - old helper; re-pair after upgrade)"];
-        return [NSString stringWithFormat:@"%@\n%@\n== repair_all ==\n%@\n[app] helper ok=%@%@", reviveLog,
-                r[@"output"] ?: @"", [rotOut stringByAppendingFormat:@"\n%@", rep[@"output"] ?: @"(repair_all no reply)"], [r[@"ok"] boolValue] ? @"YES" : @"NO",
+        return [NSString stringWithFormat:@"%@\n%@\n== repair_all ==\n%@\n[app] helper ok=%@\n[app] Pairing secret kept across installs. Re-pair XS only if it shows pairing failed.%@", reviveLog,
+                r[@"output"] ?: @"", rep[@"output"] ?: @"(repair_all no reply)", [r[@"ok"] boolValue] ? @"YES" : @"NO",
                 [r[@"ok"] boolValue]
                     ? @"\n[app] Installer reported success via helper. STATUS + pairing are the proof."
                     : @"\n[app] Installer did NOT succeed. Nothing claimed installed."];
@@ -1223,11 +1238,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 @"script": [dir stringByAppendingPathComponent:@"install-on-phone.sh"],
             }, 300);
             for (int i = 0; i < 10 && !SRHelperAlive(); i++) sleep(1);
-            NSDictionary *rot = SRHelperRequest(@{@"cmd": @"rotate_secret"}, 60);
             NSDictionary *rep = SRHelperRequest(@{@"cmd": @"repair_all"}, 120);
-            return [NSString stringWithFormat:@"%@\nOld helper found - upgraded from bundled .deb first.\n%@\n== pairing secret ==\n%@\nRe-pair XS with new QR/payload.\n== repair_all (new helper) ==\n%@",
+            return [NSString stringWithFormat:@"%@\nOld helper found - upgraded from bundled .deb first.\n%@\n[pairing secret kept across installs]\n== repair_all (new helper) ==\n%@",
                     reviveLog, ins[@"output"] ?: @"(install no reply)",
-                    rot[@"output"] ?: @"(rotate no reply)", rep[@"output"] ?: @"(repair no reply)"];
+                    rep[@"output"] ?: @"(repair no reply)"];
         }
         if (!r) return [reviveLog stringByAppendingString:SRHelperMissingText()];
         return [NSString stringWithFormat:@"%@\n%@\n[app] helper ok=%@", reviveLog,
@@ -1256,7 +1270,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.3/SimRelayGateway-0.5.3.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.4/SimRelayGateway-0.5.4.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1486,11 +1500,11 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         // Revive runs only on explicit Repair/Install/Start taps.
         SRBreadcrumb(@"refresh leg: start");
         NSDictionary *helper = nil;
-        @try { helper = SRHelperRequest(@{@"cmd": @"status"}, 5); }
+        @try { helper = SRHelperRequest(@{@"cmd": @"status"}, 15); }
         @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"refresh helper exception %@: %@", e.name, e.reason]); }
         NSString *helperOut = [helper[@"output"] isKindOfClass:[NSString class]]
             ? helper[@"output"] : nil;
-        if (helperOut.length > 8000) helperOut = [helperOut substringToIndex:8000];
+        if (helperOut.length > 24000) helperOut = [helperOut substringToIndex:24000];
 
         SRBreadcrumb(@"refresh leg: jailbreak/python stat");
         // Jailbreak
@@ -1587,33 +1601,20 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                             [helperOut componentsSeparatedByString:@"\n"].firstObject ?: @""]
                          : SRHelperMissingText()
             state:helper ? SRStateOK : SRStateBad]];
-        BOOL daemonRunning = helperOut &&
-            ([helperOut containsString:@"state = running"] ||
-             [helperOut containsString:@"pid ="]);
-        BOOL daemonLoaded = helperOut &&
-            [helperOut containsString:@"== bridge launchctl"] &&
-            ![helperOut containsString:@"Could not find service"];
+        NSString *bridgeSection = SRHelperSection(helperOut, @"== bridge launchctl");
+        NSString *hookSection = SRHelperSection(helperOut, @"== hook log");
+        BOOL daemonRunning = [bridgeSection containsString:@"state = running"] ||
+                             [bridgeSection containsString:@"pid = "];
+        BOOL daemonLoaded = bridgeSection.length > 0 &&
+                            ![bridgeSection containsString:@"Could not find service"];
         NSString *bridgeValue = @"helper not reachable - bridge state unknown. "
                                  "Install the .deb once (see helper row).";
         if (helperOut) {
-            NSRange r1 = [helperOut rangeOfString:@"== bridge launchctl"];
-            NSRange r2 = [helperOut rangeOfString:@"== helper launchctl"];
-            if (r1.location != NSNotFound && r2.location != NSNotFound &&
-                r2.location > r1.location) {
-                bridgeValue = [[helperOut substringWithRange:
-                    NSMakeRange(r1.location, r2.location - r1.location)]
-                    stringByTrimmingCharactersInSet:
-                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            } else bridgeValue = helperOut;
+            bridgeValue = bridgeSection.length ? bridgeSection
+                : @"helper replied but launchctl print gave no bridge line - tap Restart Bridge, then Refresh.";
             // Hook injection proof rides along in helper status.
-            NSRange h1 = [helperOut rangeOfString:@"== hook log"];
-            NSRange h2 = [helperOut rangeOfString:@"== bridge launchctl"];
-            if (h1.location != NSNotFound && h2.location != NSNotFound && h2.location > h1.location) {
-                bridgeValue = [bridgeValue stringByAppendingFormat:@"\n\n%@",
-                    [[helperOut substringWithRange:
-                        NSMakeRange(h1.location, h2.location - h1.location)]
-                     stringByTrimmingCharactersInSet:
-                     [NSCharacterSet whitespaceAndNewlineCharacterSet]]];
+            if (hookSection.length) {
+                bridgeValue = [bridgeValue stringByAppendingFormat:@"\n\n== hook log ==\n%@", hookSection];
             }
         }
         [entries addObject:[self entry:@"bridge" title:@"Bridge daemon (launchctl)"
@@ -1797,7 +1798,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.3");
+    SRBreadcrumb(@"main start v0.5.4");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

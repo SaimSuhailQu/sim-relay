@@ -59,7 +59,13 @@ static NSString *runShell(NSString *script, int *exitOut) {
         if (data.length < 262144) [data appendBytes:buf length:(NSUInteger)n];
     close(fds[0]);
     *exitOut = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    // Logs can contain raw non-UTF-8 bytes (e.g. %c audio subtypes).
+    // A nil decode used to return @"", which made the whole status
+    // output empty (Bridge daemon row blank). Fall back to Latin-1,
+    // which always succeeds.
+    NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!s) s = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    return s ?: @"";
 }
 static NSString *q(NSString *s) {
     return [NSString stringWithFormat:@"'%@'",
@@ -89,15 +95,17 @@ static NSDictionary *handle(NSDictionary *req) {
                  @"config": c ?: [NSNull null]};
     } else if ([cmd isEqualToString:@"status"] || [cmd isEqualToString:@"logs"]) {
         out = runShell(@"echo \"helper uid=$(id -u)\"; "
-            "echo '== dpkg'; /var/jb/usr/bin/dpkg-query -W -f='${Package} ${Version} ${Status}\\n' com.simrelay.iphone7gateway 2>&1; "
-            "echo '== ellekit'; ls -d /var/jb/Library/MobileSubstrate/DynamicLibraries 2>&1; ls /var/jb/usr/lib/libellekit.dylib /var/jb/Library/Frameworks/CydiaSubstrate.framework 2>&1; "
-            "echo '== tweak files'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* /var/jb/usr/lib/TweakInject/SimRelayHook.* 2>&1; plutil -p /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1 || cat /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1; echo; "
-            "echo '== daemons ps'; ps -ax 2>/dev/null | grep -E 'callservicesd|mediaserverd|simrelay' | grep -v grep; "
-            "echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
-            "echo '== sockets'; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; /var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766)]]\" 2>&1; "
-            "echo '== hook log (injection proof)'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; "
+            // launchctl sections first so app diagnostics parse them
+            // even when the long logs below are cut.
             "echo '== bridge launchctl'; launchctl print system/com.simrelay.bridge 2>&1 | head -n 25; "
             "echo '== helper launchctl'; launchctl print system/com.simrelay.helper 2>&1 | head -n 12; "
+            "echo '== dpkg'; /var/jb/usr/bin/dpkg-query -W -f='${Package} ${Version} ${Status}\\n' com.simrelay.iphone7gateway 2>&1; "
+            "echo '== sockets'; /var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766),('tel',18767)]]\" 2>&1; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
+            "echo '== daemons ps'; ps -ax 2>/dev/null | grep -E 'callservicesd|mediaserverd|simrelay' | grep -v grep; "
+            "echo '== ellekit'; ls -d /var/jb/Library/MobileSubstrate/DynamicLibraries 2>&1; ls /var/jb/usr/lib/libellekit.dylib /var/jb/Library/Frameworks/CydiaSubstrate.framework 2>&1; "
+            "echo '== tweak files'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* /var/jb/usr/lib/TweakInject/SimRelayHook.* 2>&1; plutil -p /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1 || cat /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1; echo; "
+            "echo '== hook log'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; "
+            "echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
             "echo '== bridge log'; tail -n 60 /var/jb/tmp/simrelay_bridge.log 2>&1", &ex);
         ok = (ex == 0);
     } else if ([cmd isEqualToString:@"start_bridge"] || [cmd isEqualToString:@"restart_bridge"]) {

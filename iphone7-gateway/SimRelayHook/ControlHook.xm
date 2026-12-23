@@ -472,13 +472,22 @@ static void sr_handle_command(NSString *line) {
                         @"number": number, @"detail": [@"tel-primary failed; TU: " stringByAppendingString:detail ?: @""] });
                 });
             }
-            // Verify: report call state 4s after dial so bridge/XS log it.
+            // Verify: report call state 4s and 12s after dial so bridge/XS
+            // log it. tel: via SpringBoard can block ~10s before the call
+            // shows up, so the 4s check alone often sees status 0.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC),dispatch_get_main_queue(),^{
                 id call=nil; @try{call=[sr_call_center() valueForKey:@"currentCall"];}@catch(NSException *e){}
                 int st=sr_status_of(call);
                 sr_hook_log("dial","verify 4s after dial status=%d number=%s",st,number.UTF8String);
                 sr_emit_event(@{@"event":@"dial_verify",@"status":@(st),@"number":number});
                 sr_send_status_now(@"dial verify");
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,12*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                id call=nil; @try{call=[sr_call_center() valueForKey:@"currentCall"];}@catch(NSException *e){}
+                int st=sr_status_of(call);
+                sr_hook_log("dial","verify 12s after dial status=%d number=%s",st,number.UTF8String);
+                sr_emit_event(@{@"event":@"dial_verify",@"status":@(st),@"number":number});
+                sr_send_status_now(@"dial verify 12s");
             });
         });
     } else if ([cmd isEqualToString:@"answer"] || [cmd isEqualToString:@"reject"] || [cmd isEqualToString:@"hangup"]) {
@@ -489,7 +498,7 @@ static void sr_handle_command(NSString *line) {
             if (!call) { @try { call = [sr_call_center() valueForKey:@"currentCall"]; } @catch (NSException *e) {} }
             NSMutableString *detail = [NSMutableString string];
             BOOL ok = NO;
-            if (!call) [detail appendString:@"no current call; "];
+            if (!call) [detail appendFormat:@"no current call (calls=%lu); ", (unsigned long)sr_all_calls().count];
             else {
                 NSArray *sels = [action isEqualToString:@"answer"]
                     ? @[@"answer", @"_answer", @"answerWithCompletion:", @"accept"]
@@ -623,6 +632,9 @@ static void sr_control_init(void) {
         return;
     }
     sr_start_server();
+    sr_hook_log("ctor", "callservicesd TUCallCenter=%s TUDialRequest=%s",
+                NSClassFromString(@"TUCallCenter") ? "ok" : "nil",
+                NSClassFromString(@"TUDialRequest") ? "ok" : "nil");
     // Poll call state 4 times a second and emit only on change.
     CFRunLoopTimerContext ctx = {0, NULL, NULL, NULL, NULL};
     CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.25,
