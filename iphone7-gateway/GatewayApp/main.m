@@ -1413,6 +1413,16 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         @"SIM Relay iPhone 7 Gateway app v%@ diagnostics\n"
          "Generated: %@\nApp uid: %d  Bundle: %@\n\nSTATUS\n",
         kAppVersion, [NSDate date], (int)getuid(), [NSBundle mainBundle].bundlePath];
+    NSMutableArray *bad = [NSMutableArray array];
+    for (NSDictionary *e in self.statusEntries ?: @[]) {
+        if ([e[@"state"] integerValue] == SRStateBad) [bad addObject:e[@"title"] ?: @"?"];
+    }
+    if (bad.count == 0) {
+        [diag appendString:@"What this means: Gateway looks ready. Next step: on XS, Paste & connect, then dial.\n\n"];
+    } else {
+        [diag appendFormat:@"What this means: Not ready yet - %@ needs fixing. Next step: tap Install / Repair Gateway, then Repair Helper + Sockets, then copy diagnostics again.\n\n",
+         [bad componentsJoinedByString:@", "]];
+    }
     for (NSDictionary *e in self.statusEntries ?: @[]) {
         [diag appendFormat:@"- %@: %@\n", e[@"title"], e[@"value"]];
     }

@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.11';
+const appVersion = '1.6.15';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -871,8 +871,19 @@ class Relay {
       diag('Send failed: $e');
     }
   }
+  String plainSummary() {
+    if (!connected) return 'Not connected to gateway. Next step: open SIM Relay GW on iPhone 7, tap Repair, check both phones on same Wi-Fi, then Paste & connect again.';
+    if (callState == 'dialing' || callState == 'active') {
+      if (audioFrames == 0) return 'Call connected but no voice arriving yet. Next step: wait 5 seconds; if still silent, send these diagnostics.';
+      if (audioTxFrames == 0) return 'You can hear but your mic is not sending. Next step: allow microphone permission, then dial again.';
+      return 'Call audio is moving both ways. If voice is silent, send these diagnostics - peak lines show the exact leg.';
+    }
+    return 'Connected and ready. Next step: dial a number, or call the iPhone 7 and answer here.';
+  }
   String diagnosticsExport() {
     final buf = StringBuffer()
+      ..writeln('What this means: ${plainSummary()}')
+      ..writeln()
       ..writeln('SIM Relay iPhone diagnostics v$appVersion')
       ..writeln('Status: $status')
       ..writeln('Gateway: $gatewayName ($gatewayCount stored)')
