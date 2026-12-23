@@ -87,6 +87,44 @@ static _Atomic int gFeederActiveFd = -1;
 static _Atomic int gFeederSilentFd = -1;
 static _Atomic int gFeederSilentFrames = 0;
 static long sr_now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1000L+ts.tv_nsec/1000000L; }
+// ---------------------------------------------------------------------------
+// NORMAL-CALL BYPASS (kill switch, urgent fix 2026-12-23): normal calls
+// made on the iPhone 7 itself had voice broken - the hook zeroed the
+// selected/final unit and injected uplink whenever gUplinkSeen was set,
+// and feeder processes set gUplinkSeen merely by connecting. The hook
+// must be a pure pass-through unless a relay call owned by XS is live.
+// Bridge writes /var/jb/tmp/simrelay_relay_active (heartbeat touch every
+// 2s) only while owner+state dialing/active/holding; flag stale >5s,
+// missing, or /var/jb/tmp/simrelay_bypass present (gateway-app kill
+// switch) => BYPASS: no zeroing, no inject, no capture. Fail-safe: a
+// crashed bridge restores normal calls within 5s by itself.
+static _Atomic int gRelayActive = 0;
+static _Atomic long gGateCheckedMs = 0;
+static _Atomic long gLastUplinkMs = 0;
+static int sr_relay_active(void){
+  long now=sr_now_ms();
+  if(now-atomic_load(&gGateCheckedMs)<250) return atomic_load(&gRelayActive);
+  atomic_store(&gGateCheckedMs,now);
+  int active=0;
+  struct stat st;
+  if(stat("/var/jb/tmp/simrelay_bypass",&st)!=0 &&
+     stat("/var/jb/tmp/simrelay_relay_active",&st)==0){
+    long age=(long)time(NULL)-(long)st.st_mtime;
+    if(age>=-1 && age<=5) active=1;
+  }
+  int prev=atomic_exchange(&gRelayActive,active);
+  if(prev!=active){
+    sr_hook_log("audio","relay gate %s (%s)",active?"ACTIVE - XS owns call, capture/inject on":"BYPASS - normal call pass-through, no zero/inject/capture",sr_proc_name());
+    if(!active){ // drain stale PCM so it can never leak into a normal call
+      int16_t drop[1024];
+      pthread_mutex_lock(&gUpLock); while(sr_ring_read(&gUpRing,drop,1024)){} pthread_mutex_unlock(&gUpLock);
+      pthread_mutex_lock(&gDownLock); while(sr_ring_read(&gDownRing,drop,1024)){} pthread_mutex_unlock(&gDownLock);
+      atomic_store(&gUplinkSeen,0);
+    }
+  }
+  return active;
+}
+static int sr_uplink_fresh(void){ return sr_now_ms()-atomic_load(&gLastUplinkMs)<2000; }
 static void sr_down_write(const int16_t *pcm,uint32_t n){ pthread_mutex_lock(&gDownLock); sr_ring_write(&gDownRing,pcm,n); pthread_mutex_unlock(&gDownLock); }
 static void sr_up_write(const int16_t *pcm,uint32_t n){ pthread_mutex_lock(&gUpLock); sr_ring_write(&gUpRing,pcm,n); pthread_mutex_unlock(&gUpLock); }
 static _Atomic int gFeederFd = -1;    // primary: connected feeder process
@@ -169,7 +207,7 @@ static void *audio_client_reader(void *arg) {
         if(ffd>=0) send_all(ffd, buf, FRAME_BYTES);
         long uf = atomic_fetch_add(&gUpFrames,1)+1;
         if (uf % 250 == 0) sr_hook_log("audio","uplink frames=%ld downlink frames=%ld",uf,atomic_load(&gDownFrames));
-        atomic_store(&gUplinkSeen, 1);
+        atomic_store(&gUplinkSeen, 1); atomic_store(&gLastUplinkMs, sr_now_ms());
     }
     atomic_store(&gUplinkSeen, 0);
     pthread_mutex_lock(&gSockLock);
@@ -261,11 +299,12 @@ static void *feeder_client_loop(void *arg){ (void)arg;
     struct sockaddr_in a;memset(&a,0,sizeof(a));a.sin_family=AF_INET;a.sin_port=htons(18768);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
     if(connect(fd,(struct sockaddr*)&a,sizeof(a))!=0){close(fd);sleep(2);continue;}
     int one=1; setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
-    atomic_store(&gSendFd,fd); atomic_store(&gUplinkSeen,1);
+    atomic_store(&gSendFd,fd); // NOT uplinkSeen: connecting alone broke normal calls
     sr_hook_log("audio","feeder connected to mediaserverd 18768");
     uint8_t buf[FRAME_BYTES]; size_t filled=0;
     for(;;){ ssize_t n=read(fd,buf+filled,FRAME_BYTES-filled); if(n<=0)break; filled+=n; if(filled<FRAME_BYTES)continue; filled=0;
-      sr_up_write((int16_t*)buf,FRAME_SAMPLES); }
+      sr_up_write((int16_t*)buf,FRAME_SAMPLES);
+      atomic_store(&gUplinkSeen,1); atomic_store(&gLastUplinkMs,sr_now_ms()); }
     atomic_store(&gSendFd,-1); atomic_store(&gUplinkSeen,0); close(fd); sleep(1); } return NULL; }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +484,7 @@ static void sr_zero_buffers(AudioBufferList *io){
 // 3x on XS = clipping). Zero local buffer after capture so iPhone 7
 // stays silent. Returns 1 if forwarded.
 static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t count,int rate,float peak,AudioBufferList *io){
-  if(!count) return 0;
+  if(!count || !sr_relay_active()) return 0; // bypass: never touch normal-call audio
   long nowMs=sr_now_ms();
   if(peak>0.01f) atomic_store(&gLastLoudMs,nowMs);
   int feederLoud = gIsPrimary && (nowMs-atomic_load(&gFeederLoudMs)<2000) && atomic_load(&gFeederActiveFd)>=0;
@@ -460,7 +499,7 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
     for(uint32_t i=0;i<got;i++){ float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f); }
     if(got) sr_down_write(pcm,got);
   }
-  if(io && atomic_load(&gUplinkSeen) && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<2000))
+  if(io && sr_uplink_fresh() && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<2000))
     sr_zero_buffers(io);
   return feederLoud?0:1;
 }
@@ -478,6 +517,7 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
                                      UInt32 frames, AudioBufferList *ioData) {
     OSStatus st = orig_AudioUnitRender(unit, flags, ts, bus, frames, ioData);
     if (st != noErr || ioData == NULL || frames == 0 || ioData->mNumberBuffers < 1) return st;
+    if (!sr_relay_active()) return st; // BYPASS: normal iPhone 7 call, untouched
     AudioStreamBasicDescription fmt;
     if (!query_format(unit,bus,&fmt)) {
         memset(&fmt,0,sizeof(fmt)); fmt.mSampleRate=atomic_load(&gHwRate);
@@ -510,13 +550,13 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
           // Final output unit: zero post-render once capture elsewhere
           // is proven loud -> voice only on XS, silent on iPhone 7.
           // (Never zero inner units: that caused peak=0 before.)
-          if(isFinal && bus==0 && atomic_load(&gUplinkSeen) &&
+          if(isFinal && bus==0 && sr_uplink_fresh() &&
              sr_now_ms()-atomic_load(&gLastLoudMs)<2000) sr_zero_buffers(ioData);
           return st;
         }
         sr_capture_forward(unit,bus,src,count,rate,peak,ioData);
     } else if (bus == 1) {
-        if(!atomic_load(&gUplinkSeen))return st;
+        if(!sr_uplink_fresh())return st; // no fresh XS mic frames: local mic untouched
         // Inject only into selected call unit (same vpio/rioc), never all bus-1.
         uint32_t styp=unit_subtype(unit); if(gSelectedUnit && gSelectedUnit!=(void*)unit && styp!='vpio' && styp!='rioc'){
           float pk=0; float tmp2[64]; buffer_to_mono(ioData,frames<64?frames:64,&fmt,tmp2,64,&pk);
@@ -549,7 +589,7 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
 static OSStatus (*orig_AudioUnitProcess)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, AudioBufferList *);
 static OSStatus hook_AudioUnitProcess(AudioUnit unit, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 frames, AudioBufferList *ioData){
     OSStatus st = orig_AudioUnitProcess(unit, flags, ts, frames, ioData);
-    if(st==noErr && ioData && frames){
+    if(st==noErr && ioData && frames && sr_relay_active()){
         // capture copy without re-rendering: temporarily treat as bus 90
         // by calling capture path through a shallow re-entry guard:
         AudioStreamBasicDescription fmt;
@@ -569,7 +609,7 @@ static SRCbEntry gCbs[64]; static pthread_mutex_t gCbLock = PTHREAD_MUTEX_INITIA
 static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *ioData){
     SRCbEntry *e=(SRCbEntry*)refCon;
     OSStatus st = e->proc ? e->proc(e->refCon, flags, ts, bus, frames, ioData) : noErr;
-    if(st==noErr && ioData && frames && e->unit){
+    if(st==noErr && ioData && frames && e->unit && sr_relay_active()){
         AudioStreamBasicDescription fmt;
         if(query_format(e->unit,e->element,&fmt) && fmt.mSampleRate>0){
             float src[4096],peak=0; uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);

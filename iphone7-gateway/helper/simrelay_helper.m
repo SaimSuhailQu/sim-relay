@@ -87,7 +87,7 @@ static NSDictionary *handle(NSDictionary *req) {
     NSString *cmd = req[@"cmd"];
     int ex = 0; NSString *out = @""; BOOL ok = YES;
     if ([cmd isEqualToString:@"ping"]) {
-        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,ensure_all,install_repair,rotate_secret,userspace_reboot", getuid(), getpid()];
+        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,ensure_all,install_repair,rotate_secret,userspace_reboot,bypass_on,bypass_off", getuid(), getpid()];
     } else if ([cmd isEqualToString:@"config"]) {
         NSDictionary *c = readConfig();
         return @{@"ok": @(c != nil), @"output": c ? @"config read by helper" :
@@ -100,6 +100,7 @@ static NSDictionary *handle(NSDictionary *req) {
             "echo '== bridge launchctl'; launchctl print system/com.simrelay.bridge 2>&1 | head -n 25; "
             "echo '== helper launchctl'; launchctl print system/com.simrelay.helper 2>&1 | head -n 12; "
             "echo '== dpkg'; /var/jb/usr/bin/dpkg-query -W -f='${Package} ${Version} ${Status}\\n' com.simrelay.iphone7gateway 2>&1; "
+            "echo '== audio gate'; ls -la /var/jb/tmp/simrelay_bypass /var/jb/tmp/simrelay_relay_active 2>&1; [ -f /var/jb/tmp/simrelay_bypass ] && echo 'GATE BYPASS kill-switch ON - normal calls, relay voice off' || echo 'GATE auto - bypass unless XS owns call'; "
             "echo '== sockets'; /var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766),('tel',18767)]]\" 2>&1; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
             "echo '== daemons ps'; ps -ax 2>/dev/null | grep -E 'callservicesd|mediaserverd|simrelay' | grep -v grep; "
             "echo '== ellekit'; ls -d /var/jb/Library/MobileSubstrate/DynamicLibraries 2>&1; ls /var/jb/usr/lib/libellekit.dylib /var/jb/Library/Frameworks/CydiaSubstrate.framework 2>&1; "
@@ -156,6 +157,16 @@ static NSDictionary *handle(NSDictionary *req) {
         // Bridge polls this file and sends a 2s tone to paired XS.
         [@"tone" writeToFile:@"/var/jb/tmp/simrelay_test_tone" atomically:YES encoding:NSUTF8StringEncoding error:nil];
         out = @"Test tone sent to XS (2s, 880Hz). Hear it on XS = downlink OK.";
+    } else if ([cmd isEqualToString:@"bypass_on"]) {
+        // Kill switch: hook becomes pure pass-through, normal iPhone 7
+        // calls fully restored, relay audio off until bypass_off.
+        [@"bypass" writeToFile:@"/var/jb/tmp/simrelay_bypass" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        chmod("/var/jb/tmp/simrelay_bypass", 0666);
+        unlink("/var/jb/tmp/simrelay_relay_active");
+        out = @"Normal calls ON: relay audio bypassed. Calls on this iPhone 7 work normally; XS relay voice is OFF until you tap Relay Audio ON.";
+    } else if ([cmd isEqualToString:@"bypass_off"]) {
+        unlink("/var/jb/tmp/simrelay_bypass");
+        out = @"Relay audio ON: XS calls capture/inject again. Normal calls on this iPhone 7 stay untouched (bypass is automatic when XS does not own the call).";
     } else if ([cmd isEqualToString:@"rotate_secret"]) {
         // Pairing secret leaked in an old log: mint a new one, restart bridge.
         out = runShell(@"/var/jb/usr/bin/python3 -c \"import json,secrets; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)); c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('pairing secret rotated - re-pair XS with new QR/payload')\" 2>&1; "

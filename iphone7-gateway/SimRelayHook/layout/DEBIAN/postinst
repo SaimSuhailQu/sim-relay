@@ -2,6 +2,8 @@
 exec >>/var/jb/tmp/simrelay_postinst.log 2>&1
 echo "== postinst $(date) uid=$(id -u)"
 mkdir -p /var/jb/tmp /var/jb/etc/simrelay
+# Normal-call bypass default: no stale relay-active flag after install.
+rm -f /var/jb/tmp/simrelay_relay_active
 chmod 755 /var/jb/usr/libexec/simrelay-helper 2>/dev/null || true
 chown root:wheel /var/jb/usr/libexec/simrelay-revive 2>/dev/null || chown 0:0 /var/jb/usr/libexec/simrelay-revive 2>/dev/null || true
 chmod 755 /var/jb/usr/libexec/simrelay-revive 2>/dev/null || true

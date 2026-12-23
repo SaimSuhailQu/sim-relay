@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.10"
+GW_VERSION = "0.3.11"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -836,6 +836,8 @@ class Bridge:
                 buf = buf[FRAME_BYTES:]
             self._lb_carry = buf
             return
+        if getattr(self, "_bypass", False):
+            return  # kill switch: never inject into a normal call
         # Privacy: uplink only from the call owner.
         owner = self.call.get("ownerId")
         if owner and owner == sess.device_id:
@@ -1397,9 +1399,49 @@ class Bridge:
                 % (delay / 1000, self.relay_attempt))
             time.sleep(delay / 1000)
 
+    def gate_loop(self):
+        """Normal-call bypass gate (urgent 2026-12-23): hook is pure
+        pass-through unless this flag is fresh. Touch it (heartbeat)
+        ONLY while an XS-owned relay call is dialing/ringing/active/
+        holding and the kill-switch bypass file is absent. Normal
+        calls on the iPhone 7 (no owner) never set it; a crashed
+        bridge lets it go stale (>5s) and normal audio restores."""
+        flag = "/var/jb/tmp/simrelay_relay_active"
+        bypass = "/var/jb/tmp/simrelay_bypass"
+        self._bypass = False
+        was = None
+        while True:
+            try:
+                self._bypass = os.path.exists(bypass)
+                with self.lock:
+                    active = (bool(self.call.get("ownerId")) and
+                              self.call.get("state") in
+                              ("dialing", "ringing", "active", "holding"))
+                active = active and not self._bypass
+                if active:
+                    with open(flag, "w") as f:
+                        f.write(str(int(time.time())))
+                    os.chmod(flag, 0o666)
+                else:
+                    try:
+                        os.unlink(flag)
+                    except OSError:
+                        pass
+                if active != was:
+                    log("relay audio gate %s (owner=%s state=%s bypass=%s) - %s" % (
+                        "ACTIVE" if active else "BYPASS",
+                        self.call.get("ownerId") or "none",
+                        self.call.get("state"), self._bypass,
+                        "XS owns call" if active else
+                        "normal iPhone 7 calls untouched"))
+                    was = active
+            except Exception as e:
+                log("gate loop error: %s" % e)
+            time.sleep(1.0)
+
     def start(self):
         for target in (self.ctrl_loop, self.audio_loop, self.device_loop, self.local_loop,
-                       self.relay_loop):
+                       self.relay_loop, self.gate_loop):
             threading.Thread(target=target, daemon=True).start()
 
 

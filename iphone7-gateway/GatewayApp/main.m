@@ -53,9 +53,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.8/com.simrelay.iphone7gateway_0.6.8_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.9/com.simrelay.iphone7gateway_0.6.9_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.5.8";
+static NSString *const kAppVersion = @"0.5.9";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -928,6 +928,15 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     UIStackView *actions = [self cardWithTitle:@"ACTIONS"];
     [actions addArrangedSubview:[self button:@"Install / Repair Gateway"
                                       action:@selector(installTapped) accent:YES]];
+    [actions addArrangedSubview:[self label:
+        @"Normal calls on this iPhone 7 are untouched automatically. "
+         "If voice is ever wrong, tap Normal Calls (kill switch): relay "
+         "voice off, normal calls restored at once."
+        size:12 weight:UIFontWeightRegular color:kMuted() mono:NO]];
+    [actions addArrangedSubview:[self buttonRow:@[
+        [self button:@"Normal Calls (kill switch)" action:@selector(bypassOnTapped) accent:YES],
+        [self button:@"Relay Audio ON" action:@selector(bypassOffTapped) accent:NO],
+    ]]];
     [actions addArrangedSubview:[self buttonRow:@[
         [self button:@"Start Bridge" action:@selector(startTapped) accent:NO],
         [self button:@"Stop Bridge" action:@selector(stopTapped) accent:NO],
@@ -1051,7 +1060,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.8)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.9)");
     [self setBusy:NO text:@"Ready. Checking helper, auto-reviving if needed..."];
     // Auto-revive helper once per launch, background, guarded timeouts.
     // Route: sudo NOPASSWD exact revive script (deb-installed), then
@@ -1271,7 +1280,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.8/SimRelayGateway-0.5.8.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.9/SimRelayGateway-0.5.9.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1347,6 +1356,18 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)bypassOnTapped {
+    [self performAction:@"Normal Calls (kill switch)" refreshAfter:NO work:^NSString *{
+        NSDictionary *r = SRHelperRequest(@{@"cmd": @"bypass_on"}, 10);
+        return r[@"output"] ?: @"Normal calls ON - relay voice bypassed.";
+    }];
+}
+- (void)bypassOffTapped {
+    [self performAction:@"Relay Audio ON" refreshAfter:NO work:^NSString *{
+        NSDictionary *r = SRHelperRequest(@{@"cmd": @"bypass_off"}, 10);
+        return r[@"output"] ?: @"Relay audio ON.";
+    }];
+}
 - (void)testToneTapped {
     [self performAction:@"Send Tone to XS" refreshAfter:NO work:^NSString *{
         NSDictionary *r = SRHelperRequest(@{@"cmd": @"test_tone"}, 10);
@@ -1805,7 +1826,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.8");
+    SRBreadcrumb(@"main start v0.5.9");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
