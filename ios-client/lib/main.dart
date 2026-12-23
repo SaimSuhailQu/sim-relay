@@ -1015,7 +1015,7 @@ class Relay {
       final frame = Uint8List(640);
       final bd = ByteData.view(frame.buffer);
       for (var i = 0; i < 320; i++) {
-        final v = (9000 * _sin(2 * 3.141592653589793 * 880 * (n * 320 + i) / 16000)).round();
+        final v = (9000 * math.sin(2 * 3.141592653589793 * 880 * (n * 320 + i) / 16000)).round();
         bd.setInt16(i * 2, v, Endian.little);
       }
       try { ch?.sink.add(sess.encryptAudio(frame)); } catch (_) {}
