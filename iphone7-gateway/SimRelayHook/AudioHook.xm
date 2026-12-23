@@ -125,6 +125,7 @@ static int sr_relay_active(void){
   return active;
 }
 static int sr_uplink_fresh(void){ return sr_now_ms()-atomic_load(&gLastUplinkMs)<2000; }
+static uint32_t unit_subtype(AudioUnit u);
 // DIAG MODE (branch audio-diag plan, 2026-12-23): /var/jb/tmp/simrelay_diag
 // disables zero+inject (capture/forward only, local call untouched),
 // dumps per-unit/bus/hook raw+format, disables IO-callback capture.
