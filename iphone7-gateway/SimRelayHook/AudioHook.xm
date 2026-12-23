@@ -68,7 +68,11 @@ typedef struct { void *unit; UInt32 bus; int rate; int ch; int bits; uint32_t su
 static SRUnitStat gUnits[48];
 static pthread_mutex_t gUnitLock = PTHREAD_MUTEX_INITIALIZER;
 static void *gSelectedUnit = NULL;
+static UInt32 gSelectedBus = 0;
 static long gSelectedSince = 0;
+static _Atomic int gSendFd = -1;      // feeder -> primary downlink
+static _Atomic int gFeederFd = -1;    // primary: connected feeder process
+static int gIsPrimary = 0;
 static uint32_t unit_subtype(AudioUnit u){
   AudioComponent comp = AudioComponentInstanceGetComponent(u);
   if(!comp) return 0; AudioComponentDescription d; memset(&d,0,sizeof(d));
@@ -117,7 +121,7 @@ static void *sender_loop(void *arg) {
         long df = atomic_fetch_add(&gDownFrames,1)+1;
         if (df % 250 == 0) sr_hook_log("audio","downlink frames=%ld uplink frames=%ld peak=%d/1000 gain=%d/1000 fmt rate=%d ch=%d bits=%d flags=0x%x",df,atomic_load(&gUpFrames),atomic_load(&gDownPeakMilli),atomic_load(&gGainMilli),atomic_load(&gFmtRate),atomic_load(&gFmtChannels),atomic_load(&gFmtBits),atomic_load(&gFmtFlags));
         pthread_mutex_lock(&gSockLock);
-        int fd = gClientFd;
+        int fd = atomic_load(&gSendFd); if(fd<0) fd = gClientFd;
         if (fd >= 0) send_all(fd, (const uint8_t *)frame, FRAME_BYTES);
         pthread_mutex_unlock(&gSockLock);
     }
@@ -136,6 +140,7 @@ static void *audio_client_reader(void *arg) {
         filled = 0;
         int16_t *pcm = (int16_t *)buf;
         sr_ring_write(&gUpRing, pcm, FRAME_SAMPLES);
+        int ffd=atomic_load(&gFeederFd); if(ffd>=0) send_all(ffd, buf, FRAME_BYTES);
         long uf = atomic_fetch_add(&gUpFrames,1)+1;
         if (uf % 250 == 0) sr_hook_log("audio","uplink frames=%ld downlink frames=%ld",uf,atomic_load(&gDownFrames));
         atomic_store(&gUplinkSeen, 1);
@@ -187,6 +192,32 @@ static void start_audio_server(void) {
  for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; int *arg=(int*)malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th); started=1;}
  if(started){pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);}
 }
+
+// Feeder processes (CommCenter/InCallService/MobilePhone/audiomxd/
+// callservicesd): if call audio lives there instead of mediaserverd
+// (device proof: only defr bus0 renders in mediaserverd, peak=0), the
+// feeder forwards captured downlink PCM to mediaserverd on 18768 and
+// receives uplink PCM back. Primary merges feeder downlink into bridge.
+static void *feeder_reader_primary(void *arg){ int fd=(int)(intptr_t)arg; uint8_t buf[FRAME_BYTES]; size_t filled=0;
+  for(;;){ ssize_t n=read(fd,buf+filled,FRAME_BYTES-filled); if(n<=0)break; filled+=n; if(filled<FRAME_BYTES)continue; filled=0;
+    sr_ring_write(&gDownRing,(int16_t*)buf,FRAME_SAMPLES); }
+  if(atomic_load(&gFeederFd)==fd)atomic_store(&gFeederFd,-1); close(fd); return NULL; }
+static void *feeder_accept_loop(void *arg){ int lfd=*(int*)arg;
+  for(;;){ int fd=accept(lfd,NULL,NULL); if(fd<0){usleep(200000);continue;}
+    int old=atomic_exchange(&gFeederFd,fd); if(old>=0)close(old);
+    sr_hook_log("audio","feeder process connected");
+    pthread_t th; if(pthread_create(&th,NULL,feeder_reader_primary,(void*)(intptr_t)fd)==0)pthread_detach(th); } return NULL; }
+static void *feeder_client_loop(void *arg){ (void)arg;
+  for(;;){ int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){sleep(2);continue;}
+    struct sockaddr_in a;memset(&a,0,sizeof(a));a.sin_family=AF_INET;a.sin_port=htons(18768);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    if(connect(fd,(struct sockaddr*)&a,sizeof(a))!=0){close(fd);sleep(2);continue;}
+    atomic_store(&gSendFd,fd); atomic_store(&gUplinkSeen,1);
+    sr_hook_log("audio","feeder connected to mediaserverd 18768");
+    uint8_t buf[FRAME_BYTES]; size_t filled=0;
+    for(;;){ ssize_t n=read(fd,buf+filled,FRAME_BYTES-filled); if(n<=0)break; filled+=n; if(filled<FRAME_BYTES)continue; filled=0;
+      sr_ring_write(&gUpRing,(int16_t*)buf,FRAME_SAMPLES); }
+    atomic_store(&gSendFd,-1); atomic_store(&gUplinkSeen,0); close(fd); sleep(1); } return NULL; }
+
 // ---------------------------------------------------------------------------
 // Resampling + format helpers
 // ---------------------------------------------------------------------------
@@ -300,7 +331,7 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
     int rate=(int)fmt.mSampleRate; if(rate<=0)rate=16000;
     if(bus==0){atomic_store(&gFmtRate,rate);atomic_store(&gFmtChannels,fmt.mChannelsPerFrame);
       atomic_store(&gFmtBits,fmt.mBitsPerChannel);atomic_store(&gFmtFlags,(int)fmt.mFormatFlags);}
-    if (bus == 0) {
+    if (bus != 1) {
         float src[4096], tmp[4096], peak=0;
         uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
         if(count==0)return st;
@@ -309,7 +340,7 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
         if(ust->renders%250==0) sr_hook_log("audio","unit %p bus=%u subtype=%c%c%c%c rate=%d ch=%d bits=%d renders=%ld peak=%d/1000 recent=%d/1000 selected=%d",
           unit,bus,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,
           rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,ust->renders,ust->peakMilli,ust->recentPeakMilli,
-          gSelectedUnit==(void*)unit?1:0);
+          (gSelectedUnit==(void*)unit && gSelectedBus==bus)?1:0);
         // Select: loudest recent bus-0 at call rate; prefer vpio/rioc.
         // Re-select if current selection silent >2s and this unit is loud.
         int callRate=(rate==8000||rate==16000||rate==24000||rate==32000);
@@ -317,23 +348,23 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
         if(callRate && peak>0.01f){
           int take=0;
           if(!gSelectedUnit) take=1;
-          else if(gSelectedUnit==(void*)unit) take=1;
+          else if(gSelectedUnit==(void*)unit && gSelectedBus==bus) take=1;
           else {
             // find selected stat recent peak / last loud
             int selRecent=0; long selLoud=0;
             pthread_mutex_lock(&gUnitLock);
-            for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==0){selRecent=gUnits[i].recentPeakMilli;selLoud=gUnits[i].lastLoud;break;}
+            for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==gSelectedBus){selRecent=gUnits[i].recentPeakMilli;selLoud=gUnits[i].lastLoud;break;}
             pthread_mutex_unlock(&gUnitLock);
             if(now-selLoud>2 && (int)(peak*1000)>selRecent) take=1;
             if(pref && now-gSelectedSince>2 && (int)(peak*1000)>=selRecent) take=1;
           }
-          if(take && gSelectedUnit!=(void*)unit){
-            gSelectedUnit=(void*)unit; gSelectedSince=now;
-            sr_hook_log("audio","selected downlink unit %p subtype=%c%c%c%c rate=%d peak=%d/1000",unit,
+          if(take && !(gSelectedUnit==(void*)unit && gSelectedBus==bus)){
+            gSelectedUnit=(void*)unit; gSelectedBus=bus; gSelectedSince=now;
+            sr_hook_log("audio","selected downlink unit %p bus=%u subtype=%c%c%c%c rate=%d peak=%d/1000",unit,bus,
               (char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,rate,(int)(peak*1000));
           }
         }
-        if(gSelectedUnit!=(void*)unit) return st; // never capture/zero non-selected units
+        if(!(gSelectedUnit==(void*)unit && gSelectedBus==bus)) return st; // never capture/zero non-selected
         atomic_store(&gDownPeakMilli,(int)(peak*1000));
         float gain=atomic_load(&gGainMilli)/1000.0f;
         if(peak>0.002f){float want=0.5f/peak; if(want<1)want=1; if(want>12)want=12;
@@ -368,6 +399,87 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
     return st;
 }
 
+
+// Alternative capture paths (defr-only peak=0 in mediaserverd):
+// 1) AudioUnitProcess - classic mediaserverd call-recorder hook.
+// 2) Render/input callbacks - buffer as filled by the source, before
+//    the output unit mixes/zeroes it.
+// Both reuse hook_AudioUnitRender's capture via a synthetic bus:
+// Process=90, callback=50+element. Selection forwards only the loudest.
+static OSStatus (*orig_AudioUnitProcess)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, AudioBufferList *);
+static OSStatus hook_AudioUnitProcess(AudioUnit unit, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 frames, AudioBufferList *ioData){
+    OSStatus st = orig_AudioUnitProcess(unit, flags, ts, frames, ioData);
+    if(st==noErr && ioData && frames){
+        // capture copy without re-rendering: temporarily treat as bus 90
+        // by calling capture path through a shallow re-entry guard:
+        AudioStreamBasicDescription fmt;
+        if(query_format(unit,0,&fmt) && fmt.mSampleRate>0){
+            float src[4096],peak=0; uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
+            SRUnitStat *ust=unit_stat(unit,90,(int)fmt.mSampleRate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
+            if(ust->renders%250==0) sr_hook_log("audio","process unit %p subtype=%c%c%c%c rate=%d renders=%ld peak=%d/1000",
+              unit,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,(int)fmt.mSampleRate,ust->renders,ust->peakMilli);
+            int callRate=((int)fmt.mSampleRate==8000||(int)fmt.mSampleRate==16000||(int)fmt.mSampleRate==24000||(int)fmt.mSampleRate==32000);
+            if(callRate && peak>0.01f && !(gSelectedUnit==(void*)unit && gSelectedBus==90)){
+                long now=(long)time(NULL); int selRecent=0; long selLoud=0;
+                pthread_mutex_lock(&gUnitLock);
+                for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==gSelectedBus){selRecent=gUnits[i].recentPeakMilli;selLoud=gUnits[i].lastLoud;break;}
+                pthread_mutex_unlock(&gUnitLock);
+                if(!gSelectedUnit || (now-selLoud>2 && (int)(peak*1000)>selRecent)){
+                    gSelectedUnit=(void*)unit; gSelectedBus=90; gSelectedSince=now;
+                    sr_hook_log("audio","selected PROCESS unit %p peak=%d/1000",unit,(int)(peak*1000)); }
+            }
+            if(gSelectedUnit==(void*)unit && gSelectedBus==90 && count){
+                float tmp[4096]; uint32_t got=resample_mono(src,count,(int)fmt.mSampleRate,tmp,4096,16000);
+                int16_t pcm[4096]; for(uint32_t i=0;i<got;i++){float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f);}
+                if(got)sr_ring_write(&gDownRing,pcm,got);
+                if(peak>0.002f && atomic_load(&gUplinkSeen)) for(uint32_t i=0;i<ioData->mNumberBuffers;i++)
+                    if(ioData->mBuffers[i].mData)memset(ioData->mBuffers[i].mData,0,ioData->mBuffers[i].mDataByteSize);
+            }
+        }
+    }
+    return st;
+}
+typedef struct { AudioUnit unit; UInt32 element; AURenderCallback proc; void *refCon; int used; } SRCbEntry;
+static SRCbEntry gCbs[64]; static pthread_mutex_t gCbLock = PTHREAD_MUTEX_INITIALIZER;
+static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *ioData){
+    SRCbEntry *e=(SRCbEntry*)refCon;
+    OSStatus st = e->proc ? e->proc(e->refCon, flags, ts, bus, frames, ioData) : noErr;
+    if(st==noErr && ioData && frames && e->unit){
+        AudioStreamBasicDescription fmt;
+        if(query_format(e->unit,e->element,&fmt) && fmt.mSampleRate>0){
+            float src[4096],peak=0; uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
+            UInt32 cbus=50+e->element;
+            SRUnitStat *ust=unit_stat(e->unit,cbus,(int)fmt.mSampleRate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
+            if(ust->renders%250==0) sr_hook_log("audio","callback unit %p elem=%u subtype=%c%c%c%c rate=%d renders=%ld peak=%d/1000",
+              e->unit,e->element,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,(int)fmt.mSampleRate,ust->renders,ust->peakMilli);
+            int callRate=((int)fmt.mSampleRate==8000||(int)fmt.mSampleRate==16000||(int)fmt.mSampleRate==24000||(int)fmt.mSampleRate==32000);
+            if(callRate && peak>0.01f && e->element!=1 && !(gSelectedUnit==(void*)e->unit && gSelectedBus==cbus)){
+                long now=(long)time(NULL); int selRecent=0; long selLoud=0;
+                pthread_mutex_lock(&gUnitLock);
+                for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==gSelectedBus){selRecent=gUnits[i].recentPeakMilli;selLoud=gUnits[i].lastLoud;break;}
+                pthread_mutex_unlock(&gUnitLock);
+                if(!gSelectedUnit || (now-selLoud>2 && (int)(peak*1000)>selRecent)){
+                    gSelectedUnit=(void*)e->unit; gSelectedBus=cbus; gSelectedSince=now;
+                    sr_hook_log("audio","selected CALLBACK unit %p elem=%u peak=%d/1000",e->unit,e->element,(int)(peak*1000)); }
+            }
+            if(gSelectedUnit==(void*)e->unit && gSelectedBus==cbus && count){
+                float tmp[4096]; uint32_t got=resample_mono(src,count,(int)fmt.mSampleRate,tmp,4096,16000);
+                int16_t pcm[4096]; for(uint32_t i=0;i<got;i++){float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f);}
+                if(got)sr_ring_write(&gDownRing,pcm,got);
+                if(peak>0.002f && atomic_load(&gUplinkSeen)) for(uint32_t i=0;i<ioData->mNumberBuffers;i++)
+                    if(ioData->mBuffers[i].mData)memset(ioData->mBuffers[i].mData,0,ioData->mBuffers[i].mDataByteSize);
+            }
+        }
+    }
+    return st;
+}
+static OSStatus (*orig_AudioUnitInitialize)(AudioUnit);
+static OSStatus hook_AudioUnitInitialize(AudioUnit unit){
+    uint32_t styp=unit_subtype(unit);
+    sr_hook_log("audio","AudioUnitInitialize unit %p subtype=%c%c%c%c",unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp);
+    return orig_AudioUnitInitialize(unit);
+}
+
 // Track the stream format sample rate (8 kHz narrowband vs 16/48 kHz).
 static OSStatus (*orig_AudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID,
                                              AudioUnitScope, AudioUnitElement,
@@ -378,25 +490,61 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id
     if (id == kAudioUnitProperty_StreamFormat && data && size >= sizeof(AudioStreamBasicDescription)) {
         const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)data;
         if (asbd->mSampleRate > 0) atomic_store(&gHwRate, (int)asbd->mSampleRate);
+        uint32_t styp=unit_subtype(unit);
+        sr_hook_log("audio","SetFormat unit %p subtype=%c%c%c%c scope=%u elem=%u rate=%d ch=%u bits=%u flags=0x%x",
+          unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,scope,element,(int)asbd->mSampleRate,asbd->mChannelsPerFrame,asbd->mBitsPerChannel,(unsigned)asbd->mFormatFlags);
+    }
+    if ((id == kAudioUnitProperty_SetRenderCallback || id == kAudioOutputUnitProperty_SetInputCallback)
+        && data && size >= sizeof(AURenderCallbackStruct)) {
+        const AURenderCallbackStruct *cb=(const AURenderCallbackStruct*)data;
+        uint32_t styp=unit_subtype(unit);
+        sr_hook_log("audio","SetCallback id=%u unit %p subtype=%c%c%c%c scope=%u elem=%u proc=%p",
+          id,unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,scope,element,(void*)cb->inputProc);
+        if(cb->inputProc && cb->inputProc != sr_cb_wrapper){
+            pthread_mutex_lock(&gCbLock); SRCbEntry *e=NULL;
+            for(int i=0;i<64;i++) if(gCbs[i].used && gCbs[i].unit==unit && gCbs[i].element==element){e=&gCbs[i];break;}
+            if(!e) for(int i=0;i<64;i++) if(!gCbs[i].used){e=&gCbs[i];break;}
+            if(e){ e->used=1; e->unit=unit; e->element=element; e->proc=cb->inputProc; e->refCon=cb->inputProcRefCon; }
+            pthread_mutex_unlock(&gCbLock);
+            if(e){ AURenderCallbackStruct wrap; wrap.inputProc=sr_cb_wrapper; wrap.inputProcRefCon=e;
+              return orig_AudioUnitSetProperty(unit,id,scope,element,&wrap,sizeof(wrap)); }
+        }
     }
     return orig_AudioUnitSetProperty(unit, id, scope, element, data, size);
 }
 
 __attribute__((constructor))
 static void sr_audio_init(void) {
-    if (!sr_proc_is("mediaserverd")) {
-        sr_hook_log("ctor", "not mediaserverd, audio hook idle in this process");
+    gIsPrimary = sr_proc_is("mediaserverd");
+    int isFeeder = sr_proc_is("CommCenter") || sr_proc_is("InCallService") ||
+                   sr_proc_is("MobilePhone") || sr_proc_is("audiomxd") ||
+                   sr_proc_is("callservicesd");
+    if (!gIsPrimary && !isFeeder) {
+        sr_hook_log("ctor", "not mediaserverd/comms, audio hook idle in this process");
         return;
     }
-    sr_ring_init(&gUpRing, 16000);    // 1 s of uplink
-    sr_ring_init(&gDownRing, 32000);  // 2 s of downlink
-    start_audio_server();
+    sr_ring_init(&gUpRing, 16000);
+    sr_ring_init(&gDownRing, 32000);
+    if (gIsPrimary) {
+        start_audio_server();
+        int ffd=bind_tcp(18768);
+        if(ffd>=0){int *arg=(int*)malloc(sizeof(int));*arg=ffd;pthread_t th;
+          if(pthread_create(&th,NULL,feeder_accept_loop,arg)==0)pthread_detach(th);}
+    } else {
+        sr_hook_log("audio","feeder mode in %s",sr_proc_name());
+        pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);
+        pthread_t th2; if(pthread_create(&th2,NULL,feeder_client_loop,NULL)==0)pthread_detach(th2);
+    }
     MSHookFunction((void *)AudioUnitRender, (void *)hook_AudioUnitRender,
                    (void **)&orig_AudioUnitRender);
     MSHookFunction((void *)AudioUnitSetProperty, (void *)hook_AudioUnitSetProperty,
                    (void **)&orig_AudioUnitSetProperty);
     MSHookFunction((void *)AudioUnitGetProperty, (void *)hook_AudioUnitGetProperty,
                    (void **)&orig_AudioUnitGetProperty);
+    MSHookFunction((void *)AudioUnitProcess, (void *)hook_AudioUnitProcess,
+                   (void **)&orig_AudioUnitProcess);
+    MSHookFunction((void *)AudioUnitInitialize, (void *)hook_AudioUnitInitialize,
+                   (void **)&orig_AudioUnitInitialize);
     sr_hook_log("audio", "hooks installed render=%p setprop=%p",
                 (void *)orig_AudioUnitRender, (void *)orig_AudioUnitSetProperty);
     (void)gActive;
