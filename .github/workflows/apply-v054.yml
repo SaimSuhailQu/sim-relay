@@ -1,4 +1,4 @@
-name: Apply iPhone 7 gateway v0.5.4 patch
+name: Apply iPhone 7 gateway v0.5.4 code patch
 
 on:
   push:
@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 jobs:
   apply:
@@ -23,21 +22,11 @@ jobs:
         run: |
           set -euo pipefail
           cat .github/v054a.b64 .github/v054b.b64 | base64 -d | gzip -dc > /tmp/v054.patch
-          echo "d148810106ffffe10cf96203aac12a816649a805a3f38c3845ea2254838329e2  /tmp/v054.patch" | sha256sum -c -
+          echo "1ad2e0f21eea280235131f3b869fb9a6e1007cff710b972b0cdc06904454d063  /tmp/v054.patch" | sha256sum -c -
           git apply --unidiff-zero --whitespace=nowarn /tmp/v054.patch
-          git rm -q .github/v054a.b64 .github/v054b.b64 .github/workflows/apply-v054.yml
+          git rm -q .github/v054a.b64 .github/v054b.b64
           git config user.name "simrelay-ci"
           git config user.email "ci@simrelay.local"
           git add -A
           git commit -m "v0.5.4/deb0.6.4/bridge0.3.6: keep pairing secret across installs, fix blank bridge status, notify stale pairing, verify call twice"
           git push origin HEAD:main
-      - name: Start builds
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: SaimSuhailQu/sim-relay
-        run: |
-          set -e
-          for id in $(gh run list --workflow iphone7-gateway-app.yml --status queued --json databaseId --jq '.[].databaseId'); do gh run cancel "$id" || true; done
-          for id in $(gh run list --workflow iphone7-tweak.yml --status queued --json databaseId --jq '.[].databaseId'); do gh run cancel "$id" || true; done
-          gh workflow run iphone7-gateway-app.yml --ref main
-          gh workflow run iphone7-tweak.yml --ref main
