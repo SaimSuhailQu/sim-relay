@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.7"
+GW_VERSION = "0.3.8"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -924,15 +924,28 @@ class Bridge:
                 self.call["ownerId"] = sess.device_id
             if not self.ctrl.send_json({"cmd": "answer"}):
                 self._send_sess(sess, {"type": "error", "message": "iPhone 7 call service is not ready yet - tap Repair in SIM Relay GW."})
-        elif t == "reject":
-            self.ctrl.send_json({"cmd": "reject"})
-            self.broadcast_call_state("ended", self.call.get("number", ""), "", "")
-        elif t == "hangup":
-            self.ctrl.send_json({"cmd": "hangup"})
-            with self.lock:
-                self.call.update(state="idle", ownerId="", uuid="")
-            self.broadcast_call_state("ended", self.call.get("number", ""), "", "")
-            self.broadcast_status()
+        elif t in ("hangup", "reject"):
+            # v0.3.8: do not declare ended until hook confirms; keep
+            # re-sending hangup while tweak still reports a live call
+            # (XS hangup did not cut iPhone 7, device-proven).
+            self.hangup_pending_until = time.time() + 12
+            self.ctrl.send_json({"cmd": t})
+            log("%s sent to tweak, awaiting ended confirmation" % t)
+            def _retry():
+                for delay in (1.5, 3.0, 5.0):
+                    time.sleep(delay)
+                    if time.time() > getattr(self, "hangup_pending_until", 0):
+                        return
+                    log("hangup retry (no ended confirmation yet)")
+                    self.ctrl.send_json({"cmd": "hangup"})
+                if time.time() <= getattr(self, "hangup_pending_until", 0):
+                    self.hangup_pending_until = 0
+                    with self.lock:
+                        number = self.call.get("number", "")
+                        self.call.update(state="idle", ownerId="", uuid="")
+                    self.broadcast_call_state("ended", number, "", "")
+                    self.broadcast_status()
+            threading.Thread(target=_retry, daemon=True).start()
         elif t == "dtmf":
             d = (o.get("digit") or "")[:1]
             if d:
@@ -1044,7 +1057,8 @@ class Bridge:
         if ev == "dial_verify":
             log("dial_verify status=%s number=%s" % (o.get("status"), o.get("number","")))
             st = STATE_FOR_STATUS.get(o.get("status"))
-            if st in ("dialing", "ringing", "active", "holding"):
+            if st in ("dialing", "ringing", "active", "holding") and \
+                    time.time() >= getattr(self, "hangup_pending_until", 0):
                 with self.lock:
                     self.call["state"] = st
                     if o.get("number"):
@@ -1060,8 +1074,17 @@ class Bridge:
             return
         status = o.get("status")
         state = STATE_FOR_STATUS.get(status)
+        if status == 0:
+            state = "ended"  # call gone: was ignored, XS never saw ended
         if state is None:
             return
+        if state in ("dialing", "active", "holding", "ringing") and \
+                time.time() < getattr(self, "hangup_pending_until", 0):
+            log("hangup pending: suppressing re-adopt %s, re-sending hangup" % state)
+            self.ctrl.send_json({"cmd": "hangup"})
+            return
+        if state in ("ended", "missed"):
+            self.hangup_pending_until = 0
         number = o.get("number") or self.call.get("number") or ""
         name = o.get("name") or ""
         uuid = o.get("uuid") or ""

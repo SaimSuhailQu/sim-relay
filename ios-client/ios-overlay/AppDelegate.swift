@@ -30,6 +30,8 @@ import LocalAuthentication
   private var scheduledFrames = 0 // playback backlog, for jitter control
   private var droppedFrames = 0 // jitter-cap drops (quality counter)
   private var observersRegistered = false
+  private var micTapInstalled = false
+  private var micFrames = 0
   private var privacyBlur: UIVisualEffectView?
 
   override func application(_ application: UIApplication,
@@ -203,10 +205,12 @@ import LocalAuthentication
       try session.setActive(true)
       try? session.overrideOutputAudioPort(speakerRoute ? .speaker : .none)
     } catch { return "session failed: \(error.localizedDescription)" }
-    if engine.isRunning && !force { player.play(); return "already running" }
+    if engine.isRunning && !force && micTapInstalled { player.play(); return "already running micFrames=\(micFrames)" }
+    // v1.6.17: engine running but tap removed (keepalive/interruption)
+    // = downlink plays, mic dead up=0 (device-proven). Rebuild below.
     if engine.isRunning {
       // Rebuild at telecom ACTIVE (v1.6.3): drop ringing-era tap/route.
-      engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
+      engine.inputNode.removeTap(onBus: 0); micTapInstalled = false; player.stop(); engine.stop()
       scheduledFrames = 0
     }
     engine = AVAudioEngine(); player = AVAudioPlayerNode(); scheduledFrames = 0
@@ -219,7 +223,8 @@ import LocalAuthentication
           let converter = AVAudioConverter(from: inFormat, to: format) else {
       return "mic format unavailable (rate=\(inFormat.sampleRate) ch=\(inFormat.channelCount))"
     }
-    input.removeTap(onBus: 0)
+    input.removeTap(onBus: 0); micTapInstalled = false; micFrames = 0
+    if session.recordPermission == .undetermined { session.requestRecordPermission { _ in } }
     input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
       guard let self = self, let format = self.format else { return }
       // Convert ALL of the input: output capacity scaled by rate ratio,
@@ -238,15 +243,17 @@ import LocalAuthentication
         first = false
         if error == nil, let ch = out.int16ChannelData, out.frameLength > 0 {
           let data = Data(bytes: ch[0], count: Int(out.frameLength) * 2)
+          self.micFrames += 1
           DispatchQueue.main.async { self.audioSink?(FlutterStandardTypedData(bytes: data)) }
         }
         if status != .haveData || out.frameLength == 0 { break }
       }
     }
-    do { try engine.start() } catch { return "engine failed: \(error.localizedDescription)" }
+    micTapInstalled = true
+    do { try engine.start() } catch { micTapInstalled = false; return "engine failed: \(error.localizedDescription)" }
     player.play()
     let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
-    return "running in=\(Int(inFormat.sampleRate))Hz route=[\(route)] category=\(session.category.rawValue) mode=\(session.mode.rawValue) dropped=\(droppedFrames)"
+    return "running in=\(Int(inFormat.sampleRate))Hz route=[\(route)] micPerm=\(session.recordPermission.rawValue) tap=\(micTapInstalled) category=\(session.category.rawValue) mode=\(session.mode.rawValue) dropped=\(droppedFrames)"
   }
 
   // Background keepalive: silent looping playback keeps the app (and its
@@ -262,7 +269,7 @@ import LocalAuthentication
     // keepalive to force the category back to .playback (no mic input,
     // no orange mic indicator). Background audio survival needs only
     // playback — record is not required.
-    engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
+    engine.inputNode.removeTap(onBus: 0); micTapInstalled = false; player.stop(); engine.stop()
     if keepaliveEngine?.isRunning == true,
        AVAudioSession.sharedInstance().category == .playback {
       return "already running (playback-only, mic off)"
@@ -295,7 +302,7 @@ import LocalAuthentication
   }
   private func stopAudio() {
     callAudioActive = false
-    engine.inputNode.removeTap(onBus: 0); player.stop(); engine.stop()
+    engine.inputNode.removeTap(onBus: 0); micTapInstalled = false; player.stop(); engine.stop()
     scheduledFrames = 0
     // Hand the session back to keepalive instead of deactivating it:
     // setActive(false) here used to kill background survival after

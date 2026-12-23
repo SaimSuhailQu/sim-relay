@@ -493,34 +493,62 @@ static void sr_handle_command(NSString *line) {
     } else if ([cmd isEqualToString:@"answer"] || [cmd isEqualToString:@"reject"] || [cmd isEqualToString:@"hangup"]) {
         NSString *action = cmd;
         dispatch_async(dispatch_get_main_queue(), ^{
-            id call = nil;
-            for (id c in sr_all_calls()) if (!sr_call_bool(c, @"isEnded")) { call = c; break; }
-            if (!call) { @try { call = [sr_call_center() valueForKey:@"currentCall"]; } @catch (NSException *e) {} }
+            // v0.5.6: TUCall disconnect alone did not cut the call
+            // (device-proven). Try TUCallCenter-level selectors with
+            // each call, then call-level, for EVERY non-ended call;
+            // verify state and retry at 1.5s/4s until no live call.
             NSMutableString *detail = [NSMutableString string];
-            BOOL ok = NO;
-            if (!call) [detail appendFormat:@"no current call (calls=%lu); ", (unsigned long)sr_all_calls().count];
-            else {
-                NSArray *sels = [action isEqualToString:@"answer"]
-                    ? @[@"answer", @"_answer", @"answerWithCompletion:", @"accept"]
-                    : @[@"disconnect", @"decline", @"disconnectWithReason:", @"end", @"hangUp"];
-                for (NSString *name in sels) {
-                    SEL sel = NSSelectorFromString(name);
-                    if (![call respondsToSelector:sel]) { [detail appendFormat:@"%@ missing; ", name]; continue; }
-                    NSMethodSignature *sig = [call methodSignatureForSelector:sel];
-                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                    inv.target = call; inv.selector = sel;
-                    if (sig.numberOfArguments > 2) {
-                        if ([name hasSuffix:@"Reason:"]) { NSInteger r = [action isEqualToString:@"reject"] ? 2 : 1; [inv setArgument:&r atIndex:2]; }
-                        else { void (^cb)(void) = ^{}; [inv setArgument:&cb atIndex:2]; }
-                    }
-                    @try { [inv invoke]; ok = YES; [detail appendFormat:@"%@ invoked; ", name]; }
-                    @catch (NSException *e) { [detail appendFormat:@"%@ threw %@; ", name, e.name]; }
-                    if (ok) break;
+            BOOL (^tryInvoke)(id, NSString *, id) = ^BOOL(id target, NSString *name, id arg) {
+                SEL sel = NSSelectorFromString(name);
+                if (!target || ![target respondsToSelector:sel]) { [detail appendFormat:@"%@ missing; ", name]; return NO; }
+                NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                inv.target = target; inv.selector = sel;
+                if (sig.numberOfArguments > 2) {
+                    if ([name hasSuffix:@"Reason:"]) { NSInteger r = [action isEqualToString:@"reject"] ? 2 : 1; [inv setArgument:&r atIndex:2]; }
+                    else if (arg) [inv setArgument:&arg atIndex:2];
+                    else { void (^cb)(void) = ^{}; [inv setArgument:&cb atIndex:2]; }
                 }
-            }
+                @try { [inv invoke]; [detail appendFormat:@"%@ invoked; ", name]; return YES; }
+                @catch (NSException *e) { [detail appendFormat:@"%@ threw %@; ", name, e.name]; return NO; }
+            };
+            BOOL (^attempt)(void) = ^BOOL(void) {
+                id center = sr_call_center();
+                NSMutableArray *calls = [NSMutableArray array];
+                for (id c in sr_all_calls()) if (!sr_call_bool(c, @"isEnded")) [calls addObject:c];
+                if (!calls.count) { id cur=nil; @try{cur=[center valueForKey:@"currentCall"];}@catch(NSException *e){} if (cur) [calls addObject:cur]; }
+                [detail appendFormat:@"calls=%lu; ", (unsigned long)calls.count];
+                BOOL any = NO;
+                NSArray *centerSels = [action isEqualToString:@"answer"]
+                    ? @[@"answerCall:", @"acceptCall:", @"answerCurrentCall"]
+                    : @[@"disconnectCall:", @"endCall:", @"hangUpCall:", @"declineCall:", @"rejectCall:", @"disconnectCurrentCall", @"disconnectAllCalls", @"endCurrentCall"];
+                NSArray *callSels = [action isEqualToString:@"answer"]
+                    ? @[@"answer", @"_answer", @"answerWithCompletion:", @"accept"]
+                    : @[@"disconnect", @"decline", @"disconnectWithReason:", @"end", @"hangUp", @"disconnectWithCompletion:", @"endWithCompletion:"];
+                for (id call in calls) {
+                    for (NSString *n in centerSels) if (tryInvoke(center, n, call)) { any = YES; break; }
+                    for (NSString *n in callSels) if (tryInvoke(call, n, nil)) { any = YES; break; }
+                }
+                if (!calls.count) for (NSString *n in centerSels) if (tryInvoke(center, n, nil)) { any = YES; break; }
+                return any;
+            };
+            BOOL ok = attempt();
             sr_hook_log("call", "%s ok=%d %s", action.UTF8String, ok, detail.UTF8String);
             sr_emit_event(@{@"event": @"action_ack", @"action": action, @"ok": @(ok), @"detail": detail});
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,1*NSEC_PER_SEC),dispatch_get_main_queue(),^{ sr_send_status_now(@"action verify"); });
+            for (NSNumber *delay in @[@1.5, @4.0]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay.doubleValue*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+                    id cur=nil; @try{cur=[sr_call_center() valueForKey:@"currentCall"];}@catch(NSException *e){}
+                    int st = sr_status_of(cur);
+                    sr_hook_log("call", "%s verify %.1fs status=%d", action.UTF8String, delay.doubleValue, st);
+                    if (![action isEqualToString:@"answer"] && st != 0 && st != 6 && st != 7) {
+                        [detail setString:@""];
+                        BOOL ok2 = attempt();
+                        sr_hook_log("call", "%s retry ok=%d %s", action.UTF8String, ok2, detail.UTF8String);
+                        sr_emit_event(@{@"event": @"action_ack", @"action": action, @"ok": @(ok2), @"detail": [@"retry: " stringByAppendingString:detail]});
+                    }
+                    sr_send_status_now(@"action verify");
+                });
+            }
         });
     } else if ([cmd isEqualToString:@"dtmf"]) {
         NSString *digit = [o[@"digit"] description] ?: @"";

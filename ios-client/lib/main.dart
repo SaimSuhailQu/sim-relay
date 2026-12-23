@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.16';
+const appVersion = '1.6.17';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -980,6 +980,7 @@ class Relay {
     } catch (e) { diag('Call audio start failed: $e'); }
     _audioSub ??= audioEvents.receiveBroadcastStream().listen((data) {
       // Mic uplink only while the call is actually active and ours.
+      if (data is Uint8List && audioTxFrames == 0) diag('First mic frame state=$callState owner=$isCallOwner muted=$muted');
       if (data is Uint8List && isCallOwner && !muted &&
           callState != 'holding' && (callState == 'active' || callState == 'dialing' || answering)) {
         audioTxFrames++;
