@@ -395,7 +395,7 @@ static NSString *sr_device_status_json(void) {
         id prov = nil;
         @try { prov = [ni valueForKey:@"serviceSubscriberCellularProviders"]; } @catch (NSException *e) {}
         id car = nil;
-        if ([prov isKindOfClass:[NSDictionary class]]) car = [prov.allValues firstObject];
+        if ([prov isKindOfClass:[NSDictionary class]]) car = [[(NSDictionary *)prov allValues] firstObject];
         if (!car) @try { car = [ni valueForKey:@"subscriberCellularProvider"]; } @catch (NSException *e) {}
         @try { id c=[car valueForKey:@"carrierName"]; if ([c isKindOfClass:[NSString class]]) carrier=c; } @catch (NSException *e) {}
     } @catch (NSException *e) {}
