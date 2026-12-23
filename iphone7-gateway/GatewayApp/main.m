@@ -53,9 +53,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.9/com.simrelay.iphone7gateway_0.6.9_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.10/com.simrelay.iphone7gateway_0.7.0_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.5.9";
+static NSString *const kAppVersion = @"0.5.10";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -938,6 +938,11 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         [self button:@"Relay Audio ON" action:@selector(bypassOffTapped) accent:NO],
     ]]];
     [actions addArrangedSubview:[self buttonRow:@[
+        [self button:@"Diag ON" action:@selector(diagOnTapped) accent:NO],
+        [self button:@"Diag OFF" action:@selector(diagOffTapped) accent:NO],
+        [self button:@"Diag Tone" action:@selector(diagToneTapped) accent:NO],
+    ]]];
+    [actions addArrangedSubview:[self buttonRow:@[
         [self button:@"Start Bridge" action:@selector(startTapped) accent:NO],
         [self button:@"Stop Bridge" action:@selector(stopTapped) accent:NO],
     ]]];
@@ -1060,7 +1065,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.9)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.10)");
     [self setBusy:NO text:@"Ready. Checking helper, auto-reviving if needed..."];
     // Auto-revive helper once per launch, background, guarded timeouts.
     // Route: sudo NOPASSWD exact revive script (deb-installed), then
@@ -1280,7 +1285,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.9/SimRelayGateway-0.5.9.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.10/SimRelayGateway-0.5.10.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1368,6 +1373,15 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         return r[@"output"] ?: @"Relay audio ON.";
     }];
 }
+- (void)diagCmd:(NSString *)cmd title:(NSString *)title {
+    [self performAction:title refreshAfter:NO work:^NSString *{
+        NSDictionary *r = SRHelperRequest(@{@"cmd": cmd}, 10);
+        return r[@"output"] ?: title;
+    }];
+}
+- (void)diagOnTapped { [self diagCmd:@"diag_on" title:@"Diag ON"]; }
+- (void)diagOffTapped { [self diagCmd:@"diag_off" title:@"Diag OFF"]; }
+- (void)diagToneTapped { [self diagCmd:@"diag_tone_on" title:@"Diag Tone ON"]; }
 - (void)testToneTapped {
     [self performAction:@"Send Tone to XS" refreshAfter:NO work:^NSString *{
         NSDictionary *r = SRHelperRequest(@{@"cmd": @"test_tone"}, 10);
@@ -1826,7 +1840,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.9");
+    SRBreadcrumb(@"main start v0.5.10");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

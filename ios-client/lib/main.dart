@@ -1078,7 +1078,7 @@ class Relay {
         bd.setInt16(i, v, Endian.little);
       }
     }
-    audioChannel.invokeMethod('play', out).then((peak) { if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames'); }).catchError((_) => null);
+    audioChannel.invokeMethod('play', out).then((peak) { if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames frameBytes=${frame.length} path=$activePath rtt=${rttMs ?? '-'}ms jitter=${jitterMs.toStringAsFixed(0)}ms state=$callState'); }).catchError((_) => null);
   }
 }
 

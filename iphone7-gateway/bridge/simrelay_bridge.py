@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.11"
+GW_VERSION = "0.3.12"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -931,7 +931,7 @@ class Bridge:
             with self.lock:
                 self.call.update(state="dialing", number=number, name="",
                                  ownerId=sess.device_id, uuid="")
-            log("dial attempt number=%s owner=%s" % (number, sess.device_id))
+            log("dial attempt number=%s owner=%s t0=%.3f" % (number, sess.device_id, self.dial_started_at))
             if self.ctrl.send_json({"cmd": "dial", "number": number}):
                 log("dial sent to tweak number=%s" % number)
                 self.broadcast_call_state("dialing", number, "", sess.device_id)
@@ -1076,8 +1076,9 @@ class Bridge:
             log("tweak pong: %s" % o.get("detail", ""))
             return
         if ev == "dial_ack":
-            log("dial_ack ok=%s number=%s detail=%s" % (
-                o.get("ok"), o.get("number", ""), o.get("detail", "")))
+            log("dial_ack ok=%s number=%s detail=%s +%.2fs" % (
+                o.get("ok"), o.get("number", ""), o.get("detail", ""),
+                time.time() - self.dial_started_at if self.dial_started_at else -1))
             if not o.get("ok"):
                 with self.lock:
                     self.call.update(state="idle", ownerId="", uuid="")
@@ -1152,7 +1153,8 @@ class Bridge:
             else:
                 self.call.update(state=state, number=number, name=name,
                                  ownerId=owner, uuid=uuid)
-        log("call_status %s -> %s (%s)" % (prev, state, number))
+        log("call_status %s -> %s (%s) +%.2fs" % (prev, state, number,
+            time.time() - self.dial_started_at if self.dial_started_at else -1))
         self.broadcast_call_state(state, number, name, owner)
         self.broadcast_status()
 
@@ -1256,6 +1258,11 @@ class Bridge:
             return
         if not active:
             return
+        if len(frame) != FRAME_BYTES:
+            log("DIAG downlink frame bytes=%d (want 640)" % len(frame))
+        if self.audio_down == 0:
+            log("first downlink frame +%.2fs bytes=%d" % (
+                time.time() - self.dial_started_at if self.dial_started_at else -1, len(frame)))
         self.audio_down += 1
         if self.audio_down % 250 == 0:
             import struct as _st; _s=_st.unpack("<%dh"%(len(frame)//2),frame); log("audio downlink forwarded=%d uplink=%d peak=%d owner=%s" % (self.audio_down, self.audio_up, max((abs(x) for x in _s),default=0), owner))

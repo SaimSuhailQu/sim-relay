@@ -125,6 +125,46 @@ static int sr_relay_active(void){
   return active;
 }
 static int sr_uplink_fresh(void){ return sr_now_ms()-atomic_load(&gLastUplinkMs)<2000; }
+// DIAG MODE (branch audio-diag plan, 2026-12-23): /var/jb/tmp/simrelay_diag
+// disables zero+inject (capture/forward only, local call untouched),
+// dumps per-unit/bus/hook raw+format, disables IO-callback capture.
+// /var/jb/tmp/simrelay_diag_tone injects a clean 880Hz tone into the
+// uplink instead of XS mic: caller hears clean tone = inject format/rate
+// OK, fault is XS PCM/framing; tone bzumm = inject format/rate fault.
+static _Atomic int gDiag = 0; static _Atomic int gDiagTone = 0;
+static _Atomic long gDiagCheckedMs = 0;
+static int sr_diag(void){
+  long now=sr_now_ms();
+  if(now-atomic_load(&gDiagCheckedMs)<500) return atomic_load(&gDiag);
+  atomic_store(&gDiagCheckedMs,now);
+  struct stat st;
+  int d=(stat("/var/jb/tmp/simrelay_diag",&st)==0);
+  int t=(stat("/var/jb/tmp/simrelay_diag_tone",&st)==0);
+  if(d!=atomic_load(&gDiag)||t!=atomic_load(&gDiagTone))
+    sr_hook_log("audio","DIAG mode %s tone-inject %s (%s)",d?"ON zero/inject OFF, dump on, no IO callback":"OFF",t?"ON 880Hz":"OFF",sr_proc_name());
+  atomic_store(&gDiag,d); atomic_store(&gDiagTone,t);
+  return d;
+}
+static void sr_diag_dump(const char *hook,AudioUnit unit,UInt32 bus,UInt32 frames,AudioBufferList *io,const AudioStreamBasicDescription *f,float monoPeak){
+  if(!sr_diag()) return;
+  static _Atomic long counter=0; if(atomic_fetch_add(&counter,1)%50) return;
+  uint32_t styp=unit_subtype(unit);
+  float rawF=0; int rawI=0;
+  if(io->mNumberBuffers && io->mBuffers[0].mData){
+    float *fp=(float*)io->mBuffers[0].mData; int16_t *ip=(int16_t*)io->mBuffers[0].mData;
+    uint32_t nf=io->mBuffers[0].mDataByteSize/4; if(nf>512)nf=512;
+    for(uint32_t i=0;i<nf;i++){float a=fabsf(fp[i]); if(a>rawF&&a<10)rawF=a;}
+    uint32_t ni=io->mBuffers[0].mDataByteSize/2; if(ni>512)ni=512;
+    for(uint32_t i=0;i<ni;i++){int a=abs(ip[i]); if(a>rawI)rawI=a;}
+  }
+  sr_hook_log("diag","%s unit=%p subtype=%c%c%c%c bus=%u frames=%u bufs=%u bytes0=%u stride=%u rate=%d ch=%u bits=%u flags=0x%x monoPeak=%d/1000 rawFloatPeak=%d/1000 rawInt16Peak=%d selected=%d proc=%s",
+    hook,unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,bus,frames,
+    io->mNumberBuffers,io->mNumberBuffers?io->mBuffers[0].mDataByteSize:0,
+    (frames&&io->mNumberBuffers)?io->mBuffers[0].mDataByteSize/frames:0,
+    (int)f->mSampleRate,f->mChannelsPerFrame,f->mBitsPerChannel,(unsigned)f->mFormatFlags,
+    (int)(monoPeak*1000),(int)(rawF*1000),rawI,
+    (gSelectedUnit==(void*)unit&&gSelectedBus==bus)?1:0,sr_proc_name());
+}
 static void sr_down_write(const int16_t *pcm,uint32_t n){ pthread_mutex_lock(&gDownLock); sr_ring_write(&gDownRing,pcm,n); pthread_mutex_unlock(&gDownLock); }
 static void sr_up_write(const int16_t *pcm,uint32_t n){ pthread_mutex_lock(&gUpLock); sr_ring_write(&gUpRing,pcm,n); pthread_mutex_unlock(&gUpLock); }
 static _Atomic int gFeederFd = -1;    // primary: connected feeder process
@@ -269,6 +309,7 @@ static void *feeder_reader_primary(void *arg){ int fd=(int)(intptr_t)arg; uint8_
     int16_t *pcm=(int16_t*)buf; int peak=0; for(int i=0;i<FRAME_SAMPLES;i++){int a=abs(pcm[i]); if(a>peak)peak=a;}
     long now=sr_now_ms(); int active=atomic_load(&gFeederActiveFd);
     if(peak>50){ // loud: claim unless another feeder was loud <5s ago
+      if(sr_diag() && active>=0 && active!=fd) continue; // diag: ONE feeder, sticky
       if(active>=0 && active!=fd && now-atomic_load(&gFeederLoudMs)<5000) continue;
       if(active!=fd){ atomic_store(&gFeederActiveFd,fd); sr_hook_log("audio","feeder active fd=%d peak=%d",fd,peak); }
       atomic_store(&gFeederLoudMs,now); atomic_store(&gLastLoudMs,now);
@@ -499,7 +540,7 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
     for(uint32_t i=0;i<got;i++){ float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f); }
     if(got) sr_down_write(pcm,got);
   }
-  if(io && sr_uplink_fresh() && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<2000))
+  if(io && !sr_diag() && sr_uplink_fresh() && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<2000))
     sr_zero_buffers(io);
   return feederLoud?0:1;
 }
@@ -534,6 +575,8 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
     int rate=(int)fmt.mSampleRate; if(rate<=0)rate=16000;
     if(bus==0){atomic_store(&gFmtRate,rate);atomic_store(&gFmtChannels,fmt.mChannelsPerFrame);
       atomic_store(&gFmtBits,fmt.mBitsPerChannel);atomic_store(&gFmtFlags,(int)fmt.mFormatFlags);}
+    if(sr_diag()){ float dpk=0; float dtmp[256]; buffer_to_mono(ioData,frames<256?frames:256,&fmt,dtmp,256,&dpk);
+      sr_diag_dump("render",unit,bus,frames,ioData,&fmt,dpk); }
     if (bus != 1) {
         float src[4096], peak=0;
         uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
@@ -550,12 +593,20 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
           // Final output unit: zero post-render once capture elsewhere
           // is proven loud -> voice only on XS, silent on iPhone 7.
           // (Never zero inner units: that caused peak=0 before.)
-          if(isFinal && bus==0 && sr_uplink_fresh() &&
+          if(isFinal && bus==0 && !sr_diag() && sr_uplink_fresh() &&
              sr_now_ms()-atomic_load(&gLastLoudMs)<2000) sr_zero_buffers(ioData);
           return st;
         }
         sr_capture_forward(unit,bus,src,count,rate,peak,ioData);
     } else if (bus == 1) {
+        if(sr_diag() && atomic_load(&gDiagTone)){
+          // Tone injection test: clean 880Hz at the unit's own rate.
+          static double phase=0; float tone[4096]; uint32_t tn=frames<4096?frames:4096;
+          for(uint32_t i=0;i<tn;i++){ tone[i]=0.3f*sinf((float)phase); phase+=2*M_PI*880.0/rate; if(phase>2*M_PI)phase-=2*M_PI; }
+          mono_to_buffer(ioData,frames,&fmt,tone,tn);
+          return st;
+        }
+        if(sr_diag()) return st; // diag: no inject, local mic untouched
         if(!sr_uplink_fresh())return st; // no fresh XS mic frames: local mic untouched
         // Inject only into selected call unit (same vpio/rioc), never all bus-1.
         uint32_t styp=unit_subtype(unit); if(gSelectedUnit && gSelectedUnit!=(void*)unit && styp!='vpio' && styp!='rioc'){
@@ -595,6 +646,7 @@ static OSStatus hook_AudioUnitProcess(AudioUnit unit, AudioUnitRenderActionFlags
         AudioStreamBasicDescription fmt;
         if(query_format(unit,0,&fmt) && fmt.mSampleRate>0){
             float src[4096],peak=0; uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
+            sr_diag_dump("process",unit,90,frames,ioData,&fmt,peak);
             SRUnitStat *ust=unit_stat(unit,90,(int)fmt.mSampleRate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
             if(ust->renders%250==0) sr_hook_log("audio","process unit %p subtype=%c%c%c%c rate=%d renders=%ld peak=%d/1000",
               unit,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,(int)fmt.mSampleRate,ust->renders,ust->peakMilli);
@@ -609,7 +661,7 @@ static SRCbEntry gCbs[64]; static pthread_mutex_t gCbLock = PTHREAD_MUTEX_INITIA
 static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *ioData){
     SRCbEntry *e=(SRCbEntry*)refCon;
     OSStatus st = e->proc ? e->proc(e->refCon, flags, ts, bus, frames, ioData) : noErr;
-    if(st==noErr && ioData && frames && e->unit && sr_relay_active()){
+    if(st==noErr && ioData && frames && e->unit && sr_relay_active() && !sr_diag()){ // diag: no IO callback capture
         AudioStreamBasicDescription fmt;
         if(query_format(e->unit,e->element,&fmt) && fmt.mSampleRate>0){
             float src[4096],peak=0; uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
@@ -650,7 +702,7 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id
         uint32_t styp=unit_subtype(unit);
         sr_hook_log("audio","SetCallback id=%u unit %p subtype=%c%c%c%c scope=%u elem=%u proc=%p",
           id,unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,scope,element,(void*)cb->inputProc);
-        if(cb->inputProc && (void*)cb->inputProc != (void*)sr_cb_wrapper){
+        if(cb->inputProc && !sr_diag() && (void*)cb->inputProc != (void*)sr_cb_wrapper){
             pthread_mutex_lock(&gCbLock); SRCbEntry *e=NULL;
             for(int i=0;i<64;i++) if(gCbs[i].used && gCbs[i].unit==unit && gCbs[i].element==element){e=&gCbs[i];break;}
             if(!e) for(int i=0;i<64;i++) if(!gCbs[i].used){e=&gCbs[i];break;}

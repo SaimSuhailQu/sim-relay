@@ -87,7 +87,7 @@ static NSDictionary *handle(NSDictionary *req) {
     NSString *cmd = req[@"cmd"];
     int ex = 0; NSString *out = @""; BOOL ok = YES;
     if ([cmd isEqualToString:@"ping"]) {
-        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,ensure_all,install_repair,rotate_secret,userspace_reboot,bypass_on,bypass_off", getuid(), getpid()];
+        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,ensure_all,install_repair,rotate_secret,userspace_reboot,bypass_on,bypass_off,diag_on,diag_off,diag_tone_on,diag_tone_off", getuid(), getpid()];
     } else if ([cmd isEqualToString:@"config"]) {
         NSDictionary *c = readConfig();
         return @{@"ok": @(c != nil), @"output": c ? @"config read by helper" :
@@ -167,6 +167,17 @@ static NSDictionary *handle(NSDictionary *req) {
     } else if ([cmd isEqualToString:@"bypass_off"]) {
         unlink("/var/jb/tmp/simrelay_bypass");
         out = @"Relay audio ON: XS calls capture/inject again. Normal calls on this iPhone 7 stay untouched (bypass is automatic when XS does not own the call).";
+    } else if ([cmd isEqualToString:@"diag_on"] || [cmd isEqualToString:@"diag_off"] ||
+               [cmd isEqualToString:@"diag_tone_on"] || [cmd isEqualToString:@"diag_tone_off"]) {
+        BOOL tone = [cmd hasPrefix:@"diag_tone"];
+        BOOL on = [cmd hasSuffix:@"_on"];
+        NSString *path = tone ? @"/var/jb/tmp/simrelay_diag_tone" : @"/var/jb/tmp/simrelay_diag";
+        if (on) { [@"1" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; chmod(path.UTF8String, 0666); }
+        else unlink(path.UTF8String);
+        out = tone ? (on ? @"Diag tone ON: caller hears clean 880Hz instead of XS mic (needs Diag ON + relay call). Clean tone = inject OK."
+                         : @"Diag tone OFF.")
+                   : (on ? @"Diag ON: zero/inject OFF, per-unit dump in hook log, no IO callback, one feeder. Local iPhone 7 call untouched."
+                         : @"Diag OFF: normal relay zero/inject restored.");
     } else if ([cmd isEqualToString:@"rotate_secret"]) {
         // Pairing secret leaked in an old log: mint a new one, restart bridge.
         out = runShell(@"/var/jb/usr/bin/python3 -c \"import json,secrets; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)); c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('pairing secret rotated - re-pair XS with new QR/payload')\" 2>&1; "
