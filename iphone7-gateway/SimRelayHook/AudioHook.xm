@@ -500,13 +500,13 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id
         uint32_t styp=unit_subtype(unit);
         sr_hook_log("audio","SetCallback id=%u unit %p subtype=%c%c%c%c scope=%u elem=%u proc=%p",
           id,unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,scope,element,(void*)cb->inputProc);
-        if(cb->inputProc && cb->inputProc != sr_cb_wrapper){
+        if(cb->inputProc && (void*)cb->inputProc != (void*)sr_cb_wrapper){
             pthread_mutex_lock(&gCbLock); SRCbEntry *e=NULL;
             for(int i=0;i<64;i++) if(gCbs[i].used && gCbs[i].unit==unit && gCbs[i].element==element){e=&gCbs[i];break;}
             if(!e) for(int i=0;i<64;i++) if(!gCbs[i].used){e=&gCbs[i];break;}
             if(e){ e->used=1; e->unit=unit; e->element=element; e->proc=cb->inputProc; e->refCon=cb->inputProcRefCon; }
             pthread_mutex_unlock(&gCbLock);
-            if(e){ AURenderCallbackStruct wrap; wrap.inputProc=sr_cb_wrapper; wrap.inputProcRefCon=e;
+            if(e){ AURenderCallbackStruct wrap; wrap.inputProc=(AURenderCallback)sr_cb_wrapper; wrap.inputProcRefCon=e;
               return orig_AudioUnitSetProperty(unit,id,scope,element,&wrap,sizeof(wrap)); }
         }
     }
