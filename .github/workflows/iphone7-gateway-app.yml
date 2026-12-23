@@ -71,7 +71,7 @@ jobs:
           cp ../bridge/simrelay_bridge.py layout/usr/local/bin/simrelay_bridge.py
           cp ../bridge/com.simrelay.bridge.plist layout/Library/LaunchDaemons/com.simrelay.bridge.plist
           chmod 755 layout/usr/local/bin/simrelay_bridge.py
-          grep -q 'GW_VERSION = "0.3.12"' layout/usr/local/bin/simrelay_bridge.py
+          grep -q 'GW_VERSION = "0.3.13"' layout/usr/local/bin/simrelay_bridge.py
           if grep -q 'QR payload:' layout/usr/local/bin/simrelay_bridge.py; then echo "::error::bridge logs QR/secret"; exit 1; fi
           gmake clean package FINALPACKAGE=1 2>&1 | tee "$RUNNER_TEMP/deb-build.log"
           ls -l packages

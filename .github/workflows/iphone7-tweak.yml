@@ -58,7 +58,7 @@ jobs:
           mkdir -p layout/usr/local/bin
           cp ../bridge/simrelay_bridge.py layout/usr/local/bin/simrelay_bridge.py
           chmod 755 layout/usr/local/bin/simrelay_bridge.py
-          grep -q 'GW_VERSION = "0.3.12"' layout/usr/local/bin/simrelay_bridge.py
+          grep -q 'GW_VERSION = "0.3.13"' layout/usr/local/bin/simrelay_bridge.py
           gmake clean package FINALPACKAGE=1 2>&1 | tee "$RUNNER_TEMP/build.log"
           ls -l packages
           unzip -l packages/*.deb || true
