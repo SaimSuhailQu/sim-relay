@@ -49,6 +49,13 @@ static _Atomic int gHwRate = 16000;
 static _Atomic int gUplinkSeen = 0;
 static _Atomic long gDownFrames = 0;
 static _Atomic long gUpFrames = 0;
+static _Atomic int gDownPeakMilli = 0;
+static _Atomic int gUpPeakMilli = 0;
+static _Atomic int gGainMilli = 1000;
+static _Atomic int gFmtRate = 0;
+static _Atomic int gFmtChannels = 0;
+static _Atomic int gFmtBits = 0;
+static _Atomic int gFmtFlags = 0;
 
 // ---------------------------------------------------------------------------
 // Socket side: server for the bridge
@@ -76,7 +83,7 @@ static void *sender_loop(void *arg) {
         }
         filled = 0;
         long df = atomic_fetch_add(&gDownFrames,1)+1;
-        if (df % 250 == 0) sr_hook_log("audio","downlink frames=%ld uplink frames=%ld rate=%d",df,atomic_load(&gUpFrames),atomic_load(&gHwRate));
+        if (df % 250 == 0) sr_hook_log("audio","downlink frames=%ld uplink frames=%ld peak=%d/1000 gain=%d/1000 fmt rate=%d ch=%d bits=%d flags=0x%x",df,atomic_load(&gUpFrames),atomic_load(&gDownPeakMilli),atomic_load(&gGainMilli),atomic_load(&gFmtRate),atomic_load(&gFmtChannels),atomic_load(&gFmtBits),atomic_load(&gFmtFlags));
         pthread_mutex_lock(&gSockLock);
         int fd = gClientFd;
         if (fd >= 0) send_all(fd, (const uint8_t *)frame, FRAME_BYTES);
@@ -175,6 +182,63 @@ static uint32_t resample_mono(const float *in, uint32_t inCount, int inRate,
     return outCount;
 }
 
+
+static OSStatus (*orig_AudioUnitGetProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, void *, UInt32 *);
+static OSStatus hook_AudioUnitGetProperty(AudioUnit u,AudioUnitPropertyID i,AudioUnitScope sc,AudioUnitElement e,void*d,UInt32*z){return orig_AudioUnitGetProperty(u,i,sc,e,d,z);}
+// Per-unit/bus format: global rate was overwritten by unrelated 48kHz
+// mediaserverd units, resampling 16kHz call audio by 3x (silent/garbled).
+static int query_format(AudioUnit unit, UInt32 bus, AudioStreamBasicDescription *out) {
+    memset(out,0,sizeof(*out)); UInt32 size=sizeof(*out);
+    if (!orig_AudioUnitGetProperty) return 0;
+    AudioUnitScope scopes[2]={kAudioUnitScope_Output,kAudioUnitScope_Input};
+    for(int i=0;i<2;i++){ size=sizeof(*out);
+      if(orig_AudioUnitGetProperty(unit,kAudioUnitProperty_StreamFormat,scopes[i],bus,out,&size)==noErr && out->mSampleRate>0) return 1; }
+    return 0;
+}
+static float read_sample(const uint8_t *p, const AudioStreamBasicDescription *f) {
+    if (f->mFormatFlags & kAudioFormatFlagIsFloat) {
+        if (f->mBitsPerChannel==64) { double v; memcpy(&v,p,8); return (float)v; }
+        float v; memcpy(&v,p,4); return v;
+    }
+    if (f->mBitsPerChannel==16) { int16_t v; memcpy(&v,p,2); return v/32768.0f; }
+    if (f->mBitsPerChannel==32) { int32_t v; memcpy(&v,p,4); return v/2147483648.0f; }
+    if (f->mBitsPerChannel==24) { int32_t v=(p[0]|(p[1]<<8)|(p[2]<<16)); if(v&0x800000)v-=0x1000000; return v/8388608.0f; }
+    return 0;
+}
+static void write_sample(uint8_t *p, const AudioStreamBasicDescription *f, float v) {
+    if(v>1)v=1; if(v<-1)v=-1;
+    if (f->mFormatFlags & kAudioFormatFlagIsFloat) {
+        if (f->mBitsPerChannel==64) { double d=v; memcpy(p,&d,8); } else memcpy(p,&v,4); return;
+    }
+    if (f->mBitsPerChannel==16) { int16_t x=(int16_t)lrintf(v*32767); memcpy(p,&x,2); }
+    else if (f->mBitsPerChannel==32) { int32_t x=(int32_t)lrint((double)v*2147483647.0); memcpy(p,&x,4); }
+    else if (f->mBitsPerChannel==24) { int32_t x=(int32_t)lrintf(v*8388607); p[0]=x;p[1]=x>>8;p[2]=x>>16; }
+}
+// Downmix any interleaved/non-interleaved float/int format to mono float.
+static uint32_t buffer_to_mono(AudioBufferList *io, UInt32 frames, const AudioStreamBasicDescription *f, float *out, uint32_t cap, float *peakOut) {
+    uint32_t ch=f->mChannelsPerFrame; if(ch==0)ch=io->mNumberBuffers; if(ch==0||ch>8)ch=1;
+    uint32_t bytes=(f->mBitsPerChannel+7)/8; if(bytes==0)bytes=4;
+    uint32_t n=frames<cap?frames:cap; float peak=0;
+    int nonInter=(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved)!=0 || io->mNumberBuffers>=ch;
+    for(uint32_t i=0;i<n;i++){ float sum=0; uint32_t used=0;
+      for(uint32_t c=0;c<ch;c++){ const uint8_t *base=NULL; uint32_t off=0;
+        if(nonInter && c<io->mNumberBuffers){base=(uint8_t*)io->mBuffers[c].mData; off=i*bytes; if(off+bytes>io->mBuffers[c].mDataByteSize)continue;}
+        else {base=(uint8_t*)io->mBuffers[0].mData; off=(i*ch+c)*bytes; if(off+bytes>io->mBuffers[0].mDataByteSize)continue;}
+        if(!base)continue; sum+=read_sample(base+off,f); used++; }
+      out[i]=used?sum/used:0; float a=fabsf(out[i]); if(a>peak)peak=a; }
+    *peakOut=peak; return n;
+}
+static void mono_to_buffer(AudioBufferList *io, UInt32 frames, const AudioStreamBasicDescription *f, const float *in, uint32_t inCount) {
+    uint32_t ch=f->mChannelsPerFrame; if(ch==0)ch=io->mNumberBuffers; if(ch==0||ch>8)ch=1;
+    uint32_t bytes=(f->mBitsPerChannel+7)/8; if(bytes==0)bytes=4;
+    int nonInter=(f->mFormatFlags & kAudioFormatFlagIsNonInterleaved)!=0 || io->mNumberBuffers>=ch;
+    for(uint32_t i=0;i<frames;i++){ float v=i<inCount?in[i]:0;
+      for(uint32_t c=0;c<ch;c++){ uint8_t *base=NULL; uint32_t off=0;
+        if(nonInter && c<io->mNumberBuffers){base=(uint8_t*)io->mBuffers[c].mData; off=i*bytes; if(off+bytes>io->mBuffers[c].mDataByteSize)continue;}
+        else {base=(uint8_t*)io->mBuffers[0].mData; off=(i*ch+c)*bytes; if(off+bytes>io->mBuffers[0].mDataByteSize)continue;}
+        if(base)write_sample(base+off,f,v); } }
+}
+
 // ---------------------------------------------------------------------------
 // AudioUnitRender hook
 // ---------------------------------------------------------------------------
@@ -187,58 +251,49 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
                                      const AudioTimeStamp *ts, UInt32 bus,
                                      UInt32 frames, AudioBufferList *ioData) {
     OSStatus st = orig_AudioUnitRender(unit, flags, ts, bus, frames, ioData);
-    if (st != noErr || ioData == NULL || frames == 0) return st;
-    int rate = atomic_load(&gHwRate);
-    if (rate <= 0) rate = 16000;
-
-    // Element 0 (output scope) carries what the remote caller says.
-    // Some call paths render the microphone/telephony input on element 1;
-    // we use the output bus for downlink and element 1 for uplink.
+    if (st != noErr || ioData == NULL || frames == 0 || ioData->mNumberBuffers < 1) return st;
+    AudioStreamBasicDescription fmt;
+    if (!query_format(unit,bus,&fmt)) {
+        memset(&fmt,0,sizeof(fmt)); fmt.mSampleRate=atomic_load(&gHwRate);
+        fmt.mChannelsPerFrame=ioData->mNumberBuffers; fmt.mBitsPerChannel=32;
+        fmt.mFormatFlags=kAudioFormatFlagIsFloat|kAudioFormatFlagIsPacked;
+        // Heuristic: int16 misread as float is near-zero; detect it.
+        int16_t *raw=(int16_t*)ioData->mBuffers[0].mData; int ip=0; float fp=0;
+        uint32_t cnt=ioData->mBuffers[0].mDataByteSize/2; if(cnt>2048)cnt=2048;
+        for(uint32_t i=0;i<cnt;i++){int a=abs(raw[i]); if(a>ip)ip=a;}
+        float *fr=(float*)ioData->mBuffers[0].mData; uint32_t fc=cnt/2;
+        for(uint32_t i=0;i<fc;i++){float a=fabsf(fr[i]); if(a>fp&&a<10)fp=a;}
+        if(fp<0.0001f && ip>100){fmt.mBitsPerChannel=16; fmt.mFormatFlags=kAudioFormatFlagIsSignedInteger|kAudioFormatFlagIsPacked;}
+    }
+    int rate=(int)fmt.mSampleRate; if(rate<=0)rate=16000;
+    if(bus==0){atomic_store(&gFmtRate,rate);atomic_store(&gFmtChannels,fmt.mChannelsPerFrame);
+      atomic_store(&gFmtBits,fmt.mBitsPerChannel);atomic_store(&gFmtFlags,(int)fmt.mFormatFlags);}
     if (bus == 0) {
-        if (ioData->mNumberBuffers < 1) return st;
-        AudioBuffer *b = &ioData->mBuffers[0];
-        if (!b->mData || b->mDataByteSize == 0) return st;
-        uint32_t count = b->mDataByteSize / sizeof(float);
-        if (count > 4096) count = 4096;
-        float tmp[4096];
-        float src[4096];
-        if (count == 0) return st;
-        memcpy(src, b->mData, count * sizeof(float));
-        uint32_t got = resample_mono(src, count, rate, tmp, 4096, 16000);
-        // Normalize float [-1,1] to signed 16-bit.
+        float src[4096], tmp[4096], peak=0;
+        uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
+        if(count==0)return st;
+        atomic_store(&gDownPeakMilli,(int)(peak*1000));
+        // AGC: cellular float can sit at -30dB; lift toward 0.5 peak, max 12x.
+        float gain=atomic_load(&gGainMilli)/1000.0f;
+        if(peak>0.002f){float want=0.5f/peak; if(want<1)want=1; if(want>12)want=12;
+          gain = want<gain ? gain*0.7f+want*0.3f : gain*0.95f+want*0.05f;
+          atomic_store(&gGainMilli,(int)(gain*1000));}
+        for(uint32_t i=0;i<count;i++){float v=src[i]*gain; src[i]=v/(1+fabsf(v)*0.25f);} // soft limit
+        uint32_t got=resample_mono(src,count,rate,tmp,4096,16000);
         int16_t pcm[4096];
-        for (uint32_t i = 0; i < got; i++) {
-            float v = tmp[i];
-            if (v > 1.0f) v = 1.0f;
-            if (v < -1.0f) v = -1.0f;
-            pcm[i] = (int16_t)lrintf(v * 32767.0f);
-        }
-        if (got > 0) sr_ring_write(&gDownRing, pcm, got);
-        // Privacy: once XS is sending uplink (owner answered/dialed),
-        // silence the iPhone 7 earpiece/speaker — audio only on XS.
-        if (atomic_load(&gUplinkSeen)) memset(b->mData, 0, b->mDataByteSize);
+        for(uint32_t i=0;i<got;i++){float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f);}
+        if(got>0)sr_ring_write(&gDownRing,pcm,got);
+        if(atomic_load(&gUplinkSeen)) for(uint32_t i=0;i<ioData->mNumberBuffers;i++)
+            if(ioData->mBuffers[i].mData)memset(ioData->mBuffers[i].mData,0,ioData->mBuffers[i].mDataByteSize);
     } else if (bus == 1) {
-        // Uplink: overwrite the buffer the call will send with audio from
-        // the remote handset. Only when the bridge has sent frames.
-        if (!atomic_load(&gUplinkSeen)) return st;
-        if (ioData->mNumberBuffers < 1) return st;
-        AudioBuffer *b = &ioData->mBuffers[0];
-        if (!b->mData || b->mDataByteSize == 0) return st;
-        uint32_t count = b->mDataByteSize / sizeof(float);
-        if (count > 4096) count = 4096;
-        int16_t pcm[4096];
-        uint32_t need = (uint32_t)(((uint64_t)count * 16000) / rate) + 4;
-        if (need > 4096) need = 4096;
-        uint32_t have = sr_ring_read(&gUpRing, pcm, need);
-        if (have == 0) return st;
-        float src[4096], dst[4096];
-        for (uint32_t i = 0; i < have; i++) src[i] = pcm[i] / 32768.0f;
-        uint32_t got = resample_mono(src, have, 16000, dst, 4096, rate);
-        if (got > count) got = count;
-        memcpy(b->mData, dst, got * sizeof(float));
-        // Pad with silence so the call sends exactly one full buffer.
-        if (got < count)
-            memset((float *)b->mData + got, 0, (count - got) * sizeof(float));
+        if(!atomic_load(&gUplinkSeen))return st;
+        uint32_t need=(uint32_t)(((uint64_t)frames*16000)/rate)+4; if(need>4096)need=4096;
+        int16_t pcm[4096]; uint32_t have=sr_ring_read(&gUpRing,pcm,need); if(have==0)return st;
+        float src[4096],dst[4096],peak=0;
+        for(uint32_t i=0;i<have;i++){src[i]=pcm[i]/32768.0f; float a=fabsf(src[i]); if(a>peak)peak=a;}
+        atomic_store(&gUpPeakMilli,(int)(peak*1000));
+        uint32_t got=resample_mono(src,have,16000,dst,4096,rate);
+        mono_to_buffer(ioData,frames,&fmt,dst,got);
     }
     return st;
 }
@@ -270,6 +325,8 @@ static void sr_audio_init(void) {
                    (void **)&orig_AudioUnitRender);
     MSHookFunction((void *)AudioUnitSetProperty, (void *)hook_AudioUnitSetProperty,
                    (void **)&orig_AudioUnitSetProperty);
+    MSHookFunction((void *)AudioUnitGetProperty, (void *)hook_AudioUnitGetProperty,
+                   (void **)&orig_AudioUnitGetProperty);
     sr_hook_log("audio", "hooks installed render=%p setprop=%p",
                 (void *)orig_AudioUnitRender, (void *)orig_AudioUnitSetProperty);
     (void)gActive;

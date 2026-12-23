@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.2"
+GW_VERSION = "0.3.3"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -1133,7 +1133,7 @@ class Bridge:
             return
         self.audio_down += 1
         if self.audio_down % 250 == 0:
-            log("audio downlink forwarded=%d uplink=%d owner=%s" % (self.audio_down, self.audio_up, owner))
+            import struct as _st; _s=_st.unpack("<%dh"%(len(frame)//2),frame); log("audio downlink forwarded=%d uplink=%d peak=%d owner=%s" % (self.audio_down, self.audio_up, max((abs(x) for x in _s),default=0), owner))
         for sess in self.all_authed():
             if sess.device_id != owner:
                 continue

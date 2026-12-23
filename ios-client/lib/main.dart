@@ -1004,7 +1004,7 @@ class Relay {
       }
       return;
     }
-    audioChannel.invokeMethod('play', frame).catchError((_) => null);
+    audioChannel.invokeMethod('play', frame).then((peak) { if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames'); }).catchError((_) => null);
   }
 }
 

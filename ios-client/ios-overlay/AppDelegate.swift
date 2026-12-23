@@ -70,8 +70,7 @@ import LocalAuthentication
       case "keepalive_stop": self?.stopKeepalive(); result(nil)
       case "keepalive_status": result(self?.keepaliveStatus() ?? "unknown")
       case "play":
-        if let data = call.arguments as? FlutterStandardTypedData { self?.play(data.data) }
-        result(nil)
+        if let data = call.arguments as? FlutterStandardTypedData { result(self?.play(data.data) ?? 0) } else { result(0) }
       case "set_speaker":
         // Echo-safe toggle: earpiece (override off) vs loudspeaker.
         // Always remember the desired route; apply now only if a call
@@ -213,6 +212,7 @@ import LocalAuthentication
     engine = AVAudioEngine(); player = AVAudioPlayerNode(); scheduledFrames = 0
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: graphFormat)
+    player.volume = 1.0; engine.mainMixerNode.outputVolume = 1.0
     let input = engine.inputNode
     let inFormat = input.outputFormat(forBus: 0)
     guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
@@ -440,31 +440,33 @@ import LocalAuthentication
       top.present(sheet, animated: true) { result(nil) }
     }
   }
-  private func play(_ data: Data) {
-    guard let graphFormat = graphFormat else { return }
+  private func play(_ data: Data) -> Int {
+    guard let graphFormat = graphFormat else { return 0 }
     let frames = AVAudioFrameCount(data.count / 2)
     guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: graphFormat, frameCapacity: frames),
-          let out = buffer.floatChannelData else { return }
+          let out = buffer.floatChannelData else { return 0 }
     buffer.frameLength = frames
+    var peak = 0
     data.withUnsafeBytes { raw in
       let src = raw.bindMemory(to: Int16.self)
-      for i in 0..<Int(frames) { out[0][i] = Float(src[i]) / 32768.0 }
+      for i in 0..<Int(frames) { let v = Float(src[i]) / 32768.0; peak = max(peak, abs(Int(src[i]))); let g = v * 3.0; out[0][i] = g / (1 + abs(g) * 0.25) }
     }
     // NEVER auto-start call audio here: a stray/late audio frame while
     // idle used to switch the microphone on (playAndRecord + input tap)
     // with nothing ever turning it off — the always-on mic indicator.
     // Mic runs only when Dart explicitly starts it for an active call.
-    guard callAudioActive, engine.isRunning else { return }
+    guard callAudioActive, engine.isRunning else { return peak }
     // Jitter buffer (v1.6.4, voice breaking up on internet path):
     // prime ~60ms before starting playback so network jitter does
     // not starve the player every frame; cap backlog at ~320ms and
     // drop beyond that to bound latency. Re-prime after underrun.
-    if scheduledFrames > 5120 { droppedFrames += 1; return }
+    if scheduledFrames > 5120 { droppedFrames += 1; return peak }
     scheduledFrames += Int(frames)
     player.scheduleBuffer(buffer) { [weak self] in
       DispatchQueue.main.async { self?.scheduledFrames = max(0, (self?.scheduledFrames ?? 0) - Int(frames)) }
     }
-    if !player.isPlaying && scheduledFrames >= 960 { player.play() }
+    player.play() // play immediately; priming gate could leave short calls silent
+    return peak
   }
 
 }
