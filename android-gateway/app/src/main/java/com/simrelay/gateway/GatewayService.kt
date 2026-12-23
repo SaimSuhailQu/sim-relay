@@ -1300,6 +1300,7 @@ class GatewayService : Service() {
                     if (sess.transport == "local") {
                         sessionsByConn.entries.firstOrNull { it.value === sess }?.key?.send(env)
                     } else if (relayAuthed) { relayClient?.send(env) }
+                    Unit
                 } catch (e: Exception) { }
             }
         }
