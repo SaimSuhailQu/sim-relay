@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.8"
+GW_VERSION = "0.3.9"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -652,6 +652,10 @@ class Bridge:
         self.audio_started = False
         self.audio_down = 0
         self.audio_up = 0
+        self.hangup_pending_until = 0
+        self.hangup_generation = 0
+        self.dial_started_at = 0
+        self.call_live_confirmed = False
         self.device = {"battery": -1, "charging": False, "signalLevel": -1, "carrier": ""}
 
         self.ctrl = UnixLink([self.ctrl_path]+[x for x in CTRL_SOCKS if x!=self.ctrl_path], "control", port=int(cfg.get("ctrlPort", CTRL_PORT)))
@@ -901,6 +905,14 @@ class Bridge:
             number = (o.get("number") or "").strip()
             if not number:
                 return
+            # New dial cancels any hangup retry from the previous call:
+            # a stale retry must never cut this call (device 2026-12-23).
+            self.hangup_generation += 1
+            self.hangup_pending_until = 0
+            self.dial_started_at = time.time()
+            self.call_live_confirmed = False
+            self.audio_down = 0
+            self.audio_up = 0
             with self.lock:
                 self.call.update(state="dialing", number=number, name="",
                                  ownerId=sess.device_id, uuid="")
@@ -925,20 +937,22 @@ class Bridge:
             if not self.ctrl.send_json({"cmd": "answer"}):
                 self._send_sess(sess, {"type": "error", "message": "iPhone 7 call service is not ready yet - tap Repair in SIM Relay GW."})
         elif t in ("hangup", "reject"):
-            # v0.3.8: do not declare ended until hook confirms; keep
+            # v0.3.9: do not declare ended until hook confirms; keep
             # re-sending hangup while tweak still reports a live call
             # (XS hangup did not cut iPhone 7, device-proven).
+            self.hangup_generation += 1
+            gen = self.hangup_generation
             self.hangup_pending_until = time.time() + 12
             self.ctrl.send_json({"cmd": t})
             log("%s sent to tweak, awaiting ended confirmation" % t)
             def _retry():
                 for delay in (1.5, 3.0, 5.0):
                     time.sleep(delay)
-                    if time.time() > getattr(self, "hangup_pending_until", 0):
+                    if gen != self.hangup_generation or time.time() > self.hangup_pending_until:
                         return
                     log("hangup retry (no ended confirmation yet)")
                     self.ctrl.send_json({"cmd": "hangup"})
-                if time.time() <= getattr(self, "hangup_pending_until", 0):
+                if gen == self.hangup_generation and time.time() <= self.hangup_pending_until:
                     self.hangup_pending_until = 0
                     with self.lock:
                         number = self.call.get("number", "")
@@ -1059,6 +1073,7 @@ class Bridge:
             st = STATE_FOR_STATUS.get(o.get("status"))
             if st in ("dialing", "ringing", "active", "holding") and \
                     time.time() >= getattr(self, "hangup_pending_until", 0):
+                self.call_live_confirmed = True
                 with self.lock:
                     self.call["state"] = st
                     if o.get("number"):
@@ -1075,9 +1090,25 @@ class Bridge:
         status = o.get("status")
         state = STATE_FOR_STATUS.get(status)
         if status == 0:
-            state = "ended"  # call gone: was ignored, XS never saw ended
+            # Status 0 = unknown/no TUCall yet, NOT proof of ended.
+            # SpringBoard tel: dial takes ~10s before a call object /
+            # audio graph exists; treating 0 as ended killed XS audio
+            # ~6s into dialing (down=0 up=0, device 2026-12-23).
+            # Only a hangup awaiting confirmation, or a call previously
+            # confirmed live by a non-zero status, may end on 0.
+            prev_state = self.call.get("state", "idle")
+            if time.time() < self.hangup_pending_until or self.call_live_confirmed:
+                state = "ended"
+                log("call_status 0 -> ended (hangup_pending=%s live_confirmed=%s prev=%s)" % (
+                    time.time() < self.hangup_pending_until, self.call_live_confirmed, prev_state))
+            else:
+                log("call_status 0 ignored (prev=%s dial_age=%.1fs, tel dial still settling)" % (
+                    prev_state, time.time() - self.dial_started_at if self.dial_started_at else -1))
+                return
         if state is None:
             return
+        if state in ("dialing", "ringing", "active", "holding"):
+            self.call_live_confirmed = True
         if state in ("dialing", "active", "holding", "ringing") and \
                 time.time() < getattr(self, "hangup_pending_until", 0):
             log("hangup pending: suppressing re-adopt %s, re-sending hangup" % state)
@@ -1092,6 +1123,7 @@ class Bridge:
             prev = self.call["state"]
             owner = self.call["ownerId"]
             if state in ("ended", "missed"):
+                self.call_live_confirmed = False
                 self.call.update(state=state, number=number, name=name,
                                  ownerId="", uuid=uuid)
                 self.audio_started = False

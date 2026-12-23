@@ -32,6 +32,9 @@ import LocalAuthentication
   private var observersRegistered = false
   private var micTapInstalled = false
   private var micFrames = 0
+  private var micRawFrames = 0
+  private var micStartedAt = Date.distantPast
+  private var micLastError = ""
   private var privacyBlur: UIVisualEffectView?
 
   override func application(_ application: UIApplication,
@@ -205,8 +208,11 @@ import LocalAuthentication
       try session.setActive(true)
       try? session.overrideOutputAudioPort(speakerRoute ? .speaker : .none)
     } catch { return "session failed: \(error.localizedDescription)" }
-    if engine.isRunning && !force && micTapInstalled { player.play(); return "already running micFrames=\(micFrames)" }
-    // v1.6.17: engine running but tap removed (keepalive/interruption)
+    if engine.isRunning && !force && micTapInstalled && micRawFrames > 0 { player.play(); return "already running micFrames=\(micFrames) micRaw=\(micRawFrames)" }
+    if engine.isRunning && !force && micTapInstalled && Date().timeIntervalSince(micStartedAt) < 2 { player.play(); return "already running (mic starting) micRaw=\(micRawFrames)" }
+    // Engine running >2s with zero tap callbacks = dead mic (micFrames=0
+    // device proof): fall through and rebuild instead of trusting tap flag.
+    // v1.6.18: engine running but tap removed (keepalive/interruption)
     // = downlink plays, mic dead up=0 (device-proven). Rebuild below.
     if engine.isRunning {
       // Rebuild at telecom ACTIVE (v1.6.3): drop ringing-era tap/route.
@@ -220,13 +226,25 @@ import LocalAuthentication
     let input = engine.inputNode
     let inFormat = input.outputFormat(forBus: 0)
     guard inFormat.sampleRate > 0, inFormat.channelCount > 0,
-          let converter = AVAudioConverter(from: inFormat, to: format) else {
+          AVAudioConverter(from: inFormat, to: format) != nil else {
       return "mic format unavailable (rate=\(inFormat.sampleRate) ch=\(inFormat.channelCount))"
     }
-    input.removeTap(onBus: 0); micTapInstalled = false; micFrames = 0
+    input.removeTap(onBus: 0); micTapInstalled = false; micFrames = 0; micRawFrames = 0; micLastError = ""
     if session.recordPermission == .undetermined { session.requestRecordPermission { _ in } }
-    input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [weak self] buffer, _ in
+    // format:nil = hardware tap format. The pre-start inFormat can change
+    // after route/session activation; converting buffers whose format no
+    // longer matches the captured converter silently produced 0 frames.
+    var tapConverter: AVAudioConverter?
+    var tapFormat: AVAudioFormat?
+    input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
       guard let self = self, let format = self.format else { return }
+      self.micRawFrames += 1
+      if tapFormat?.sampleRate != buffer.format.sampleRate || tapFormat?.channelCount != buffer.format.channelCount || tapConverter == nil {
+        tapFormat = buffer.format
+        tapConverter = AVAudioConverter(from: buffer.format, to: format)
+      }
+      guard let converter = tapConverter else { self.micLastError = "no converter \(buffer.format)"; return }
+      let inFormat = buffer.format
       // Convert ALL of the input: output capacity scaled by rate ratio,
       // loop until the converter has no more data (the old fixed 320-frame
       // buffer silently truncated most of each mic buffer).
@@ -241,6 +259,7 @@ import LocalAuthentication
           st.pointee = .noDataNow; return nil
         }
         first = false
+        if error != nil { self.micLastError = error!.localizedDescription }
         if error == nil, let ch = out.int16ChannelData, out.frameLength > 0 {
           let data = Data(bytes: ch[0], count: Int(out.frameLength) * 2)
           self.micFrames += 1
@@ -249,7 +268,7 @@ import LocalAuthentication
         if status != .haveData || out.frameLength == 0 { break }
       }
     }
-    micTapInstalled = true
+    micTapInstalled = true; micStartedAt = Date()
     do { try engine.start() } catch { micTapInstalled = false; return "engine failed: \(error.localizedDescription)" }
     player.play()
     let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")

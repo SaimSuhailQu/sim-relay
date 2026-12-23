@@ -493,7 +493,7 @@ static void sr_handle_command(NSString *line) {
     } else if ([cmd isEqualToString:@"answer"] || [cmd isEqualToString:@"reject"] || [cmd isEqualToString:@"hangup"]) {
         NSString *action = cmd;
         dispatch_async(dispatch_get_main_queue(), ^{
-            // v0.5.6: TUCall disconnect alone did not cut the call
+            // v0.5.7: TUCall disconnect alone did not cut the call
             // (device-proven). Try TUCallCenter-level selectors with
             // each call, then call-level, for EVERY non-ended call;
             // verify state and retry at 1.5s/4s until no live call.

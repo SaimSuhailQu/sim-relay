@@ -241,6 +241,23 @@ for _ in range(6):
         got = o; break
 ok("unknown command graceful", got is not None and got.get("type") == "unsupported")
 
+# status 0 during tel-dial settling must NOT end the call (down=0/up=0
+# regression); status 0 after live confirmation / hangup must end it.
+bridge.call.update(state="dialing", number="+923001234567", ownerId=device_id)
+bridge.call_live_confirmed = False
+bridge.hangup_pending_until = 0
+bridge.dial_started_at = time.time()
+bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923001234567"}')
+ok("status0 ignored while dial settling", bridge.call["state"] == "dialing")
+bridge.call_live_confirmed = True
+bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923001234567"}')
+ok("status0 ends live-confirmed call", bridge.call["state"] == "ended")
+bridge.call.update(state="active", number="+923001234567", ownerId=device_id)
+bridge.call_live_confirmed = False
+bridge.hangup_pending_until = time.time() + 12
+bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923001234567"}')
+ok("status0 confirms hangup ended", bridge.call["state"] == "ended" and bridge.hangup_pending_until == 0)
+
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
 sys.exit(0 if fails == 0 else 1)

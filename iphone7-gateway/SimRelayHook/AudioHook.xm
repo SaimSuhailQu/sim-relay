@@ -84,6 +84,8 @@ static pthread_mutex_t gUpLock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic long gLastLoudMs = 0;
 static _Atomic long gFeederLoudMs = 0;
 static _Atomic int gFeederActiveFd = -1;
+static _Atomic int gFeederSilentFd = -1;
+static _Atomic int gFeederSilentFrames = 0;
 static long sr_now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1000L+ts.tv_nsec/1000000L; }
 static void sr_down_write(const int16_t *pcm,uint32_t n){ pthread_mutex_lock(&gDownLock); sr_ring_write(&gDownRing,pcm,n); pthread_mutex_unlock(&gDownLock); }
 static void sr_up_write(const int16_t *pcm,uint32_t n){ pthread_mutex_lock(&gUpLock); sr_ring_write(&gUpRing,pcm,n); pthread_mutex_unlock(&gUpLock); }
@@ -228,19 +230,30 @@ static void *feeder_reader_primary(void *arg){ int fd=(int)(intptr_t)arg; uint8_
   for(;;){ ssize_t n=read(fd,buf+filled,FRAME_BYTES-filled); if(n<=0)break; filled+=n; if(filled<FRAME_BYTES)continue; filled=0;
     int16_t *pcm=(int16_t*)buf; int peak=0; for(int i=0;i<FRAME_SAMPLES;i++){int a=abs(pcm[i]); if(a>peak)peak=a;}
     long now=sr_now_ms(); int active=atomic_load(&gFeederActiveFd);
-    if(peak>300){ // loud: claim unless another feeder was loud <5s ago
+    if(peak>50){ // loud: claim unless another feeder was loud <5s ago
       if(active>=0 && active!=fd && now-atomic_load(&gFeederLoudMs)<5000) continue;
       if(active!=fd){ atomic_store(&gFeederActiveFd,fd); sr_hook_log("audio","feeder active fd=%d peak=%d",fd,peak); }
       atomic_store(&gFeederLoudMs,now); atomic_store(&gLastLoudMs,now);
     } else if(active>=0 && active!=fd) continue; // duplicate silence inserts gaps
-    else if(active<0) continue; // wait for a loud claim before forwarding
+    else if(active<0){
+      // Quiet ringback/silence must still flow or XS down stays 0:
+      // first feeder delivering 25 continuous frames (500ms) claims.
+      if(atomic_load(&gFeederSilentFd)!=fd){atomic_store(&gFeederSilentFd,fd);atomic_store(&gFeederSilentFrames,0);}
+      if(atomic_fetch_add(&gFeederSilentFrames,1)+1<25) continue;
+      atomic_store(&gFeederActiveFd,fd); atomic_store(&gFeederLoudMs,now);
+      sr_hook_log("audio","feeder active fd=%d (quiet claim)",fd);
+    }
     sr_down_write(pcm,FRAME_SAMPLES); }
   if(atomic_load(&gFeederFd)==fd)atomic_store(&gFeederFd,-1);
   if(atomic_load(&gFeederActiveFd)==fd)atomic_store(&gFeederActiveFd,-1);
   close(fd); return NULL; }
 static void *feeder_accept_loop(void *arg){ int lfd=*(int*)arg;
   for(;;){ int fd=accept(lfd,NULL,NULL); if(fd<0){usleep(200000);continue;}
-    int old=atomic_exchange(&gFeederFd,fd); if(old>=0)close(old);
+    // Do not close the previous feeder: several comms processes connect
+    // and closing the old one caused a reconnect loop every 1-2s
+    // (device log 2026-12-23), starving downlink. Arbitration by
+    // gFeederActiveFd forwards exactly one.
+    atomic_store(&gFeederFd,fd);
     sr_hook_log("audio","feeder process connected");
     pthread_t th; if(pthread_create(&th,NULL,feeder_reader_primary,(void*)(intptr_t)fd)==0)pthread_detach(th); } return NULL; }
 static void *feeder_client_loop(void *arg){ (void)arg;
@@ -345,15 +358,20 @@ static void mono_to_buffer(AudioBufferList *io, UInt32 frames, const AudioStream
 // loud; only re-select after 5s of selected silence.
 static int sr_select_source(AudioUnit unit, UInt32 bus, int rate, float peak, uint32_t subtype){
   int callRate=(rate==8000||rate==16000||rate==24000||rate==32000||rate==44100||rate==48000);
-  if(!callRate || peak<=0.01f) return (gSelectedUnit==(void*)unit && gSelectedBus==bus);
+  if(!callRate || peak<=0.002f) return (gSelectedUnit==(void*)unit && gSelectedBus==bus);
   long now=(long)time(NULL);
   if(gSelectedUnit==(void*)unit && gSelectedBus==bus) return 1;
-  int selRecent=0; long selLoud=0;
+  int selRecent=0; long selLoud=0; long selSeen=0;
   pthread_mutex_lock(&gUnitLock);
-  for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==gSelectedBus){selRecent=gUnits[i].recentPeakMilli;selLoud=gUnits[i].lastLoud;break;}
+  for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==gSelectedBus){selRecent=gUnits[i].recentPeakMilli;selLoud=gUnits[i].lastLoud;selSeen=gUnits[i].lastSeen;break;}
   pthread_mutex_unlock(&gUnitLock);
   int take=0;
   if(!gSelectedUnit) take=1;
+  // Stale selected pointer from a previous call's audio graph (units are
+  // recreated per call): if it has not rendered for 2s, or not been loud
+  // for 3s, a loud candidate wins immediately instead of down=0.
+  else if(selSeen && now-selSeen>2) take=1;
+  else if(selLoud && now-selLoud>3) take=1;
   else if(now-selLoud>5) take=1;
   else if(now-gSelectedSince<3 && (int)(peak*1000)>selRecent*2 && selRecent>0) take=1; // early correction only
   if(take){
