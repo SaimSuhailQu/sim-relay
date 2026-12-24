@@ -383,41 +383,74 @@ static NSString *sr_dial_variants(id center) {
     return found.count ? [found componentsJoinedByString:@","] : @"missing(tel: fallback)";
 }
 
+static void sr_record_sb_tel(long queuedMs, NSString *result) {
+    pthread_mutex_lock(&gDiagLock);
+    gLastSbTelMs = sr_ctrl_now_ms() - queuedMs;
+    gLastSbTelResult = result;
+    pthread_mutex_unlock(&gDiagLock);
+}
 static void sr_open_tel_url(NSString *number) {
-    // SINGLE open, fire-and-forget. Device-proven 2026-12-22: each
-    // openSensitiveURL/openURL call blocks ~10s and returns nil even
-    // though the call goes through; trying both = 30s dial delay.
+    // v0.5.14 async-tel-open: device-proven 2026-12-24 openSensitiveURL
+    // blocks SpringBoard main queue 10017ms, returns nil, first downlink
+    // +11.46s. Primary is UIApplication async openURL (completion, no
+    // main-queue block). Sensitive open only on failure/no-completion
+    // 2.5s, and then on a background queue so SpringBoard never freezes.
     NSURL *url = [NSURL URLWithString:sr_tel_url_string(number)];
-    if (!url) {
-        pthread_mutex_lock(&gDiagLock);
-        gLastSbTelMs = 0;
-        gLastSbTelResult = @"bad URL";
-        pthread_mutex_unlock(&gDiagLock);
-        return;
-    }
+    if (!url) { sr_record_sb_tel(sr_ctrl_now_ms(), @"bad URL"); return; }
     long queuedMs = sr_ctrl_now_ms();
     dispatch_async(dispatch_get_main_queue(), ^{
         long startMs = sr_ctrl_now_ms();
-        NSString *result = @"nil";
+        __block BOOL settled = NO;
+        void (^fallback)(NSString *) = ^(NSString *why) {
+            if (settled) return; settled = YES;
+            sr_hook_log("dial", "async-tel-open fallback (%s) -> sensitive background", why.UTF8String);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                long fbStart = sr_ctrl_now_ms();
+                NSString *result = @"nil";
+                @try {
+                    id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
+                    SEL sel = [ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]
+                        ? @selector(openSensitiveURL:withOptions:) : @selector(openURL:withOptions:);
+                    id r = [ws performSelector:sel withObject:url withObject:nil];
+                    long elapsed = sr_ctrl_now_ms() - fbStart;
+                    result = [NSString stringWithFormat:@"sensitive-bg %s (%ldms)", r ? "ok" : "nil", elapsed];
+                    sr_hook_log("dial", "sensitive-bg tel open %s -> %s in %ldms", NSStringFromSelector(sel).UTF8String, r ? "ok" : "nil", elapsed);
+                } @catch (NSException *e) {
+                    result = [NSString stringWithFormat:@"sensitive-bg threw %@", e.name];
+                    sr_hook_log("dial", "sensitive-bg tel open threw %s", e.name.UTF8String);
+                }
+                sr_record_sb_tel(queuedMs, result);
+            });
+        };
         @try {
-            id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
-            SEL sel = [ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]
-                ? @selector(openSensitiveURL:withOptions:) : @selector(openURL:withOptions:);
-            id r = [ws performSelector:sel withObject:url withObject:nil];
-            long elapsed = sr_ctrl_now_ms() - startMs;
-            long wait = startMs - queuedMs;
-            result = [NSString stringWithFormat:@"%s (%ldms, qwait=%ldms)", r ? "ok" : "nil", elapsed, wait];
-            sr_hook_log("dial", "single tel open %s -> %s in %ldms (queueWait=%ldms)",
-                        NSStringFromSelector(sel).UTF8String, r ? "ok" : "nil", elapsed, wait);
+            Class appCls = NSClassFromString(@"UIApplication");
+            id app = appCls ? [appCls performSelector:@selector(sharedApplication)] : nil;
+            SEL sel = NSSelectorFromString(@"openURL:options:completionHandler:");
+            if (!app || ![app respondsToSelector:sel]) { fallback(@"UIApplication async open missing"); return; }
+            void (^completion)(BOOL) = ^(BOOL ok) {
+                long elapsed = sr_ctrl_now_ms() - startMs;
+                sr_hook_log("dial", "async-tel-open UIApplication completion ok=%d in %ldms", ok, elapsed);
+                if (ok) {
+                    if (!settled) { settled = YES;
+                        sr_record_sb_tel(queuedMs, [NSString stringWithFormat:@"async ok (%ldms)", elapsed]); }
+                } else fallback(@"async completion NO");
+            };
+            NSMethodSignature *sig = [app methodSignatureForSelector:sel];
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            inv.target = app; inv.selector = sel;
+            NSDictionary *opts = @{};
+            [inv setArgument:&url atIndex:2];
+            [inv setArgument:&opts atIndex:3];
+            [inv setArgument:&completion atIndex:4];
+            [inv retainArguments];
+            [inv invoke];
+            sr_hook_log("dial", "async-tel-open dispatched in %ldms", sr_ctrl_now_ms() - startMs);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ fallback(@"async no completion 2.5s"); });
         } @catch (NSException *e) {
-            long elapsed = sr_ctrl_now_ms() - startMs;
-            result = [NSString stringWithFormat:@"threw %@ (%ldms)", e.name, elapsed];
-            sr_hook_log("dial", "tel open threw %s in %ldms", e.name.UTF8String, elapsed);
+            sr_hook_log("dial", "async-tel-open threw %s", e.name.UTF8String);
+            fallback(e.name ?: @"exception");
         }
-        pthread_mutex_lock(&gDiagLock);
-        gLastSbTelMs = sr_ctrl_now_ms() - queuedMs;
-        gLastSbTelResult = result;
-        pthread_mutex_unlock(&gDiagLock);
     });
 }
 static NSString *sr_device_status_json(void) {
