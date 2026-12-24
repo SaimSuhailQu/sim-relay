@@ -942,6 +942,34 @@ class Bridge:
     def _send_sess(self, sess, obj):
         self._wire_send(sess, text=sess.encrypt_text(obj))
 
+    def doctor_report(self):
+        """Root-cause Doctor, same shape on iPhone 7 bridge, Android
+        gateway and XS: legs OK/BAD, culprits with next step."""
+        with self.lock:
+            state = self.call.get("state", "idle")
+            owner = self.call.get("ownerId", "")
+        in_call = state in ("active", "dialing")
+        culprits, lines = [], []
+        def leg(ok, name, detail, fix=""):
+            lines.append("%s [%s] %s" % ("OK  " if ok else "BAD ", name, detail))
+            if not ok:
+                culprits.append("%s: %s" % (name, fix))
+        leg(True, "link", "bridge %s state=%s" % (GW_VERSION, state))
+        leg(not in_call or bool(owner), "owner", "owner=%s state=%s" % (owner or "none", state),
+            "call with no owner - downlink sent to nobody; answer/dial from XS")
+        leg(not in_call or self.audio_down > 0, "capture-frames",
+            "downForwarded=%d" % self.audio_down,
+            "no downlink frames from mediaserverd hook - run Doctor in gateway app (unit peaks/gate)")
+        leg(not in_call or self.audio_up > 0, "uplink",
+            "upReceived=%d" % self.audio_up,
+            "XS mic frames not reaching bridge - XS session/owner leg")
+        verdict = ("--- NO CULPRIT in bridge legs --- if XS silent, culprit is hook unit selection or XS playback; gateway app Doctor shows unit peaks"
+                   if not culprits else
+                   "--- CULPRITS FOUND (%d) ---\n%s" % (len(culprits),
+                       "\n".join("%d. %s" % (i + 1, c) for i, c in enumerate(culprits))))
+        return ("=== DOCTOR VERDICT (iPhone 7 bridge %s) ===\n%s\n%s"
+                % (GW_VERSION, "\n".join(lines), verdict))
+
     # -- commands from clients --------------------------------------------
     def handle_command(self, sess, o):
         t = o.get("type")
@@ -967,7 +995,11 @@ class Bridge:
             self._send_sess(sess, {"type": "rules", "rules": {}, "silentNow": False})
         elif t == "get_diagnostics":
             self._send_sess(sess, {"type": "diagnostics", "items": [],
+                                   "text": self.doctor_report(),
                                    "gateway": "iPhone 7 bridge " + GW_VERSION})
+        elif t == "doctor":
+            self._send_sess(sess, {"type": "doctor_report",
+                                   "text": self.doctor_report()})
         elif t == "send_sms":
             self._send_sess(sess, {"type": "error", "message":
                 "SMS is not supported by the iPhone 7 gateway."})
