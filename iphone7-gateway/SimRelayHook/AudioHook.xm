@@ -32,6 +32,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <math.h>
+#include <poll.h>
 #include <time.h>
 #import "RingBuffer.h"
 #import "HookLog.h"
@@ -40,6 +41,15 @@
 #define AUDIO_SOCK_ALT "/tmp/simrelay_audio.sock"
 #define FRAME_SAMPLES 320          // 20 ms @ 16 kHz
 #define FRAME_BYTES (FRAME_SAMPLES * 2)
+
+static void sr_fourcc(uint32_t s, char out[5]) {
+    if (!s) { strcpy(out, "none"); return; }
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)((s >> ((3 - i) * 8)) & 0xFF);
+        out[i] = (c >= 32 && c <= 126) ? (char)c : '.';
+    }
+    out[4] = '\0';
+}
 
 static SRLockFreeRing gUpRing;     // bridge -> call (uplink)
 static SRLockFreeRing gDownRing;   // call -> bridge (downlink)
@@ -81,11 +91,24 @@ static _Atomic int gSendFd = -1;      // feeder -> primary downlink
 // is proven loud, so voice is only on XS.
 static pthread_mutex_t gDownLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gUpLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gFeederLock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic long gLastLoudMs = 0;
 static _Atomic long gFeederLoudMs = 0;
 static _Atomic int gFeederActiveFd = -1;
 static _Atomic int gFeederSilentFd = -1;
 static _Atomic int gFeederSilentFrames = 0;
+static _Atomic int gBind18766Ok = 0;
+static _Atomic int gBind18768Ok = 0;
+static _Atomic int gBind18769Ok = 0;
+static _Atomic int gHookMask = 0; // bit0=render bit1=setprop bit2=getprop bit3=process bit4=init
+static _Atomic int gBypassFileExists = 0;
+static _Atomic int gFlagFileExists = 0;
+static _Atomic long gFlagAgeSec = -999;
+static _Atomic int gStatBypassErrno = 0;
+static _Atomic int gStatFlagErrno = 0;
+static _Atomic int gFeederCount = 0;
+static _Atomic long gRenderCalls = 0;
+static _Atomic long gBridgeDisconnects = 0;
 static long sr_now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1000L+ts.tv_nsec/1000000L; }
 // ---------------------------------------------------------------------------
 // NORMAL-CALL BYPASS (kill switch, urgent fix 2026-12-23): normal calls
@@ -101,20 +124,34 @@ static long sr_now_ms(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&
 static _Atomic int gRelayActive = 0;
 static _Atomic long gGateCheckedMs = 0;
 static _Atomic long gLastUplinkMs = 0;
+static _Atomic int gSandboxErrLogged = 0;
 static int sr_relay_active(void){
   long now=sr_now_ms();
   if(now-atomic_load(&gGateCheckedMs)<250) return atomic_load(&gRelayActive);
   atomic_store(&gGateCheckedMs,now);
   int active=0;
-  struct stat st;
-  if(stat("/var/jb/tmp/simrelay_bypass",&st)!=0 &&
-     stat("/var/jb/tmp/simrelay_relay_active",&st)==0){
-    long age=(long)time(NULL)-(long)st.st_mtime;
-    if(age>=-1 && age<=5) active=1;
+  struct stat stBypass, stFlag;
+  errno = 0;
+  int brc = stat("/var/jb/tmp/simrelay_bypass",&stBypass);
+  int berr = (brc == 0) ? 0 : errno;
+  errno = 0;
+  int frc = stat("/var/jb/tmp/simrelay_relay_active",&stFlag);
+  int ferr = (frc == 0) ? 0 : errno;
+  atomic_store(&gBypassFileExists, brc == 0 ? 1 : 0);
+  atomic_store(&gFlagFileExists, frc == 0 ? 1 : 0);
+  atomic_store(&gStatBypassErrno, berr);
+  atomic_store(&gStatFlagErrno, ferr);
+  long age = (frc == 0) ? ((long)time(NULL)-(long)stFlag.st_mtime) : -999;
+  atomic_store(&gFlagAgeSec, age);
+  if((berr && berr != ENOENT) || (ferr && ferr != ENOENT)){
+    if(!atomic_exchange(&gSandboxErrLogged, 1))
+      sr_hook_log("audio","SANDBOX/STAT ERROR bypass_errno=%d(%s) flag_errno=%d(%s) in %s - relay gate stuck BYPASS",
+        berr, strerror(berr), ferr, strerror(ferr), sr_proc_name());
   }
+  if(brc!=0 && frc==0 && age>=-1 && age<=5) active=1;
   int prev=atomic_exchange(&gRelayActive,active);
   if(prev!=active){
-    sr_hook_log("audio","relay gate %s (%s)",active?"ACTIVE - XS owns call, capture/inject on":"BYPASS - normal call pass-through, no zero/inject/capture",sr_proc_name());
+    sr_hook_log("audio","relay gate %s (%s bypass=%d flag=%d age=%lds)",active?"ACTIVE - XS owns call, capture/inject on":"BYPASS - normal call pass-through, no zero/inject/capture",sr_proc_name(),brc==0,frc==0,age);
     if(!active){ // drain stale PCM so it can never leak into a normal call
       int16_t drop[1024];
       pthread_mutex_lock(&gUpLock); while(sr_ring_read(&gUpRing,drop,1024)){} pthread_mutex_unlock(&gUpLock);
@@ -150,6 +187,7 @@ static void sr_diag_dump(const char *hook,AudioUnit unit,UInt32 bus,UInt32 frame
   if(!sr_diag()) return;
   static _Atomic long counter=0; if(atomic_fetch_add(&counter,1)%50) return;
   uint32_t styp=unit_subtype(unit);
+  char fcc[5]; sr_fourcc(styp, fcc);
   float rawF=0; int rawI=0;
   if(io->mNumberBuffers && io->mBuffers[0].mData){
     float *fp=(float*)io->mBuffers[0].mData; int16_t *ip=(int16_t*)io->mBuffers[0].mData;
@@ -158,8 +196,8 @@ static void sr_diag_dump(const char *hook,AudioUnit unit,UInt32 bus,UInt32 frame
     uint32_t ni=io->mBuffers[0].mDataByteSize/2; if(ni>512)ni=512;
     for(uint32_t i=0;i<ni;i++){int a=abs(ip[i]); if(a>rawI)rawI=a;}
   }
-  sr_hook_log("diag","%s unit=%p subtype=%c%c%c%c bus=%u frames=%u bufs=%u bytes0=%u stride=%u rate=%d ch=%u bits=%u flags=0x%x monoPeak=%d/1000 rawFloatPeak=%d/1000 rawInt16Peak=%d selected=%d proc=%s",
-    hook,unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,bus,frames,
+  sr_hook_log("diag","%s unit=%p subtype=%s bus=%u frames=%u bufs=%u bytes0=%u stride=%u rate=%d ch=%u bits=%u flags=0x%x monoPeak=%d/1000 rawFloatPeak=%d/1000 rawInt16Peak=%d selected=%d proc=%s",
+    hook,unit,fcc,bus,frames,
     io->mNumberBuffers,io->mNumberBuffers?io->mBuffers[0].mDataByteSize:0,
     (frames&&io->mNumberBuffers)?io->mBuffers[0].mDataByteSize/frames:0,
     (int)f->mSampleRate,f->mChannelsPerFrame,f->mBitsPerChannel,(unsigned)f->mFormatFlags,
@@ -194,13 +232,17 @@ static SRUnitStat* unit_stat(AudioUnit u, UInt32 bus, int rate, int ch, int bits
 // Socket side: server for the bridge
 // ---------------------------------------------------------------------------
 
-static void send_all(int fd, const uint8_t *p, size_t left) {
+static int send_all(int fd, const uint8_t *p, size_t left) {
     while (left > 0) {
         ssize_t n = write(fd, p, left);
-        if (n <= 0) return;
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return -1;
+        }
         p += n;
         left -= (size_t)n;
     }
+    return 0;
 }
 
 static void *sender_loop(void *arg) {
@@ -226,7 +268,12 @@ static void *sender_loop(void *arg) {
         if (df % 250 == 0) sr_hook_log("audio","downlink frames=%ld uplink frames=%ld peak=%d/1000 gain=%d/1000 fmt rate=%d ch=%d bits=%d flags=0x%x",df,atomic_load(&gUpFrames),atomic_load(&gDownPeakMilli),atomic_load(&gGainMilli),atomic_load(&gFmtRate),atomic_load(&gFmtChannels),atomic_load(&gFmtBits),atomic_load(&gFmtFlags));
         pthread_mutex_lock(&gSockLock);
         int fd = atomic_load(&gSendFd); if(fd<0) fd = gClientFd;
-        if (fd >= 0) send_all(fd, (const uint8_t *)frame, FRAME_BYTES);
+        if (fd >= 0 && send_all(fd, (const uint8_t *)frame, FRAME_BYTES) != 0) {
+            if (atomic_load(&gSendFd) < 0 && gClientFd == fd) {
+                close(gClientFd); gClientFd = -1;
+                atomic_fetch_add(&gBridgeDisconnects, 1);
+            }
+        }
         pthread_mutex_unlock(&gSockLock);
     }
     return NULL;
@@ -244,15 +291,21 @@ static void *audio_client_reader(void *arg) {
         filled = 0;
         int16_t *pcm = (int16_t *)buf;
         sr_up_write(pcm, FRAME_SAMPLES);
+        pthread_mutex_lock(&gFeederLock);
         int ffd=atomic_load(&gFeederActiveFd); if(ffd<0) ffd=atomic_load(&gFeederFd);
-        if(ffd>=0) send_all(ffd, buf, FRAME_BYTES);
+        if(ffd>=0) (void)send_all(ffd, buf, FRAME_BYTES);
+        pthread_mutex_unlock(&gFeederLock);
         long uf = atomic_fetch_add(&gUpFrames,1)+1;
         if (uf % 250 == 0) sr_hook_log("audio","uplink frames=%ld downlink frames=%ld",uf,atomic_load(&gDownFrames));
         atomic_store(&gUplinkSeen, 1); atomic_store(&gLastUplinkMs, sr_now_ms());
     }
-    atomic_store(&gUplinkSeen, 0);
     pthread_mutex_lock(&gSockLock);
-    if (gClientFd == fd) gClientFd = -1;
+    if (gClientFd == fd) {
+        gClientFd = -1;
+        atomic_store(&gUplinkSeen, 0);
+        atomic_fetch_add(&gBridgeDisconnects, 1);
+        sr_hook_log("audio","bridge audio client disconnected");
+    }
     pthread_mutex_unlock(&gSockLock);
     close(fd);
     return NULL;
@@ -268,10 +321,32 @@ static void *accept_loop(void *arg) {
             continue;
         }
         int one=1; setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
+#ifdef SO_NOSIGPIPE
+        setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
+#endif
+        // Guard against legacy bare TCP health probes kicking the live bridge:
+        // if a client is already connected, wait up to 250ms; if the new socket
+        // closes right away (POLLHUP/EOF), ignore it and keep the live bridge!
         pthread_mutex_lock(&gSockLock);
-        if (gClientFd >= 0) close(gClientFd);
+        int existing = gClientFd;
+        pthread_mutex_unlock(&gSockLock);
+        if (existing >= 0) {
+            struct pollfd pfd = {fd, POLLIN, 0};
+            int pr = poll(&pfd, 1, 250);
+            if (pr > 0) {
+                char peek;
+                ssize_t pn = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (pn == 0 || (pn < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                    close(fd);
+                    continue; // bare probe closed immediately — keep live bridge!
+                }
+            }
+        }
+        pthread_mutex_lock(&gSockLock);
+        if (gClientFd >= 0) { close(gClientFd); atomic_fetch_add(&gBridgeDisconnects, 1); }
         gClientFd = fd;
         pthread_mutex_unlock(&gSockLock);
+        sr_hook_log("audio","bridge audio client connected fd=%d", fd);
         pthread_t th;
         if (pthread_create(&th, NULL, audio_client_reader, (void *)(intptr_t)fd) == 0)
             pthread_detach(th);
@@ -284,19 +359,144 @@ static int bind_one(const char *path){
  if(fd<0){sr_hook_log("audio","socket() failed errno=%d %s",errno,strerror(errno));return -1;}
  struct sockaddr_un addr;memset(&addr,0,sizeof(addr));addr.sun_family=AF_UNIX;strncpy(addr.sun_path,path,sizeof(addr.sun_path)-1);
  if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))!=0){sr_hook_log("audio","bind %s failed errno=%d %s (sandbox?)",path,errno,strerror(errno));close(fd);return -1;}
- chmod(path,0666); if(listen(fd,2)!=0){close(fd);return -1;} sr_hook_log("audio","listening on %s",path); return fd;}
+ chmod(path,0666); if(listen(fd,4)!=0){close(fd);return -1;} sr_hook_log("audio","listening on %s",path); return fd;}
 static int bind_tcp(int port){
  int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){sr_hook_log("audio","tcp socket failed errno=%d %s",errno,strerror(errno));return -1;}
  int one=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
  struct sockaddr_in a;memset(&a,0,sizeof(a));a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
  if(bind(fd,(struct sockaddr*)&a,sizeof(a))!=0){sr_hook_log("audio","tcp bind 127.0.0.1:%d failed errno=%d %s",port,errno,strerror(errno));close(fd);return -1;}
- if(listen(fd,4)!=0){close(fd);return -1;} sr_hook_log("audio","listening tcp 127.0.0.1:%d",port); return fd;}
+ if(listen(fd,8)!=0){close(fd);return -1;} sr_hook_log("audio","listening tcp 127.0.0.1:%d",port); return fd;}
+
+static NSString *sr_audio_diag_json(void) {
+    long nowMs = sr_now_ms();
+    long lastLoud = atomic_load(&gLastLoudMs);
+    long lastUp = atomic_load(&gLastUplinkMs);
+    // Refresh gate snapshot on demand.
+    int relayActive = sr_relay_active();
+    NSMutableArray *units = [NSMutableArray array];
+    long nowSec = (long)time(NULL);
+    char selFcc[5] = "none";
+    pthread_mutex_lock(&gUnitLock);
+    for (int i = 0; i < 48; i++) {
+        SRUnitStat *c = &gUnits[i];
+        if (!c->unit) continue;
+        if (gSelectedUnit && c->unit == gSelectedUnit && c->bus == gSelectedBus) {
+            sr_fourcc(c->subtype, selFcc);
+        }
+        if (nowSec - c->lastSeen > 30) continue;
+        char fcc[5]; sr_fourcc(c->subtype, fcc);
+        [units addObject:@{
+            @"unit": [NSString stringWithFormat:@"%p", c->unit],
+            @"bus": @(c->bus),
+            @"subtype": [NSString stringWithUTF8String:fcc],
+            @"rate": @(c->rate),
+            @"ch": @(c->ch),
+            @"bits": @(c->bits),
+            @"renders": @(c->renders),
+            @"peak": @(c->peakMilli),
+            @"recent": @(c->recentPeakMilli),
+            @"selected": @(gSelectedUnit == c->unit && gSelectedBus == c->bus),
+            @"loudAgoSec": @(c->lastLoud > 0 ? nowSec - c->lastLoud : -1),
+        }];
+    }
+    pthread_mutex_unlock(&gUnitLock);
+    pthread_mutex_lock(&gSockLock);
+    BOOL bridgeConn = (gClientFd >= 0);
+    pthread_mutex_unlock(&gSockLock);
+    NSDictionary *o = @{
+        @"ok": @YES,
+        @"proc": [NSString stringWithUTF8String:sr_proc_name()],
+        @"pid": @((int)getpid()),
+        @"bind18766": @(atomic_load(&gBind18766Ok) == 1),
+        @"bind18768": @(atomic_load(&gBind18768Ok) == 1),
+        @"bind18769": @(atomic_load(&gBind18769Ok) == 1),
+        @"hookMask": @(atomic_load(&gHookMask)),
+        @"renderCalls": @(atomic_load(&gRenderCalls)),
+        @"relayActive": @(relayActive == 1),
+        @"bypassFile": @(atomic_load(&gBypassFileExists) == 1),
+        @"flagFile": @(atomic_load(&gFlagFileExists) == 1),
+        @"flagAgeSec": @(atomic_load(&gFlagAgeSec)),
+        @"statBypassErrno": @(atomic_load(&gStatBypassErrno)),
+        @"statFlagErrno": @(atomic_load(&gStatFlagErrno)),
+        @"diag": @(sr_diag() == 1),
+        @"diagTone": @(atomic_load(&gDiagTone) == 1),
+        @"bridgeConnected": @(bridgeConn),
+        @"bridgeDisconnects": @(atomic_load(&gBridgeDisconnects)),
+        @"feederCount": @(atomic_load(&gFeederCount)),
+        @"feederActive": @(atomic_load(&gFeederActiveFd) >= 0),
+        @"downFrames": @(atomic_load(&gDownFrames)),
+        @"upFrames": @(atomic_load(&gUpFrames)),
+        @"downPeak": @(atomic_load(&gDownPeakMilli)),
+        @"upPeak": @(atomic_load(&gUpPeakMilli)),
+        @"fmtRate": @(atomic_load(&gFmtRate)),
+        @"fmtCh": @(atomic_load(&gFmtChannels)),
+        @"fmtBits": @(atomic_load(&gFmtBits)),
+        @"selectedUnit": gSelectedUnit ? [NSString stringWithFormat:@"%p", gSelectedUnit] : @"none",
+        @"selectedBus": @(gSelectedBus),
+        @"selectedSubtype": [NSString stringWithUTF8String:selFcc],
+        @"lastLoudAgoMs": @(lastLoud > 0 ? nowMs - lastLoud : -1),
+        @"lastUplinkAgoMs": @(lastUp > 0 ? nowMs - lastUp : -1),
+        @"units": units,
+    };
+    NSData *j = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+    return j ? [[NSString alloc] initWithData:j encoding:NSUTF8StringEncoding] : @"{}";
+}
+
+static void *diag_accept_loop(void *arg) {
+    int lfd = *(int *)arg; free(arg);
+    for (;;) {
+        int fd = accept(lfd, NULL, NULL);
+        if (fd < 0) { if (errno != EINTR) usleep(200 * 1000); continue; }
+#ifdef SO_NOSIGPIPE
+        int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        NSString *line = [sr_audio_diag_json() stringByAppendingString:@"\n"];
+        const uint8_t *b = (const uint8_t *)line.UTF8String;
+        if (b) (void)send_all(fd, b, strlen((const char *)b));
+        close(fd);
+    }
+    return NULL;
+}
+
+static void *audio_bind_retry_thread(void *arg) {
+    int port = *(int *)arg; free(arg);
+    for (int i = 0; i < 60; i++) {
+        int fd = bind_tcp(port);
+        if (fd >= 0) {
+            if (port == 18766) {
+                atomic_store(&gBind18766Ok, 1);
+                gListenFd = fd;
+                int *pa = (int *)malloc(sizeof(int)); *pa = fd;
+                pthread_t th; if (pthread_create(&th, NULL, accept_loop, pa) == 0) pthread_detach(th);
+            } else if (port == 18768) {
+                atomic_store(&gBind18768Ok, 1);
+                int *pa = (int *)malloc(sizeof(int)); *pa = fd;
+                pthread_t th; if (pthread_create(&th, NULL, feeder_accept_loop, pa) == 0) pthread_detach(th);
+            } else if (port == 18769) {
+                atomic_store(&gBind18769Ok, 1);
+                int *pa = (int *)malloc(sizeof(int)); *pa = fd;
+                pthread_t th; if (pthread_create(&th, NULL, diag_accept_loop, pa) == 0) pthread_detach(th);
+            }
+            sr_hook_log("audio", "tcp %d listening after %d retr%s", port, i, i == 1 ? "y" : "ies");
+            return NULL;
+        }
+        sleep(1);
+    }
+    sr_hook_log("audio", "tcp %d bind FAILED after 60s", port);
+    return NULL;
+}
+static void start_bind_retry(int port) {
+    int *p = (int *)malloc(sizeof(int)); *p = port;
+    pthread_t th; if (pthread_create(&th, NULL, audio_bind_retry_thread, p) == 0) pthread_detach(th);
+}
 static void start_audio_server(void) {
- int started=0; int tfd=bind_tcp(18766);
- if(tfd>=0){gListenFd=tfd;int *arg=(int*)malloc(sizeof(int));*arg=tfd;pthread_t th;if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th);started=1;}
- mkdir("/var/jb/tmp",0777); const char *paths[]={AUDIO_SOCK,AUDIO_SOCK_ALT};
- for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; int *arg=(int*)malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th); started=1;}
- if(started){pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);}
+    start_bind_retry(18766); // bridge PCM socket (protected against probes)
+    start_bind_retry(18768); // feeder IPC socket
+    start_bind_retry(18769); // read-only health/diag JSON (never touches bridge!)
+    mkdir("/var/jb/tmp",0777);
+    const char *paths[]={AUDIO_SOCK,AUDIO_SOCK_ALT};
+    for(int i=0;i<2;i++){int fd=bind_one(paths[i]); if(fd<0)continue; int *arg=(int*)malloc(sizeof(int));*arg=fd; pthread_t th; if(pthread_create(&th,NULL,accept_loop,arg)==0)pthread_detach(th);}
+    pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);
 }
 
 // Feeder processes (CommCenter/InCallService/MobilePhone/audiomxd/
@@ -324,17 +524,27 @@ static void *feeder_reader_primary(void *arg){ int fd=(int)(intptr_t)arg; uint8_
       sr_hook_log("audio","feeder active fd=%d (quiet claim)",fd);
     }
     sr_down_write(pcm,FRAME_SAMPLES); }
+  pthread_mutex_lock(&gFeederLock);
   if(atomic_load(&gFeederFd)==fd)atomic_store(&gFeederFd,-1);
   if(atomic_load(&gFeederActiveFd)==fd)atomic_store(&gFeederActiveFd,-1);
-  close(fd); return NULL; }
-static void *feeder_accept_loop(void *arg){ int lfd=*(int*)arg;
+  atomic_fetch_sub(&gFeederCount, 1);
+  close(fd);
+  pthread_mutex_unlock(&gFeederLock);
+  return NULL; }
+static void *feeder_accept_loop(void *arg){ int lfd=*(int*)arg; free(arg);
   for(;;){ int fd=accept(lfd,NULL,NULL); if(fd<0){usleep(200000);continue;}
+#ifdef SO_NOSIGPIPE
+    int one=1; setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
+#endif
     // Do not close the previous feeder: several comms processes connect
     // and closing the old one caused a reconnect loop every 1-2s
     // (device log 2026-12-23), starving downlink. Arbitration by
     // gFeederActiveFd forwards exactly one.
+    pthread_mutex_lock(&gFeederLock);
     atomic_store(&gFeederFd,fd);
-    sr_hook_log("audio","feeder process connected");
+    atomic_fetch_add(&gFeederCount, 1);
+    pthread_mutex_unlock(&gFeederLock);
+    sr_hook_log("audio","feeder process connected fd=%d", fd);
     pthread_t th; if(pthread_create(&th,NULL,feeder_reader_primary,(void*)(intptr_t)fd)==0)pthread_detach(th); } return NULL; }
 static void *feeder_client_loop(void *arg){ (void)arg;
   for(;;){ int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){sleep(2);continue;}
@@ -479,8 +689,9 @@ static int sr_select_source(AudioUnit unit, UInt32 bus, int rate, float peak, ui
     if(rate>16000 && selRate==16000) take=0; }
   if(take){
     gSelectedUnit=(void*)unit; gSelectedBus=bus; gSelectedSince=now;
-    sr_hook_log("audio","selected downlink unit %p bus=%u subtype=%c%c%c%c rate=%d peak=%d/1000",unit,bus,
-      (char)(subtype>>24),(char)(subtype>>16),(char)(subtype>>8),(char)subtype,rate,(int)(peak*1000));
+    char selFcc[5]; sr_fourcc(subtype, selFcc);
+    sr_hook_log("audio","selected downlink unit %p bus=%u subtype=%s rate=%d peak=%d/1000",unit,bus,
+      selFcc,rate,(int)(peak*1000));
     return 1;
   }
   return 0;
@@ -558,7 +769,8 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
                                      const AudioTimeStamp *ts, UInt32 bus,
                                      UInt32 frames, AudioBufferList *ioData) {
     OSStatus st = orig_AudioUnitRender(unit, flags, ts, bus, frames, ioData);
-    if (st != noErr || ioData == NULL || frames == 0 || ioData->mNumberBuffers < 1) return st;
+    if (st != noErr || ioData == NULL || frames == 0 || ioData->mNumberBuffers < 1 || !ioData->mBuffers[0].mData) return st;
+    atomic_fetch_add(&gRenderCalls, 1);
     if (!sr_relay_active()) return st; // BYPASS: normal iPhone 7 call, untouched
     AudioStreamBasicDescription fmt;
     if (!query_format(unit,bus,&fmt)) {
@@ -583,10 +795,10 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
         uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
         if(count==0)return st;
         SRUnitStat *ust=unit_stat(unit,bus,rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
-        if(ust->renders%250==0) sr_hook_log("audio","unit %p bus=%u subtype=%c%c%c%c rate=%d ch=%d bits=%d renders=%ld peak=%d/1000 recent=%d/1000 selected=%d",
-          unit,bus,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,
+        if(ust->renders%250==0) { char ufcc[5]; sr_fourcc(ust->subtype, ufcc); sr_hook_log("audio","unit %p bus=%u subtype=%s rate=%d ch=%d bits=%d renders=%ld peak=%d/1000 recent=%d/1000 selected=%d",
+          unit,bus,ufcc,
           rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,ust->renders,ust->peakMilli,ust->recentPeakMilli,
-          (gSelectedUnit==(void*)unit && gSelectedBus==bus)?1:0);
+          (gSelectedUnit==(void*)unit && gSelectedBus==bus)?1:0); }
         uint32_t subtype=ust->subtype;
         int isFinal=(subtype=='defr'||subtype=='genr'||subtype=='ahal');
         int selected=sr_select_source(unit,bus,rate,peak,subtype);
@@ -613,8 +825,8 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
         uint32_t styp=unit_subtype(unit); if(gSelectedUnit && gSelectedUnit!=(void*)unit && styp!='vpio' && styp!='rioc'){
           float pk=0; float tmp2[64]; buffer_to_mono(ioData,frames<64?frames:64,&fmt,tmp2,64,&pk);
           SRUnitStat *ust=unit_stat(unit,bus,rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,pk);
-          if(ust->renders%250==0) sr_hook_log("audio","unit %p bus=1 subtype=%c%c%c%c rate=%d peak=%d/1000 selected=0 (no inject)",unit,
-            (char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,rate,(int)(pk*1000));
+          if(ust->renders%250==0) { char ufcc[5]; sr_fourcc(ust->subtype, ufcc); sr_hook_log("audio","unit %p bus=1 subtype=%s rate=%d peak=%d/1000 selected=0 (no inject)",unit,
+            ufcc,rate,(int)(pk*1000)); }
           return st;
         }
         if(!gIsPrimary && sr_now_ms()-atomic_load(&gLastLoudMs)>5000) return st; // feeder injects only if it is the capturing process
@@ -649,8 +861,8 @@ static OSStatus hook_AudioUnitProcess(AudioUnit unit, AudioUnitRenderActionFlags
             float src[4096],peak=0; uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
             sr_diag_dump("process",unit,90,frames,ioData,&fmt,peak);
             SRUnitStat *ust=unit_stat(unit,90,(int)fmt.mSampleRate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
-            if(ust->renders%250==0) sr_hook_log("audio","process unit %p subtype=%c%c%c%c rate=%d renders=%ld peak=%d/1000",
-              unit,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,(int)fmt.mSampleRate,ust->renders,ust->peakMilli);
+            if(ust->renders%250==0) { char ufcc[5]; sr_fourcc(ust->subtype, ufcc); sr_hook_log("audio","process unit %p subtype=%s rate=%d renders=%ld peak=%d/1000",
+              unit,ufcc,(int)fmt.mSampleRate,ust->renders,ust->peakMilli); }
             if(sr_select_source(unit,90,(int)fmt.mSampleRate,peak,ust->subtype))
                 sr_capture_forward(unit,90,src,count,(int)fmt.mSampleRate,peak,ioData);
         }
@@ -658,18 +870,18 @@ static OSStatus hook_AudioUnitProcess(AudioUnit unit, AudioUnitRenderActionFlags
     return st;
 }
 typedef struct { AudioUnit unit; UInt32 element; AURenderCallback proc; void *refCon; int used; } SRCbEntry;
-static SRCbEntry gCbs[64]; static pthread_mutex_t gCbLock = PTHREAD_MUTEX_INITIALIZER;
+static SRCbEntry gCbs[128]; static pthread_mutex_t gCbLock = PTHREAD_MUTEX_INITIALIZER;
 static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *ioData){
     SRCbEntry *e=(SRCbEntry*)refCon;
     OSStatus st = e->proc ? e->proc(e->refCon, flags, ts, bus, frames, ioData) : noErr;
-    if(st==noErr && ioData && frames && e->unit && sr_relay_active() && !sr_diag()){ // diag: no IO callback capture
+    if(st==noErr && ioData && frames && ioData->mNumberBuffers > 0 && ioData->mBuffers[0].mData && e->unit && sr_relay_active() && !sr_diag()){ // diag: no IO callback capture
         AudioStreamBasicDescription fmt;
         if(query_format(e->unit,e->element,&fmt) && fmt.mSampleRate>0){
             float src[4096],peak=0; uint32_t count=buffer_to_mono(ioData,frames,&fmt,src,4096,&peak);
             UInt32 cbus=50+e->element;
             SRUnitStat *ust=unit_stat(e->unit,cbus,(int)fmt.mSampleRate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
-            if(ust->renders%250==0) sr_hook_log("audio","callback unit %p elem=%u subtype=%c%c%c%c rate=%d renders=%ld peak=%d/1000",
-              e->unit,e->element,(char)(ust->subtype>>24),(char)(ust->subtype>>16),(char)(ust->subtype>>8),(char)ust->subtype,(int)fmt.mSampleRate,ust->renders,ust->peakMilli);
+            if(ust->renders%250==0) { char ufcc[5]; sr_fourcc(ust->subtype, ufcc); sr_hook_log("audio","callback unit %p elem=%u subtype=%s rate=%d renders=%ld peak=%d/1000",
+              e->unit,e->element,ufcc,(int)fmt.mSampleRate,ust->renders,ust->peakMilli); }
             if(e->element!=1 && sr_select_source(e->unit,cbus,(int)fmt.mSampleRate,peak,ust->subtype))
                 sr_capture_forward(e->unit,cbus,src,count,(int)fmt.mSampleRate,peak,ioData);
         }
@@ -678,8 +890,8 @@ static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, c
 }
 static OSStatus (*orig_AudioUnitInitialize)(AudioUnit);
 static OSStatus hook_AudioUnitInitialize(AudioUnit unit){
-    uint32_t styp=unit_subtype(unit);
-    sr_hook_log("audio","AudioUnitInitialize unit %p subtype=%c%c%c%c",unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp);
+    char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
+    sr_hook_log("audio","AudioUnitInitialize unit %p subtype=%s",unit,ufcc);
     return orig_AudioUnitInitialize(unit);
 }
 
@@ -693,20 +905,24 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id
     if (id == kAudioUnitProperty_StreamFormat && data && size >= sizeof(AudioStreamBasicDescription)) {
         const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)data;
         if (asbd->mSampleRate > 0) atomic_store(&gHwRate, (int)asbd->mSampleRate);
-        uint32_t styp=unit_subtype(unit);
-        sr_hook_log("audio","SetFormat unit %p subtype=%c%c%c%c scope=%u elem=%u rate=%d ch=%u bits=%u flags=0x%x",
-          unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,scope,element,(int)asbd->mSampleRate,asbd->mChannelsPerFrame,asbd->mBitsPerChannel,(unsigned)asbd->mFormatFlags);
+        char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
+        sr_hook_log("audio","SetFormat unit %p subtype=%s scope=%u elem=%u rate=%d ch=%u bits=%u flags=0x%x",
+          unit,ufcc,scope,element,(int)asbd->mSampleRate,asbd->mChannelsPerFrame,asbd->mBitsPerChannel,(unsigned)asbd->mFormatFlags);
     }
     if ((id == kAudioUnitProperty_SetRenderCallback || id == kAudioOutputUnitProperty_SetInputCallback)
         && data && size >= sizeof(AURenderCallbackStruct)) {
         const AURenderCallbackStruct *cb=(const AURenderCallbackStruct*)data;
-        uint32_t styp=unit_subtype(unit);
-        sr_hook_log("audio","SetCallback id=%u unit %p subtype=%c%c%c%c scope=%u elem=%u proc=%p",
-          id,unit,(char)(styp>>24),(char)(styp>>16),(char)(styp>>8),(char)styp,scope,element,(void*)cb->inputProc);
-        if(cb->inputProc && !sr_diag() && (void*)cb->inputProc != (void*)sr_cb_wrapper){
+        char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
+        sr_hook_log("audio","SetCallback id=%u unit %p subtype=%s scope=%u elem=%u proc=%p",
+          id,unit,ufcc,scope,element,(void*)cb->inputProc);
+        if (!cb->inputProc) {
+            pthread_mutex_lock(&gCbLock);
+            for(int i=0;i<128;i++) if(gCbs[i].used && gCbs[i].unit==unit && gCbs[i].element==element){ gCbs[i].used=0; gCbs[i].proc=NULL; gCbs[i].refCon=NULL; }
+            pthread_mutex_unlock(&gCbLock);
+        } else if(!sr_diag() && (void*)cb->inputProc != (void*)sr_cb_wrapper){
             pthread_mutex_lock(&gCbLock); SRCbEntry *e=NULL;
-            for(int i=0;i<64;i++) if(gCbs[i].used && gCbs[i].unit==unit && gCbs[i].element==element){e=&gCbs[i];break;}
-            if(!e) for(int i=0;i<64;i++) if(!gCbs[i].used){e=&gCbs[i];break;}
+            for(int i=0;i<128;i++) if(gCbs[i].used && gCbs[i].unit==unit && gCbs[i].element==element){e=&gCbs[i];break;}
+            if(!e) for(int i=0;i<128;i++) if(!gCbs[i].used){e=&gCbs[i];break;}
             if(e){ e->used=1; e->unit=unit; e->element=element; e->proc=cb->inputProc; e->refCon=cb->inputProcRefCon; }
             pthread_mutex_unlock(&gCbLock);
             if(e){ AURenderCallbackStruct wrap; wrap.inputProc=(AURenderCallback)sr_cb_wrapper; wrap.inputProcRefCon=e;
@@ -730,9 +946,6 @@ static void sr_audio_init(void) {
     sr_ring_init(&gDownRing, 32000);
     if (gIsPrimary) {
         start_audio_server();
-        int ffd=bind_tcp(18768);
-        if(ffd>=0){int *arg=(int*)malloc(sizeof(int));*arg=ffd;pthread_t th;
-          if(pthread_create(&th,NULL,feeder_accept_loop,arg)==0)pthread_detach(th);}
     } else {
         sr_hook_log("audio","feeder mode in %s",sr_proc_name());
         pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);
@@ -748,7 +961,14 @@ static void sr_audio_init(void) {
                    (void **)&orig_AudioUnitProcess);
     MSHookFunction((void *)AudioUnitInitialize, (void *)hook_AudioUnitInitialize,
                    (void **)&orig_AudioUnitInitialize);
-    sr_hook_log("audio", "hooks installed render=%p setprop=%p",
-                (void *)orig_AudioUnitRender, (void *)orig_AudioUnitSetProperty);
+    int mask = 0;
+    if (orig_AudioUnitRender) mask |= 1;
+    if (orig_AudioUnitSetProperty) mask |= 2;
+    if (orig_AudioUnitGetProperty) mask |= 4;
+    if (orig_AudioUnitProcess) mask |= 8;
+    if (orig_AudioUnitInitialize) mask |= 16;
+    atomic_store(&gHookMask, mask);
+    sr_hook_log("audio", "hooks installed mask=0x%x render=%p setprop=%p",
+                mask, (void *)orig_AudioUnitRender, (void *)orig_AudioUnitSetProperty);
     (void)gActive;
 }

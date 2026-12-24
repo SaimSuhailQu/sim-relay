@@ -10,8 +10,8 @@ set -e
 
 JB=/var/jb
 REPO=https://raw.githubusercontent.com/SaimSuhailQu/sim-relay/main/iphone7-gateway
-REL=https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.8
-DEB=com.simrelay.iphone7gateway_0.6.8_iphoneos-arm64.deb
+REL=https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.13
+DEB=com.simrelay.iphone7gateway_0.7.3_iphoneos-arm64.deb
 
 if [ "$(id -u)" != "0" ]; then
     echo "ERROR: run this as root. Type 'su' first (default password: alpine)." >&2
@@ -44,7 +44,11 @@ echo "== Downloading tweak package"
 curl -fL --retry 3 -o "$TMP/$DEB" "$REL/$DEB"
 
 echo "== Installing tweak package"
+touch "$JB/tmp/.simrelay_installing"
+trap 'rm -f "$JB/tmp/.simrelay_installing"' EXIT INT TERM
+"$DPKG" --configure -a 2>&1 || true
 "$DPKG" -i "$TMP/$DEB"
+rm -f "$JB/tmp/.simrelay_installing"
 
 echo "== Downloading bridge and LaunchDaemon"
 curl -fsSL --retry 3 -o "$TMP/simrelay_bridge.py" "$REPO/bridge/simrelay_bridge.py"
@@ -54,21 +58,26 @@ mkdir -p "$JB/usr/local/bin" "$JB/Library/LaunchDaemons" "$JB/etc/simrelay" "$JB
 chmod 700 "$JB/etc/simrelay" 2>/dev/null || true
 install -m 755 "$TMP/simrelay_bridge.py" "$JB/usr/local/bin/simrelay_bridge.py"
 install -m 644 "$TMP/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist"
+chown root:wheel "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || chown 0:0 "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
+chmod 644 "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
+
+echo "== Checking TLS CA bundle for internet relay"
+"$PY" -c "import os,ssl; p=ssl.get_default_verify_paths(); ok=bool((p.cafile and os.path.exists(p.cafile)) or (p.capath and os.path.isdir(p.capath))); print('TLS CA OK' if ok else 'WARN: install ca-certificates in Sileo for wss:// relay', p.cafile, p.capath)" 2>&1 || true
 
 echo "== Reloading tweak daemons"
 killall -9 callservicesd mediaserverd 2>/dev/null || true
 
-echo "== Starting bridge"
+echo "== Starting helper and bridge"
+launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
 launchctl bootout system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" 2>/dev/null || true
 launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" || true
 launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null || true
 sleep 3
 
 echo "== Status"
-ls -la "$JB/tmp"/simrelay_* 2>/dev/null || echo "(no simrelay files in $JB/tmp yet)"
-echo "--- config: $JB/etc/simrelay/gateway.json"
-cat "$JB/etc/simrelay/gateway.json" 2>/dev/null || echo "(config not created yet)"
+"$PY" -c "import socket; [print('LEG',n,p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('tel-sb',18767),('audio-diag',18769)]]"
+"$PY" -c "import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18767))==0 else 1)" || echo "NOTE: Run 'launchctl reboot userspace' (or sbreload) so SpringBoard (18767) and audio feeders load the tweak."
 echo "--- log: $JB/tmp/simrelay_bridge.log"
 tail -n 15 "$JB/tmp/simrelay_bridge.log" 2>/dev/null || true
 echo
-echo "Done. Use the 'code' and 'secret' above to pair."
+echo "Done. Open SIM Relay GW app to see QR/pairing and run Doctor."

@@ -31,16 +31,14 @@ and web client pair with it the same way.
 
 ## Gateway app (no laptop, TrollStore)
 
-Download `SIMRelayGateway.ipa` from the **iphone7-gateway-app-v0.5.8**
+Download `SimRelayGateway-0.5.13.ipa` from the **iphone7-gateway-app-v0.5.13**
 GitHub release (built by `.github/workflows/iphone7-gateway-app.yml`),
 open it in TrollStore on the jailbroken iPhone 7, then in the app tap
-**Install / Repair Gateway**. The app carries the tweak .deb, bridge,
-LaunchDaemon plist and installer inside itself and runs the installer
-as root (persona spawn; if root is denied it shows the exact output).
-Status, pairing QR/code/host/relay, logs, bridge controls, socket ping
-and a dial test (reads the tweak `dial_ack`) are in the app.
-Prerequisite stays: Dopamine jailbroken + Python 3 from Sileo.
-Untested on a real iPhone 7 until device report.
+**Install / Repair**, then **Userspace Reboot** (or **Respring**) so
+`SpringBoard` (port `18767`) and audio feeder processes load the tweak,
+then tap **Run Doctor (Find Culprit)**.
+Prerequisite stays: Dopamine jailbroken + **ElleKit**, **Python 3**, and
+**ca-certificates** (for `wss://` internet relay) from Sileo.
 
 ## Install
 
@@ -156,8 +154,9 @@ bundle-ID filters reliably); each hook constructor runs only in its own
 daemon and logs injection/bind results to `/var/jb/tmp/simrelay_hook.log`.
 
 **One-time, no laptop:** download
-`com.simrelay.iphone7gateway_0.6.8_iphoneos-arm64.deb` from the
-`iphone7-gateway-v0.5.8` release in Safari on the iPhone 7, open with
-Filza/Sileo -> Install (ElleKit + Python 3 first), userspace reboot if
-asked. Then install `SimRelayGateway-0.5.8.ipa` via TrollStore, Refresh
-(helper row alive), Install/Repair, Socket Ping, Dial Test.
+`com.simrelay.iphone7gateway_0.7.3_iphoneos-arm64.deb` from the
+`iphone7-gateway-v0.5.13` release in Safari on the iPhone 7, open with
+Filza/Sileo -> Install (ElleKit + Python 3 + `ca-certificates` first),
+userspace reboot if asked. Then install `SimRelayGateway-0.5.13.ipa` via
+TrollStore, tap **Run Doctor (Find Culprit)** to verify ports `18765`,
+`18767`, and `18769`.

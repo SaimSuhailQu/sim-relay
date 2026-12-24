@@ -21,17 +21,20 @@ chmod 755 /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib 2>
 # so ln -sf replaced the dpkg-owned dylib with a symlink to itself and
 # Sileo reported the tweak corrupt/missing. dpkg already put files in place.
 ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* 2>&1 || true
+chown root:wheel /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null || chown 0:0 /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null || true
+chmod 644 /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null || true
 chmod 755 /var/jb/usr/local/bin/simrelay_bridge.py 2>/dev/null || true
 # Old bridge logged the pairing secret: purge old logs on install.
 : > /var/jb/tmp/simrelay_bridge.log 2>/dev/null || true
-# KEEP the pairing secret across installs. Rotating it on every install
-# made the paired XS fail decrypt ("encrypted message failed verification").
-# Create it only when it is missing. Manual rotate stays available in helper.
-/var/jb/usr/bin/python3 -c "import json,secrets,os; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)) if os.path.exists(p) else {}; made=not c.get('secret'); c['secret']=c.get('secret') or secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); os.chmod(p,0o600); print('pairing secret created' if made else 'pairing secret kept - XS stays paired')" 2>&1 || echo "secret step failed"
-# Do NOT bootout/kickstart helper now: when Install/Repair runs dpkg via
-# the helper, killing helper kills dpkg mid-configure -> half-configured.
-# Defer daemon restarts until dpkg has finished.
-nohup sh -c 'sleep 10; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null; killall -9 callservicesd mediaserverd 2>/dev/null; echo "deferred restarts done $(date)" >>/var/jb/tmp/simrelay_postinst.log' >/dev/null 2>&1 &
-echo "deferred bridge/daemon restart scheduled (10s, helper NOT kickstarted: killing helper mid-install half-configured dpkg)"
+# KEEP the pairing secret across installs and normalize pairing code to uppercase.
+/var/jb/usr/bin/python3 -c "import json,secrets,os; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)) if os.path.exists(p) else {}; made=not c.get('secret'); c['secret']=c.get('secret') or secrets.token_hex(16); c['code']=str(c['code']).strip().upper() if c.get('code') else c.get('code',''); json.dump(c,open(p,'w'),indent=2); os.chmod(p,0o600); print('pairing secret created' if made else 'pairing secret kept - XS stays paired')" 2>&1 || echo "secret step failed"
+# Do NOT double-restart when install-on-phone.sh is already managing restarts.
+if [ -f /var/jb/tmp/.simrelay_installing ]; then
+  echo "install-on-phone.sh detected - skipping deferred postinst restarts to prevent double-kill race"
+else
+  # Do NOT bootout/kickstart helper mid-install. Defer daemon restarts until dpkg finishes.
+  nohup sh -c 'sleep 10; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null; killall -9 callservicesd mediaserverd 2>/dev/null; echo "deferred restarts done $(date)" >>/var/jb/tmp/simrelay_postinst.log' >/dev/null 2>&1 &
+  echo "deferred bridge/daemon restart scheduled (10s). Respring or Userspace Reboot afterward so SpringBoard (18767) and feeder processes load the new hook."
+fi
 ls -la /var/jb/tmp/simrelay_* 2>/dev/null || true
 exit 0

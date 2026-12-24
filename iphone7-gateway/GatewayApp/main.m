@@ -44,18 +44,15 @@ int posix_spawnattr_set_persona_gid_np(posix_spawnattr_t *attr, gid_t gid);
 
 static NSString *const kJB = @"/var/jb";
 static NSString *const kCtrlSock = @"tcp:18765";
-static NSString *const kAudioSockTCP = @"tcp:18766";
-static NSString *const kAudioSock = @"/var/jb/tmp/simrelay_audio.sock";
+static NSString *const kSpringBoardSock = @"tcp:18767";
+static NSString *const kAudioDiagSock = @"tcp:18769";
 static NSString *const kConfigPath = @"/var/jb/etc/simrelay/gateway.json";
 static NSString *const kBridgeLog = @"/var/jb/tmp/simrelay_bridge.log";
 static NSString *const kBridgeOutLog = @"/var/jb/tmp/simrelay_bridge.out.log";
-static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist";
-static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.12/com.simrelay.iphone7gateway_0.7.2_iphoneos-arm64.deb";
-static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.5.12";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.13/com.simrelay.iphone7gateway_0.7.3_iphoneos-arm64.deb";
+static NSString *const kAppVersion = @"0.5.13";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -465,14 +462,13 @@ static UIColor *kBad(void)     { return SRColor(0xF87171); }
 // Root helper daemon client. Persona spawn is denied on device
 // (2026-12-22 screenshot: Operation not permitted, uid 501), so root work
 // goes to simrelay-helper (LaunchDaemon in the .deb, uid 0).
-// Dial/Ping retry: right after Repair/install, callservicesd is restarting
-// and 18765 refuses for a few seconds. Old code failed instantly
-// ("control refused, no call"). Retry connect for up to 25s.
+// Dial/Ping retry: right after Repair/install, callservicesd may restart
+// briefly; retry connect for up to 10s without appearing frozen.
 static NSDictionary *SRSocketExchangeRetry(NSString *path, NSString *jsonLine,
                                       NSTimeInterval seconds,
                                       BOOL (^stop)(NSDictionary *json, NSString *line)) {
     NSDictionary *r = nil;
-    for (int i = 0; i < 25; i++) {
+    for (int i = 0; i < 10; i++) {
         r = SRSocketExchange(path, jsonLine, seconds, stop);
         if ([r[@"connected"] boolValue]) return r;
         sleep(1);
@@ -771,7 +767,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 @property (nonatomic, strong) UILabel *qrPlaceholder;
 @property (nonatomic, copy) NSString *lastActionTitle;
 @property (nonatomic, copy) NSString *lastActionOutput;
+@property (nonatomic, copy) NSString *lastDoctorOutput;
 @property (nonatomic, copy) NSString *bridgeLogTail;
+@property (nonatomic, strong) UILabel *verdictLabel;
 @property (nonatomic, strong) NSArray<NSDictionary *> *statusEntries;
 @property (nonatomic, copy) NSString *pairingPayload;
 @property (nonatomic, copy) NSString *pairingCode;
@@ -893,23 +891,18 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     ]];
 
     // Title
-    [self.stack addArrangedSubview:[self label:@"SIM Relay — iPhone 7 Gateway"
-                                          size:24 weight:UIFontWeightBold color:kText() mono:NO]];
-    [self.stack addArrangedSubview:[self label:@"≋≋≋  ≋≋≋  ≋≋≋  ≋≋≋  ≋≋≋  ≋≋≋"
-                                          size:14 weight:UIFontWeightRegular color:kAccent() mono:YES]];
-    [self.stack addArrangedSubview:[self label:@"~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~"
-                                          size:12 weight:UIFontWeightRegular color:kMuted() mono:YES]];
-    [self.stack addArrangedSubview:[self label:
-        [NSString stringWithFormat:@"Gateway app v%@ · Same look as SIM Relay on your other iPhone. "
-         "Tap Install / Repair, then pair. If something is wrong, the app says what to do next in plain words.", kAppVersion]
-        size:13 weight:UIFontWeightRegular color:kMuted() mono:NO]];
+    [self.stack addArrangedSubview:[self label:[NSString stringWithFormat:@"SIM Relay — iPhone 7 Gateway v%@", kAppVersion]
+                                          size:22 weight:UIFontWeightBold color:kText() mono:NO]];
 
-    // Honest-status banner
-    UIStackView *warn = [self cardWithTitle:nil];
-    [warn addArrangedSubview:[self label:
-        @"Start here: tap Install / Repair Gateway. Then Socket Ping, then Dial Test. "
-         "Do not run Install during a live call. Technical details are in Logs at the bottom."
-        size:13 weight:UIFontWeightRegular color:kWarn() mono:NO]];
+    // Doctor verdict card (plain-English culprit summary)
+    UIStackView *verdictCard = [self cardWithTitle:@"CULPRIT / DIAGNOSTICS"];
+    self.verdictLabel = [self label:@"Tap Run Doctor to inspect callservicesd (18765), SpringBoard tel (18767), mediaserverd audio-diag (18769), bypass/gate flags, TLS CA bundle, and bridge log."
+                              size:13 weight:UIFontWeightRegular color:kWarn() mono:NO];
+    [verdictCard addArrangedSubview:self.verdictLabel];
+    [verdictCard addArrangedSubview:[self buttonRow:@[
+        [self button:@"Run Doctor (Find Culprit)" action:@selector(doctorTapped) accent:YES],
+        [self button:@"Copy Diagnostics" action:@selector(copyDiagnosticsTapped) accent:NO],
+    ]]];
 
     // Busy line
     UIStackView *busyRow = [[UIStackView alloc] init];
@@ -939,45 +932,41 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     ]];
     [self.stack addArrangedSubview:pill];
 
-    // Actions
-    UIStackView *actions = [self cardWithTitle:@"ACTIONS"];
-    [actions addArrangedSubview:[self button:@"Install / Repair Gateway"
-                                      action:@selector(installTapped) accent:YES]];
-    [actions addArrangedSubview:[self label:
-        @"Normal calls on this iPhone 7 are untouched automatically. "
-         "If voice is ever wrong, tap Normal Calls (kill switch): relay "
-         "voice off, normal calls restored at once."
-        size:12 weight:UIFontWeightRegular color:kMuted() mono:NO]];
+    // Actions (stripped to working controls + debugging tools only)
+    UIStackView *actions = [self cardWithTitle:@"SETUP & REPAIR"];
     [actions addArrangedSubview:[self buttonRow:@[
-        [self button:@"Normal Calls (kill switch)" action:@selector(bypassOnTapped) accent:YES],
-        [self button:@"Relay Audio ON" action:@selector(bypassOffTapped) accent:NO],
+        [self button:@"Install / Repair" action:@selector(installTapped) accent:YES],
+        [self button:@"Repair Sockets" action:@selector(repairTapped) accent:NO],
     ]]];
     [actions addArrangedSubview:[self buttonRow:@[
-        [self button:@"Diag ON" action:@selector(diagOnTapped) accent:NO],
-        [self button:@"Diag OFF" action:@selector(diagOffTapped) accent:NO],
-        [self button:@"Diag Tone" action:@selector(diagToneTapped) accent:NO],
+        [self button:@"Respring (load 18767)" action:@selector(respringTapped) accent:NO],
+        [self button:@"Userspace Reboot" action:@selector(userspaceTapped) accent:NO],
     ]]];
     [actions addArrangedSubview:[self buttonRow:@[
         [self button:@"Start Bridge" action:@selector(startTapped) accent:NO],
+        [self button:@"Restart Bridge" action:@selector(restartTapped) accent:NO],
         [self button:@"Stop Bridge" action:@selector(stopTapped) accent:NO],
     ]]];
-    [actions addArrangedSubview:[self buttonRow:@[
-        [self button:@"Restart Bridge" action:@selector(restartTapped) accent:NO],
-        [self button:@"Refresh" action:@selector(refreshTapped) accent:NO],
+    [actions addArrangedSubview:[self button:@"Refresh Status (safe, never kills audio)"
+                                      action:@selector(refreshTapped) accent:NO]];
+
+    UIStackView *audioCard = [self cardWithTitle:@"AUDIO & DEBUG SWITCHES"];
+    [audioCard addArrangedSubview:[self buttonRow:@[
+        [self button:@"Relay Audio ON" action:@selector(bypassOffTapped) accent:NO],
+        [self button:@"Bypass (Normal Calls)" action:@selector(bypassOnTapped) accent:NO],
     ]]];
-    [actions addArrangedSubview:[self button:@"Check Update (TrollStore one-tap)"
-                                      action:@selector(updateTapped) accent:NO]];
-    [actions addArrangedSubview:[self label:
-        @"Socket Ping and Dial Test connect to the tweak control socket, which "
-         "briefly displaces the bridge's control connection. The bridge "
-         "reconnects on its own (~1s). Do not test during a live call."
-        size:12 weight:UIFontWeightRegular color:kMuted() mono:NO]];
-    [actions addArrangedSubview:[self buttonRow:@[
-        [self button:@"Repair Helper + Sockets" action:@selector(repairTapped) accent:NO],
-        [self button:@"Userspace Reboot" action:@selector(userspaceTapped) accent:NO],
+    [audioCard addArrangedSubview:[self buttonRow:@[
+        [self button:@"Diag ON" action:@selector(diagOnTapped) accent:NO],
+        [self button:@"Diag OFF" action:@selector(diagOffTapped) accent:NO],
     ]]];
-    [actions addArrangedSubview:[self button:@"Socket Ping"
-                                      action:@selector(pingTapped) accent:NO]];
+    [audioCard addArrangedSubview:[self buttonRow:@[
+        [self button:@"Diag Tone ON" action:@selector(diagToneTapped) accent:NO],
+        [self button:@"Diag Tone OFF" action:@selector(diagToneOffTapped) accent:NO],
+    ]]];
+    [audioCard addArrangedSubview:[self buttonRow:@[
+        [self button:@"Socket Ping" action:@selector(pingTapped) accent:NO],
+        [self button:@"Send Tone to XS" action:@selector(testToneTapped) accent:NO],
+    ]]];
     self.numberField = [[UITextField alloc] init];
     self.numberField.placeholder = @"Dial test number, e.g. +923001234567";
     self.numberField.keyboardType = UIKeyboardTypePhonePad;
@@ -992,12 +981,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     self.numberField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)];
     self.numberField.leftViewMode = UITextFieldViewModeAlways;
     [self.numberField.heightAnchor constraintEqualToConstant:48].active = YES;
-    [actions addArrangedSubview:self.numberField];
-    [actions addArrangedSubview:[self buttonRow:@[
-        [self button:@"Dial Test" action:@selector(dialTapped) accent:NO],
-        [self button:@"Send Tone to XS" action:@selector(testToneTapped) accent:NO],
-        [self button:@"Copy Diagnostics" action:@selector(copyDiagnosticsTapped) accent:NO],
-    ]]];
+    [audioCard addArrangedSubview:self.numberField];
+    [audioCard addArrangedSubview:[self button:@"Dial Test (checks 18765->18767 only; dial from XS for audio)"
+                                        action:@selector(dialTapped) accent:NO]];
 
     // Pairing
     UIStackView *pair = [self cardWithTitle:@"PAIRING (from /var/jb/etc/simrelay/gateway.json)"];
@@ -1058,8 +1044,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self addStatusRow:status key:@"jailbreak" title:@"Jailbreak (/var/jb)"];
     [self addStatusRow:status key:@"python" title:@"Python 3 (/var/jb/usr/bin/python3)"];
     [self addStatusRow:status key:@"tweak" title:@"Tweak package (dpkg)"];
-    [self addStatusRow:status key:@"ctrl" title:@"Control socket"];
-    [self addStatusRow:status key:@"audio" title:@"Audio socket"];
+    [self addStatusRow:status key:@"ctrl" title:@"Control link (callservicesd 18765)"];
+    [self addStatusRow:status key:@"sb" title:@"Dial link (SpringBoard 18767)"];
+    [self addStatusRow:status key:@"audio" title:@"Audio diag (mediaserverd 18769)"];
     [self addStatusRow:status key:@"helper" title:@"Root helper daemon"];
     [self addStatusRow:status key:@"bridge" title:@"Bridge daemon (launchctl)"];
     [self addStatusRow:status key:@"logfresh" title:@"Bridge log freshness"];
@@ -1080,26 +1067,12 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.12)");
-    [self setBusy:NO text:@"Ready. Checking helper, auto-reviving if needed..."];
-    // Auto-revive helper once per launch, background, guarded timeouts.
-    // Route: sudo NOPASSWD exact revive script (deb-installed), then
-    // launchctl/persona/direct-spawn fallbacks in SRReviveHelper.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
-        @try {
-            NSString *log = @"";
-            if (!SRHelperAlive())
-                log = SRReviveHelper([[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"gateway"]);
-            // Full auto-repair on launch: bridge + sockets ensured, no taps.
-            NSDictionary *ens = SRHelperAlive() ? SRHelperRequest(@{@"cmd": @"ensure_all"}, 60) : nil;
-            NSString *out = [NSString stringWithFormat:@"%@\n== auto ensure_all ==\n%@", log, ens[@"output"] ?: @"(helper unreachable)"];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.lastActionTitle = @"Auto-repair on launch";
-                self.lastActionOutput = out;
-                [self updateLogView]; [self refreshStatus];
-            });
-        } @catch (NSException *e) { SRBreadcrumb([NSString stringWithFormat:@"auto-revive exception %@", e.reason]); }
-    });
+    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.13)");
+    [self setBusy:NO text:@"Checking status (read-only)..."];
+    // Read-only refresh on launch: never spawns/restarts behind the user's
+    // back and never probes 18766. Use Repair / Respring / Userspace Reboot
+    // explicitly when Doctor points out a missing leg.
+    [self refreshStatus];
     // UI heartbeat: if watchdog/jetsam kills us, last heartbeat in Logs
     // shows exactly when main thread stopped responding.
     __block int beats = 0;
@@ -1299,21 +1272,52 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     }];
 }
 
-- (void)updateTapped {
-    // TrollStore one-tap install scheme; URL is this version's IPA.
-    // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.12/SimRelayGateway-0.5.12.ipa";
-    NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
-                     [NSCharacterSet URLQueryAllowedCharacterSet]];
-    NSURL *url = [NSURL URLWithString:
-        [NSString stringWithFormat:@"apple-magnifier://install?url=%@", enc]];
-    SRBreadcrumb([NSString stringWithFormat:@"update tap %@", url]);
-    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL ok) {
-        if (!ok) {
-            [self showAlert:@"TrollStore link did not open"
-                    message:[NSString stringWithFormat:
-                @"Open this link in Safari instead:\n%@", ipa]];
+- (void)respringTapped {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Respring SpringBoard?"
+        message:@"Reloads SpringBoard so the tel: dialing hook on port 18767 loads. Do not run during a live call."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Respring" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [self bridgeHelperAction:@"Respring SpringBoard" cmd:@"restart_springboard"];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)doctorTapped {
+    [self performAction:@"Run Doctor (Find Culprit)" refreshAfter:YES work:^NSString *{
+        NSMutableString *out = [NSMutableString string];
+        NSDictionary *ctrlR = SRSocketExchange(kCtrlSock, @"{\"cmd\":\"diag\"}", 3.0,
+            ^BOOL(NSDictionary *json, NSString *line) { return [json[@"event"] isEqualToString:@"diag"]; });
+        NSDictionary *sbR = SRSocketExchange(kSpringBoardSock, @"ping", 2.0,
+            ^BOOL(NSDictionary *json, NSString *line) { return YES; });
+        NSDictionary *audLineR = SRSocketExchange(kAudioDiagSock, @"\n", 2.0,
+            ^BOOL(NSDictionary *json, NSString *line) { return YES; });
+        NSDictionary *h = SRHelperRequest(@{@"cmd": @"doctor"}, 30);
+        if (h[@"output"]) {
+            [out appendString:h[@"output"]];
+        } else {
+            [out appendString:@"=== DIRECT SOCKET DOCTOR (helper unreachable) ===\n"];
+            [out appendFormat:@"ctrl 18765: %@ %@\n", [ctrlR[@"connected"] boolValue] ? @"OK" : @"MISSING", [ctrlR[@"lines"] componentsJoinedByString:@" | "]];
+            [out appendFormat:@"tel  18767: %@ %@\n", [sbR[@"connected"] boolValue] ? @"OK" : @"MISSING", [sbR[@"lines"] componentsJoinedByString:@" | "]];
+            [out appendFormat:@"audio 18769: %@ %@\n", [audLineR[@"connected"] boolValue] ? @"OK" : @"MISSING", [audLineR[@"lines"] componentsJoinedByString:@" | "]];
         }
+        NSString *summary = [out copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.lastDoctorOutput = summary;
+            NSRange cr = [summary rangeOfString:@"--- CULPRITS FOUND"];
+            NSRange nr = [summary rangeOfString:@"--- NO OBVIOUS CULPRIT"];
+            if (cr.location != NSNotFound) {
+                self.verdictLabel.text = [summary substringFromIndex:cr.location];
+                self.verdictLabel.textColor = kBad();
+            } else if (nr.location != NSNotFound) {
+                self.verdictLabel.text = [summary substringFromIndex:nr.location];
+                self.verdictLabel.textColor = kGood();
+            } else {
+                self.verdictLabel.text = summary.length > 600 ? [summary substringToIndex:600] : summary;
+                self.verdictLabel.textColor = kWarn();
+            }
+        });
+        return summary;
     }];
 }
 - (void)refreshTapped { [self refreshStatus]; }
@@ -1399,6 +1403,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)diagOnTapped { [self diagCmd:@"diag_on" title:@"Diag ON"]; }
 - (void)diagOffTapped { [self diagCmd:@"diag_off" title:@"Diag OFF"]; }
 - (void)diagToneTapped { [self diagCmd:@"diag_tone_on" title:@"Diag Tone ON"]; }
+- (void)diagToneOffTapped { [self diagCmd:@"diag_tone_off" title:@"Diag Tone OFF"]; }
 - (void)testToneTapped {
     [self performAction:@"Send Tone to XS" refreshAfter:NO work:^NSString *{
         NSDictionary *r = SRHelperRequest(@{@"cmd": @"test_tone"}, 10);
@@ -1503,6 +1508,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
      "Payload: simrelay://pair?code=%@&host=%@&relay=<redacted-in-diagnostics>&s=<redacted>\n",
      self.pairingCode ?: @"—", self.pairingHost ?: @"—", self.pairingRelay ?: @"—",
      self.pairingCode ?: @"", self.pairingHost ?: @""];
+    [diag appendFormat:@"\nDOCTOR\n%@\n", self.lastDoctorOutput ?: @"(not run yet - tap Run Doctor)"];
     [diag appendFormat:@"\nLAST ACTION: %@\n%@\n\nBRIDGE LOG TAIL\n%@\n",
      self.lastActionTitle ?: @"", self.lastActionOutput ?: @"",
      self.bridgeLogTail ?: @""];
@@ -1635,23 +1641,70 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         [entries addObject:[self entry:@"tweak" title:@"Tweak package (dpkg)"
                                  value:tweakValue state:tweakState]];
 
-        SRBreadcrumb(@"refresh leg: sockets stat");
-        // Control/audio are localhost TCP (daemon sandbox denies unix files).
-        for (NSArray *spec in @[@[@"ctrl", @"Control link (callservicesd)", kCtrlSock],
-                                @[@"audio", @"Audio link (mediaserverd)", kAudioSockTCP]]) {
-            NSDictionary *probe = SRSocketExchange(spec[2], [spec[0] isEqualToString:@"ctrl"] ? @"{\"cmd\":\"ping\"}" : @"", 1.5,
-                ^BOOL(NSDictionary *json, NSString *line) { return YES; });
-            BOOL up = [probe[@"connected"] boolValue];
-            // Audio port has no JSON reply; connected alone is proof.
-            [entries addObject:[self entry:spec[0] title:spec[1]
-                value:up ? [NSString stringWithFormat:@"Ready - %@ listening on 127.0.0.1:%@",
-                                [spec[0] isEqualToString:@"ctrl"] ? @"callservicesd hook" : @"mediaserverd hook",
-                                [spec[2] substringFromIndex:4]]
-                         : [NSString stringWithFormat:@"Not ready yet - tap Repair Helper + Sockets. (Technical: 127.0.0.1:%@ not listening, tweak not loaded in %@.)",
-                                [spec[2] substringFromIndex:4],
-                                [spec[0] isEqualToString:@"ctrl"] ? @"callservicesd" : @"mediaserverd"]
-                state:up ? SRStateOK : SRStateBad]];
+        SRBreadcrumb(@"refresh leg: non-destructive socket probes");
+        // NEVER probe audio port 18766 (that kicks the live bridge off)!
+        // Use 18765 (multi-client ctrl), 18767 (SpringBoard ping), and
+        // 18769 (read-only mediaserverd audio-diag JSON).
+        NSDictionary *ctrlProbe = SRSocketExchange(kCtrlSock, @"{\"cmd\":\"diag\"}", 1.5,
+            ^BOOL(NSDictionary *json, NSString *line) { return [json[@"event"] isEqualToString:@"diag"]; });
+        BOOL ctrlUp = [ctrlProbe[@"connected"] boolValue];
+        NSString *ctrlDetail = ctrlUp ? @"Ready - callservicesd hook on 127.0.0.1:18765"
+                                      : @"MISSING - 127.0.0.1:18765 not listening (tap Repair Sockets or Userspace Reboot)";
+        if (ctrlUp) {
+            for (NSString *ln in ctrlProbe[@"lines"]) {
+                NSDictionary *j = SRJSONOfLine(ln);
+                if ([j[@"event"] isEqualToString:@"diag"]) {
+                    ctrlDetail = [NSString stringWithFormat:@"OK pid=%@ clients=%@ status=%@ lastDial=%@/%@ms sb18767=%@",
+                        j[@"pid"], j[@"ctrlClients"], j[@"callStatus"], j[@"lastDialPath"], j[@"lastDialMs"], j[@"sb18767Ok"]];
+                    break;
+                }
+            }
         }
+        [entries addObject:[self entry:@"ctrl" title:@"Control link (callservicesd 18765)"
+                                 value:ctrlDetail state:ctrlUp ? SRStateOK : SRStateBad]];
+
+        NSDictionary *sbProbe = SRSocketExchange(kSpringBoardSock, @"ping", 1.5,
+            ^BOOL(NSDictionary *json, NSString *line) { return YES; });
+        BOOL sbUp = [sbProbe[@"connected"] boolValue];
+        NSString *sbDetail = sbUp ? @"OK - SpringBoard hook on 127.0.0.1:18767"
+                                  : @"MISSING - tap Respring (load 18767) or Userspace Reboot (needed for tel: dialing!)";
+        if (sbUp && [sbProbe[@"lines"] count]) {
+            NSDictionary *j = SRJSONOfLine(sbProbe[@"lines"][0]);
+            if (j) sbDetail = [NSString stringWithFormat:@"OK pid=%@ lastTelMs=%@ (%@)",
+                               j[@"pid"], j[@"lastTelMs"], j[@"lastTelResult"]];
+        }
+        [entries addObject:[self entry:@"sb" title:@"Dial link (SpringBoard 18767)"
+                                 value:sbDetail state:sbUp ? SRStateOK : SRStateBad]];
+
+        NSDictionary *audProbe = SRSocketExchange(kAudioDiagSock, @"\n", 1.5,
+            ^BOOL(NSDictionary *json, NSString *line) { return YES; });
+        BOOL audUp = [audProbe[@"connected"] boolValue];
+        SRState audState = audUp ? SRStateOK : SRStateBad;
+        NSString *audDetail = audUp ? @"OK - mediaserverd diag on 127.0.0.1:18769"
+                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.3 deb + Userspace Reboot)";
+        if (audUp && [audProbe[@"lines"] count]) {
+            NSDictionary *j = SRJSONOfLine(audProbe[@"lines"][0]);
+            if (j) {
+                BOOL bypass = [j[@"bypassFile"] boolValue];
+                BOOL bridgeConn = [j[@"bridgeConnected"] boolValue];
+                BOOL relayOn = [j[@"relayActive"] boolValue];
+                int hookMask = [j[@"hookMask"] intValue];
+                int bErr = [j[@"statBypassErrno"] intValue];
+                int fErr = [j[@"statFlagErrno"] intValue];
+                audDetail = [NSString stringWithFormat:@"pid=%@ hooks=0x%x gate=%@ bypass=%@ flag=%@(age=%@s) statErr=(%d,%d) bridge=%@ drops=%@ feeders=%@ down=%@(pk=%@) up=%@(pk=%@) sel=%@:%@",
+                    j[@"pid"], hookMask, relayOn ? @"ACTIVE" : @"BYPASS", bypass ? @"ON" : @"off",
+                    [j[@"flagFile"] boolValue] ? @"yes" : @"no", j[@"flagAgeSec"], bErr, fErr,
+                    bridgeConn ? @"OK" : @"DOWN", j[@"bridgeDisconnects"], j[@"feederCount"],
+                    j[@"downFrames"], j[@"downPeak"], j[@"upFrames"], j[@"upPeak"],
+                    j[@"selectedSubtype"], j[@"selectedBus"]];
+                if (bypass || !bridgeConn || hookMask == 0 || (bErr && bErr != 2) || (fErr && fErr != 2))
+                    audState = SRStateBad;
+                else if (!relayOn)
+                    audState = SRStateWarn;
+            }
+        }
+        [entries addObject:[self entry:@"audio" title:@"Audio diag (mediaserverd 18769)"
+                                 value:audDetail state:audState]];
 
         // Helper + bridge via helper daemon (persona route proven denied).
         [entries addObject:[self entry:@"helper" title:@"Root helper daemon"
@@ -1857,7 +1910,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.12");
+    SRBreadcrumb(@"main start v0.5.13");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

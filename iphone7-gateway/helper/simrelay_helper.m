@@ -83,37 +83,166 @@ static NSDictionary *readConfig(void) {
     id o = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
     return [o isKindOfClass:[NSDictionary class]] ? o : nil;
 }
+static NSString *sr_doctor_script(void) {
+    return @"/var/jb/usr/bin/python3 - <<'PY'\n"
+        "import json, os, socket, ssl, subprocess, time\n"
+        "def tcp_json(port, send=None, want_event=None, timeout=2.5):\n"
+        "    try:\n"
+        "        s = socket.create_connection(('127.0.0.1', port), timeout=timeout)\n"
+        "        s.settimeout(timeout)\n"
+        "        if send is not None:\n"
+        "            s.sendall((send + '\\n').encode())\n"
+        "        data = b''\n"
+        "        last_j = None\n"
+        "        while len(data) < 65536:\n"
+        "            try:\n"
+        "                c = s.recv(4096)\n"
+        "            except socket.timeout:\n"
+        "                break\n"
+        "            if not c: break\n"
+        "            data += c\n"
+        "            while b'\\n' in data:\n"
+        "                raw_line, data = data.split(b'\\n', 1)\n"
+        "                line = raw_line.decode('utf-8', 'replace').strip()\n"
+        "                if not line.startswith('{'): continue\n"
+        "                try:\n"
+        "                    j = json.loads(line)\n"
+        "                    last_j = j\n"
+        "                    if want_event is None or j.get('event') == want_event:\n"
+        "                        s.close()\n"
+        "                        return j\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "        s.close()\n"
+        "        if last_j is not None: return last_j\n"
+        "        return {'raw': data.decode('utf-8', 'replace')[:200]}\n"
+        "    except Exception as e:\n"
+        "        return {'error': str(e)}\n"
+        "culprits = []\n"
+        "print('=== DOCTOR VERDICT ===')\n"
+        "ctrl = tcp_json(18765, '{\"cmd\":\"diag\"}', want_event='diag')\n"
+        "sb = tcp_json(18767, 'ping')\n"
+        "aud = tcp_json(18769, None)\n"
+        "if 'error' in ctrl:\n"
+        "    print('FAIL [ctrl 18765] callservicesd hook NOT listening:', ctrl['error'])\n"
+        "    culprits.append('callservicesd hook down -> tap Repair, or Userspace Reboot')\n"
+        "else:\n"
+        "    print('OK   [ctrl 18765] callservicesd pid=%s clients=%s callStatus=%s lastDial=%s/%sms (%s)' % (ctrl.get('pid'), ctrl.get('ctrlClients'), ctrl.get('callStatus'), ctrl.get('lastDialPath'), ctrl.get('lastDialMs'), ctrl.get('lastDialDetail')))\n"
+        "    if not ctrl.get('sb18767Ok'):\n"
+        "        culprits.append('SpringBoard 18767 unreachable from callservicesd -> dialing falls back to broken TU path (~30s/silent fail)')\n"
+        "if 'error' in sb:\n"
+        "    print('FAIL [tel  18767] SpringBoard hook NOT listening:', sb['error'])\n"
+        "    culprits.append('SpringBoard hook missing (18767) -> tap Respring or Userspace Reboot so tel: dialing works')\n"
+        "else:\n"
+        "    print('OK   [tel  18767] SpringBoard pid=%s lastTelMs=%s lastTelResult=%s' % (sb.get('pid'), sb.get('lastTelMs'), sb.get('lastTelResult')))\n"
+        "    tms = sb.get('lastTelMs', -1)\n"
+        "    if isinstance(tms, int) and tms >= 8000:\n"
+        "        culprits.append('SpringBoard openSensitiveURL blocked for %dms (iOS tel: launch delay)' % tms)\n"
+        "if 'error' in aud:\n"
+        "    print('FAIL [audio 18769] mediaserverd diag NOT listening (old .deb or hook not loaded):', aud['error'])\n"
+        "    culprits.append('mediaserverd audio hook missing/old -> install 0.7.3 deb + Userspace Reboot')\n"
+        "else:\n"
+        "    print('OK   [audio 18769] mediaserverd pid=%s hooks=0x%x renders=%s bridgeConn=%s drops=%s feeders=%s(active=%s)' % (aud.get('pid'), aud.get('hookMask',0), aud.get('renderCalls'), aud.get('bridgeConnected'), aud.get('bridgeDisconnects'), aud.get('feederCount'), aud.get('feederActive')))\n"
+        "    print('     gate: relayActive=%s bypassFile=%s flagFile=%s flagAge=%ss statErr=(b=%s,f=%s) diag=%s tone=%s' % (aud.get('relayActive'), aud.get('bypassFile'), aud.get('flagFile'), aud.get('flagAgeSec'), aud.get('statBypassErrno'), aud.get('statFlagErrno'), aud.get('diag'), aud.get('diagTone')))\n"
+        "    print('     pcm:  downFrames=%s downPeak=%s upFrames=%s upPeak=%s sel=%s:%s(%s) fmt=%sHz/%sch/%sb' % (aud.get('downFrames'), aud.get('downPeak'), aud.get('upFrames'), aud.get('upPeak'), aud.get('selectedSubtype'), aud.get('selectedBus'), aud.get('selectedUnit'), aud.get('fmtRate'), aud.get('fmtCh'), aud.get('fmtBits')))\n"
+        "    if aud.get('hookMask', 0) == 0:\n"
+        "        culprits.append('AudioUnit hooks failed to install (hookMask=0)')\n"
+        "    if not aud.get('bind18766'):\n"
+        "        culprits.append('audio port 18766 failed to bind in mediaserverd -> Restart Daemons / Userspace Reboot')\n"
+        "    if not aud.get('bind18768'):\n"
+        "        culprits.append('feeder port 18768 failed to bind in mediaserverd -> feeder processes cannot send audio')\n"
+        "    if aud.get('bypassFile'):\n"
+        "        culprits.append('KILL SWITCH ON (/var/jb/tmp/simrelay_bypass exists) -> tap Relay Audio ON')\n"
+        "    if aud.get('statBypassErrno', 0) not in (0, 2) or aud.get('statFlagErrno', 0) not in (0, 2):\n"
+        "        culprits.append('mediaserverd sandbox blocked stat() on /var/jb/tmp (errno b=%s f=%s) -> gate stuck BYPASS!' % (aud.get('statBypassErrno'), aud.get('statFlagErrno')))\n"
+        "    if not aud.get('bridgeConnected'):\n"
+        "        culprits.append('Bridge is NOT connected to audio port 18766 -> restart bridge and check bridge log')\n"
+        "    if aud.get('diag'):\n"
+        "        culprits.append('Diag ON disables audio zero/inject -> turn Diag OFF after testing')\n"
+        "    if aud.get('diagTone'):\n"
+        "        culprits.append('Diag Tone ON replaces XS mic with 880Hz -> tap Diag Tone OFF')\n"
+        "    units = aud.get('units') or []\n"
+        "    if units:\n"
+        "        print('     recent units (%d):' % len(units))\n"
+        "        for u in units[:12]:\n"
+        "            print('       %s bus=%s %sHz/%sch/%sb renders=%s peak=%s recent=%s sel=%s' % (u.get('subtype'), u.get('bus'), u.get('rate'), u.get('ch'), u.get('bits'), u.get('renders'), u.get('peak'), u.get('recent'), u.get('selected')))\n"
+        "    elif aud.get('relayActive'):\n"
+        "        culprits.append('Relay gate ACTIVE but zero audio units rendered in last 30s')\n"
+        "try:\n"
+        "    ctx = ssl.create_default_context()\n"
+        "    dv = ssl.get_default_verify_paths()\n"
+        "    has_ca = bool((dv.cafile and os.path.exists(dv.cafile)) or (dv.capath and os.path.isdir(dv.capath)))\n"
+        "    print('%s [TLS  CA  ] cafile=%s capath=%s' % ('OK  ' if has_ca else 'WARN', dv.cafile, dv.capath))\n"
+        "    if not has_ca:\n"
+        "        culprits.append('No Python CA bundle found -> WSS internet relay may fail CERTIFICATE_VERIFY_FAILED (install ca-certificates in Sileo)')\n"
+        "except Exception as e:\n"
+        "    print('WARN [TLS  CA  ]', e)\n"
+        "try:\n"
+        "    cfg = json.load(open('/var/jb/etc/simrelay/gateway.json'))\n"
+        "    code = str(cfg.get('code', ''))\n"
+        "    if len(code) != 8 or code != code.upper():\n"
+        "        culprits.append('Pairing code %r is not 8 uppercase chars (Cloudflare Worker rejects it!)' % code)\n"
+        "    print('OK   [config   ] code=%s relay=%s secret=%s' % (code, cfg.get('relay'), 'present' if cfg.get('secret') else 'MISSING'))\n"
+        "except Exception as e:\n"
+        "    print('FAIL [config   ]', e)\n"
+        "    culprits.append('gateway.json missing/unreadable -> Start Bridge')\n"
+        "try:\n"
+        "    txt = open('/var/jb/tmp/simrelay_bridge.log', encoding='utf-8', errors='replace').read()\n"
+        "    tail = txt[-12000:]\n"
+        "    for pat, msg in [\n"
+        "        ('CERTIFICATE_VERIFY_FAILED', 'Bridge TLS failed (install ca-certificates in Sileo)'),\n"
+        "        ('handshake rejected', 'Relay rejected bridge connection (check pairing code/relay URL)'),\n"
+        "        ('failed verification', 'XS pairing secret mismatch -> re-pair XS with QR'),\n"
+        "        ('no call owner', 'Downlink arrived with NO call owner -> dial from XS, not GatewayApp Dial Test'),\n"
+        "    ]:\n"
+        "        if pat in tail:\n"
+        "            culprits.append(msg)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "if culprits:\n"
+        "    print('--- CULPRITS FOUND (%d) ---' % len(culprits))\n"
+        "    for i, c in enumerate(culprits, 1):\n"
+        "        print('  %d. %s' % (i, c))\n"
+        "else:\n"
+        "    print('--- NO OBVIOUS CULPRIT IN IDLE CHECK ---')\n"
+        "    print('  If call audio is still silent, tap Doctor AGAIN while a call from XS is active.')\n"
+        "PY\n";
+}
+
 static NSDictionary *handle(NSDictionary *req) {
     NSString *cmd = req[@"cmd"];
     int ex = 0; NSString *out = @""; BOOL ok = YES;
     if ([cmd isEqualToString:@"ping"]) {
-        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=2 cmds=ping,config,status,start_bridge,stop_bridge,restart_daemons,repair_all,ensure_all,install_repair,rotate_secret,userspace_reboot,bypass_on,bypass_off,diag_on,diag_off,diag_tone_on,diag_tone_off", getuid(), getpid()];
+        out = [NSString stringWithFormat:@"helper alive uid=%d pid=%d helperVersion=3 cmds=ping,doctor,config,status,logs,start_bridge,stop_bridge,restart_bridge,restart_daemons,restart_springboard,repair_all,ensure_all,install_repair,rotate_secret,userspace_reboot,bypass_on,bypass_off,diag_on,diag_off,diag_tone_on,diag_tone_off,test_tone", getuid(), getpid()];
+    } else if ([cmd isEqualToString:@"doctor"]) {
+        out = runShell(sr_doctor_script(), &ex);
+        ok = (ex == 0);
     } else if ([cmd isEqualToString:@"config"]) {
         NSDictionary *c = readConfig();
         return @{@"ok": @(c != nil), @"output": c ? @"config read by helper" :
                  @"gateway.json missing/unreadable even as root - bridge has not created it yet",
                  @"config": c ?: [NSNull null]};
     } else if ([cmd isEqualToString:@"status"] || [cmd isEqualToString:@"logs"]) {
-        out = runShell(@"echo \"helper uid=$(id -u)\"; "
-            // launchctl sections first so app diagnostics parse them
-            // even when the long logs below are cut.
+        // NEVER probe audio port 18766 (use read-only diag port 18769)!
+        NSString *script = [NSString stringWithFormat:
+            @"echo \"helper uid=$(id -u)\"; "
             "echo '== bridge launchctl'; launchctl print system/com.simrelay.bridge 2>&1 | head -n 25; "
             "echo '== helper launchctl'; launchctl print system/com.simrelay.helper 2>&1 | head -n 12; "
             "echo '== dpkg'; /var/jb/usr/bin/dpkg-query -W -f='${Package} ${Version} ${Status}\\n' com.simrelay.iphone7gateway 2>&1; "
-            "echo '== audio gate'; ls -la /var/jb/tmp/simrelay_bypass /var/jb/tmp/simrelay_relay_active 2>&1; [ -f /var/jb/tmp/simrelay_bypass ] && echo 'GATE BYPASS kill-switch ON - normal calls, relay voice off' || echo 'GATE auto - bypass unless XS owns call'; "
-            "echo '== sockets'; /var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766),('tel',18767)]]\" 2>&1; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
-            "echo '== daemons ps'; ps -ax 2>/dev/null | grep -E 'callservicesd|mediaserverd|simrelay' | grep -v grep; "
-            "echo '== ellekit'; ls -d /var/jb/Library/MobileSubstrate/DynamicLibraries 2>&1; ls /var/jb/usr/lib/libellekit.dylib /var/jb/Library/Frameworks/CydiaSubstrate.framework 2>&1; "
-            "echo '== tweak files'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* /var/jb/usr/lib/TweakInject/SimRelayHook.* 2>&1; plutil -p /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1 || cat /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>&1; echo; "
-            "echo '== hook log'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; "
+            "echo '== audio gate'; ls -la /var/jb/tmp/simrelay_bypass /var/jb/tmp/simrelay_relay_active /var/jb/tmp/simrelay_diag /var/jb/tmp/simrelay_diag_tone 2>&1; "
+            "echo '== sockets (non-destructive)'; /var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('tel-sb',18767),('audio-diag',18769)]]\" 2>&1; "
+            "echo '== doctor'; %@ "
+            "echo '== hook log'; tail -n 50 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; "
             "echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
-            "echo '== bridge log'; tail -n 60 /var/jb/tmp/simrelay_bridge.log 2>&1", &ex);
+            "echo '== bridge log'; tail -n 60 /var/jb/tmp/simrelay_bridge.log 2>&1",
+            sr_doctor_script()];
+        out = runShell(script, &ex);
         ok = (ex == 0);
     } else if ([cmd isEqualToString:@"start_bridge"] || [cmd isEqualToString:@"restart_bridge"]) {
         out = runShell(@"launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; "
             "launchctl kickstart -k system/com.simrelay.bridge 2>&1; sleep 2; "
             "launchctl print system/com.simrelay.bridge 2>&1 | head -n 25; "
-            "ls -la /var/jb/tmp/simrelay_* 2>&1; tail -n 20 /var/jb/tmp/simrelay_bridge.log 2>&1", &ex);
+            "tail -n 20 /var/jb/tmp/simrelay_bridge.log 2>&1", &ex);
         ok = [out containsString:@"com.simrelay.bridge"];
     } else if ([cmd isEqualToString:@"stop_bridge"]) {
         out = runShell(@"launchctl bootout system/com.simrelay.bridge 2>&1; echo \"[bootout exit $?]\"; sleep 1; "
@@ -121,37 +250,53 @@ static NSDictionary *handle(NSDictionary *req) {
         ok = YES;
     } else if ([cmd isEqualToString:@"restart_daemons"]) {
         out = runShell(@"killall -9 callservicesd mediaserverd 2>&1; sleep 3; "
-            "ls -la /var/jb/tmp/simrelay_* 2>&1; tail -n 20 /var/jb/tmp/simrelay_hook.log 2>&1", &ex);
-        ok = [out containsString:@"LEG ctrl tcp OK"] || [out containsString:@"simrelay_ctrl.sock"];
+            "/var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('tel-sb',18767),('audio-diag',18769)]]\" 2>&1; "
+            "tail -n 20 /var/jb/tmp/simrelay_hook.log 2>&1", &ex);
+        ok = [out containsString:@"LEG ctrl tcp 18765 OK"];
+    } else if ([cmd isEqualToString:@"restart_springboard"]) {
+        out = runShell(@"echo 'Respringing SpringBoard so port 18767 loads...'; "
+            "nohup sh -c 'sleep 1; (command -v sbreload >/dev/null 2>&1 && sbreload) || killall -9 SpringBoard' >/dev/null 2>&1 & echo started", &ex);
+        ok = YES;
     } else if ([cmd isEqualToString:@"repair_all"]) {
-        // One-tap repair: bootstrap/kickstart helper+bridge, restart target
-        // daemons so ElleKit re-injects, then report exact legs.
-        out = runShell(@"echo \"repair uid=$(id -u)\"; "
+        // One-tap repair: bootstrap/kickstart bridge, restart callservicesd +
+        // mediaserverd, probe NON-DESTRUCTIVE ports (18765, 18767, 18769),
+        // then print exact culprit report.
+        NSString *script = [NSString stringWithFormat:
+            @"echo \"repair uid=$(id -u)\"; "
             "mkdir -p /var/jb/tmp /var/jb/etc/simrelay; "
-            "echo '== tweak files (never symlink: MobileSubstrate dir IS TweakInject on Dopamine, ln -sf replaced dpkg-owned dylib with self-symlink = Sileo corrupt)'; ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* 2>&1; "
-            "[ -s /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib ] || echo 'LEG tweak dylib MISSING/EMPTY - reinstall deb in Sileo, repair cannot fake it'; "
+            "[ -s /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib ] || echo 'LEG tweak dylib MISSING/EMPTY - reinstall deb in Sileo'; "
             "echo '== dpkg state'; /var/jb/usr/bin/dpkg-query -W -f='${Package} ${Version} ${Status}\\n' com.simrelay.iphone7gateway 2>&1; "
-            "echo '== helper (never kickstart -k self: it killed repair mid-run)'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[bootstrap helper exit $? - already loaded is fine]\"; "
+            "echo '== bootstrap helper'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[bootstrap helper exit $?]\"; "
             "echo '== bootstrap bridge'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; echo \"[bootstrap bridge exit $?]\"; "
-            "launchctl kickstart -k system/com.simrelay.bridge 2>&1; echo \"[kickstart bridge exit $?]\" ; "
-            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; echo \"[killall exit $?]\" ; for i in $(seq 1 30); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18766)) else 1)\" && break; done; "
-            "echo '== sockets after repair'; ls -la /var/jb/tmp/simrelay_* /tmp/simrelay_* 2>&1; "
-            "echo '== hook log'; tail -n 40 /var/jb/tmp/simrelay_hook.log /tmp/simrelay_hook.log 2>&1; echo '== postinst log'; tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>&1; "
+            "launchctl kickstart -k system/com.simrelay.bridge 2>&1; echo \"[kickstart bridge exit $?]\"; "
+            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; "
+            "for i in $(seq 1 30); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18769)) else 1)\" && break; done; "
+            "echo '== doctor after repair'; %@ "
             "echo '== verdict'; "
-            " /var/jb/usr/bin/python3 -c \"import socket; print('LEG ctrl tcp OK' if socket.socket().connect_ex(('127.0.0.1',18765))==0 else 'LEG ctrl tcp MISSING - tweak not injected into callservicesd')\"; "
-            " /var/jb/usr/bin/python3 -c \"import socket; print('LEG audio tcp OK' if socket.socket().connect_ex(('127.0.0.1',18766))==0 else 'LEG audio tcp MISSING - tweak not injected into mediaserverd')\"; "
-            "[ -f /var/jb/tmp/simrelay_hook.log ] && echo 'LEG hook log present - injection happened, read lines above' || echo 'LEG hook log MISSING - dylib never loaded in any filtered process (filter/ElleKit/blacklist leg)'", &ex);
+            "/var/jb/usr/bin/python3 -c \"import socket; print('LEG ctrl tcp OK' if socket.socket().connect_ex(('127.0.0.1',18765))==0 else 'LEG ctrl tcp MISSING - tweak not injected into callservicesd')\"; "
+            "/var/jb/usr/bin/python3 -c \"import socket; print('LEG audio-diag tcp OK' if socket.socket().connect_ex(('127.0.0.1',18769))==0 else 'LEG audio-diag tcp MISSING - tweak not injected or older deb in mediaserverd')\"; "
+            "/var/jb/usr/bin/python3 -c \"import socket; print('LEG tel-sb tcp OK' if socket.socket().connect_ex(('127.0.0.1',18767))==0 else 'LEG tel-sb tcp MISSING - tap Respring or Userspace Reboot so SpringBoard loads 18767')\"; ",
+            sr_doctor_script()];
+        out = runShell(script, &ex);
         ok = [out containsString:@"LEG ctrl tcp OK"];
     } else if ([cmd isEqualToString:@"ensure_all"]) {
         // Auto-repair on app launch: only touch what is actually down.
+        // Probes 18769 (read-only) — NEVER 18766!
         out = runShell(@"echo \"ensure uid=$(id -u)\"; "
             "launchctl print system/com.simrelay.bridge >/dev/null 2>&1 || launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; "
             "launchctl kickstart system/com.simrelay.bridge 2>&1; "
-            "if /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18766,18767)) else 1)\"; then echo 'LEG ctrl+audio+tel OK - no restart needed'; "
-            "else echo 'LEG socket missing - restarting callservicesd/mediaserverd/SpringBoard hooks'; killall -9 callservicesd mediaserverd 2>&1; "
-            "for i in $(seq 1 15); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18766)) else 1)\" && break; done; fi; "
-            "/var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766),('tel',18767)]]\"", &ex);
-        ok = [out containsString:@"LEG ctrl tcp OK"] || [out containsString:@"no restart needed"];
+            "if /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18767,18769)) else 1)\"; then echo 'LEG ctrl+audio-diag+tel OK - no restart needed'; "
+            "else "
+            "  if ! /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18769)) else 1)\"; then "
+            "    echo 'LEG ctrl/audio missing - restarting callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; "
+            "    for i in $(seq 1 15); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18769)) else 1)\" && break; done; "
+            "  fi; "
+            "  if ! /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18767))==0 else 1)\"; then "
+            "    echo 'WARN: SpringBoard 18767 missing - tap Respring or Userspace Reboot (not auto-resprung to avoid dropping live calls)'; "
+            "  fi; "
+            "fi; "
+            "/var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('tel-sb',18767),('audio-diag',18769)]]\"", &ex);
+        ok = [out containsString:@"LEG ctrl tcp 18765 OK"] || [out containsString:@"no restart needed"];
     } else if ([cmd isEqualToString:@"test_tone"]) {
         // Bridge polls this file and sends a 2s tone to paired XS.
         [@"tone" writeToFile:@"/var/jb/tmp/simrelay_test_tone" atomically:YES encoding:NSUTF8StringEncoding error:nil];

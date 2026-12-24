@@ -31,12 +31,17 @@ if [ -z "$DEB" ]; then
 fi
 if [ -n "$DEB" ] && [ -f "$DEB" ]; then
     echo "== Installing tweak package: $DEB"
+    # Prevent postinst from scheduling a competing deferred killall during our run.
+    mkdir -p "$JB/tmp"
+    touch "$JB/tmp/.simrelay_installing"
+    trap 'rm -f "$JB/tmp/.simrelay_installing"' EXIT INT TERM
     # Recover a previous half-configured state (old repair killed helper
     # mid-dpkg) before installing, else Sileo keeps showing corrupt.
     "$DPKG" --configure -a 2>&1; echo "[dpkg --configure -a exit $?]"
     "$DPKG" -i "$DEB"; echo "[dpkg -i exit $?]"
     "$DPKG" --configure com.simrelay.iphone7gateway 2>&1; echo "[dpkg --configure exit $?]"
     "$DPKG" --configure -a 2>&1; echo "[dpkg --configure -a exit $?]"
+    rm -f "$JB/tmp/.simrelay_installing"
     echo "--- postinst log (plain error if half-configured):"
     tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>/dev/null || echo "(no postinst log - postinst never ran)"
     "$DPKG" -s com.simrelay.iphone7gateway 2>/dev/null | grep -E '^(Package|Version|Status):' || true
@@ -53,6 +58,11 @@ mkdir -p "$JB/usr/local/bin" "$JB/Library/LaunchDaemons" "$JB/etc/simrelay" "$JB
 chmod 700 "$JB/etc/simrelay" 2>/dev/null || true
 install -m 755 "$DIR/simrelay_bridge.py" "$JB/usr/local/bin/simrelay_bridge.py"
 install -m 644 "$DIR/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist"
+chown root:wheel "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || chown 0:0 "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
+chmod 644 "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
+
+echo "== Checking TLS CA bundle for internet relay"
+"$PY" -c "import os,ssl; p=ssl.get_default_verify_paths(); ok=bool((p.cafile and os.path.exists(p.cafile)) or (p.capath and os.path.isdir(p.capath))); print('TLS CA OK' if ok else 'WARN: no CA bundle found - install ca-certificates in Sileo for wss:// relay', p.cafile, p.capath)" 2>&1 || true
 
 echo "== Helper daemon: bootstrap only here; restart deferred to END of installer (kickstarting helper mid-install killed dpkg -> half-configured/corrupt in Sileo)"
 launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null || true
@@ -67,7 +77,10 @@ launchctl bootout system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" 2
 launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" || true
 launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null || true
 sleep 3
-for i in $(seq 1 30); do "$PY" -c "import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18765))==0 else 1)" && break; sleep 1; done; "$PY" -c "import socket; [print('LEG',n,p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766)]]"
+# Probe read-only audio-diag port 18769 — NEVER 18766 (kicks live bridge)!
+for i in $(seq 1 30); do "$PY" -c "import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18769)) else 1)" && break; sleep 1; done
+"$PY" -c "import socket; [print('LEG',n,p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('tel-sb',18767),('audio-diag',18769)]]"
+"$PY" -c "import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18767))==0 else 1)" || echo "ACTION NEEDED: SpringBoard port 18767 is not loaded yet — tap Respring or Userspace Reboot in SIM Relay GW (required for tel: dialing + feeder audio hooks)."
 ls -la /tmp/simrelay_* 2>/dev/null || true
 
 echo "== Status"

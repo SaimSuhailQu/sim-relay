@@ -27,6 +27,8 @@
 #include <errno.h>
 #include <pthread.h>
 #include <dispatch/dispatch.h>
+#include <time.h>
+#include <poll.h>
 #import "HookLog.h"
 
 #define CTRL_SOCK "/var/jb/tmp/simrelay_ctrl.sock"
@@ -51,6 +53,38 @@ static void sr_client_remove(int fd){ pthread_mutex_lock(&gClientLock); sr_clien
 static int gLastStatus = -1;
 static NSString *gLastUuid = nil;
 static NSString *gLastNumber = nil;
+static long gLastDialMs = -1;
+static long gLastDialAt = 0;
+static NSString *gLastDialPath = @"none";
+static NSString *gLastDialDetail = @"";
+static int gLastDialOk = -1;
+static long gLastSbTelMs = -1;
+static NSString *gLastSbTelResult = @"never";
+static int gBind18765Ok = 0;
+static int gBind18767Ok = 0;
+static pthread_mutex_t gDiagLock = PTHREAD_MUTEX_INITIALIZER;
+
+static long sr_ctrl_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static NSString *sr_tel_url_string(NSString *number) {
+    // Keep digits, +, *, ,, ; and encode # (%23) so it isn't parsed as a URL fragment.
+    NSMutableCharacterSet *allowed = [NSMutableCharacterSet characterSetWithCharactersInString:@"0123456789+*,;"];
+    NSString *enc = [number stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: number;
+    return [NSString stringWithFormat:@"tel:%@", enc];
+}
+
+static int sr_client_count(void) {
+    int count = 0;
+    pthread_mutex_lock(&gClientLock);
+    sr_clients_init_once();
+    for (int i = 0; i < SR_MAX_CLIENTS; i++) if (gClientFds[i] >= 0) count++;
+    pthread_mutex_unlock(&gClientLock);
+    return count;
+}
 
 static id sr_call_center(void) {
     Class cls = NSClassFromString(@"TUCallCenter");
@@ -176,8 +210,7 @@ static void sr_poll(CFRunLoopTimerRef timer, void *info) {
         if ([u isKindOfClass:[NSString class]]) uuid = u;
     }
     BOOL changed = (status != gLastStatus) ||
-                   (call && ![uuid isEqualToString:gLastUuid ?: @""]) ||
-                   (call && gLastStatus == 3);
+                   (call && ![uuid isEqualToString:gLastUuid ?: @""]);
     if (!changed) return;
     sr_hook_log("call","status %d -> %d uuid=%s",gLastStatus,status,uuid.UTF8String);
     gLastStatus = status;
@@ -265,8 +298,8 @@ static BOOL sr_dial(NSString *number, NSString **detailOut) {
         }
         if (!req) {
             SEL ru = NSSelectorFromString(@"initWithURL:");
-            if ([reqCls instancesRespondToSelector:ru]) {
-                NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"tel:%@", number]];
+            NSURL *url = [NSURL URLWithString:sr_tel_url_string(number)];
+            if ([reqCls instancesRespondToSelector:ru] && url) {
                 req = sr_invoke_id([reqCls alloc], ru, &url, NULL, 1);
                 [detail appendFormat:@"initWithURL:tel: -> %@; ", req ? @"ok" : @"nil"];
             }
@@ -314,10 +347,11 @@ static BOOL sr_dial(NSString *number, NSString **detailOut) {
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
             inv.target = center; inv.selector = dialSel;
             NSError *err = nil;
+            NSError * __autoreleasing *errPtr = &err;
             void (^completion)(id) = ^(id r){};
             [inv setArgument:&req atIndex:2];
             if (sig.numberOfArguments > 3) {
-                if ([name hasSuffix:@"error:"]) [inv setArgument:&err atIndex:3];
+                if ([name hasSuffix:@"error:"]) [inv setArgument:&errPtr atIndex:3];
                 else [inv setArgument:&completion atIndex:3];
             }
             [inv invoke];
@@ -353,16 +387,37 @@ static void sr_open_tel_url(NSString *number) {
     // SINGLE open, fire-and-forget. Device-proven 2026-12-22: each
     // openSensitiveURL/openURL call blocks ~10s and returns nil even
     // though the call goes through; trying both = 30s dial delay.
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"tel:%@", number]];
-    if (!url) return;
+    NSURL *url = [NSURL URLWithString:sr_tel_url_string(number)];
+    if (!url) {
+        pthread_mutex_lock(&gDiagLock);
+        gLastSbTelMs = 0;
+        gLastSbTelResult = @"bad URL";
+        pthread_mutex_unlock(&gDiagLock);
+        return;
+    }
+    long queuedMs = sr_ctrl_now_ms();
     dispatch_async(dispatch_get_main_queue(), ^{
+        long startMs = sr_ctrl_now_ms();
+        NSString *result = @"nil";
         @try {
             id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
             SEL sel = [ws respondsToSelector:@selector(openSensitiveURL:withOptions:)]
                 ? @selector(openSensitiveURL:withOptions:) : @selector(openURL:withOptions:);
             id r = [ws performSelector:sel withObject:url withObject:nil];
-            sr_hook_log("dial", "single tel open -> %s (nil still dials, proven)", r ? "ok" : "nil");
-        } @catch (NSException *e) { sr_hook_log("dial", "tel open threw %s", e.name.UTF8String); }
+            long elapsed = sr_ctrl_now_ms() - startMs;
+            long wait = startMs - queuedMs;
+            result = [NSString stringWithFormat:@"%s (%ldms, qwait=%ldms)", r ? "ok" : "nil", elapsed, wait];
+            sr_hook_log("dial", "single tel open %s -> %s in %ldms (queueWait=%ldms)",
+                        NSStringFromSelector(sel).UTF8String, r ? "ok" : "nil", elapsed, wait);
+        } @catch (NSException *e) {
+            long elapsed = sr_ctrl_now_ms() - startMs;
+            result = [NSString stringWithFormat:@"threw %@ (%ldms)", e.name, elapsed];
+            sr_hook_log("dial", "tel open threw %s in %ldms", e.name.UTF8String, elapsed);
+        }
+        pthread_mutex_lock(&gDiagLock);
+        gLastSbTelMs = sr_ctrl_now_ms() - queuedMs;
+        gLastSbTelResult = result;
+        pthread_mutex_unlock(&gDiagLock);
     });
 }
 static NSString *sr_device_status_json(void) {
@@ -409,6 +464,34 @@ static NSString *sr_device_status_json(void) {
     NSData *j = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
     return j ? [[NSString alloc] initWithData:j encoding:NSUTF8StringEncoding] : @"{}";
 }
+static NSString *sr_device_status_json_on_main(void) {
+    // UIDevice and SBTelephonyManager must be read on SpringBoard's main queue.
+    if ([NSThread isMainThread]) return sr_device_status_json();
+    __block NSString *res = @"{}";
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        res = sr_device_status_json();
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    return res;
+}
+static BOOL sr_sb_probe(NSString *cmd, NSDictionary **outJson) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return NO;
+    struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family=AF_INET;
+    a.sin_port=htons(18767); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    struct timeval tv={2,0}; setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+    if (connect(fd,(struct sockaddr*)&a,sizeof(a))!=0){ close(fd); return NO; }
+    NSString *line=[NSString stringWithFormat:@"%@\n",cmd];
+    const char *b=line.UTF8String; (void)write(fd,b,strlen(b));
+    char resp[512]={0}; ssize_t r=read(fd,resp,sizeof(resp)-1); close(fd);
+    if (r > 0 && outJson) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp length:(NSUInteger)r] options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]]) *outJson = parsed;
+    }
+    return r > 0;
+}
 static BOOL sr_forward_tel_to_springboard(NSString *number) {
     int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) return NO;
     struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family=AF_INET;
@@ -425,16 +508,31 @@ static BOOL sr_forward_tel_to_springboard(NSString *number) {
 static void *sr_sb_tel_loop(void *arg) {
     int lfd=(int)(intptr_t)arg;
     for (;;) { int fd=accept(lfd,NULL,NULL); if(fd<0){usleep(200000);continue;}
+#ifdef SO_NOSIGPIPE
+        int one=1; setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
+#endif
+        struct timeval rtv={3,0}; setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&rtv,sizeof(rtv));
         char buf[128]={0}; ssize_t n=read(fd,buf,sizeof(buf)-1);
         if(n<=0){close(fd);continue;}
         NSString *num=[[NSString stringWithUTF8String:buf] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([num isEqualToString:@"ping"]) {
+            long telMs = -1; NSString *telRes = @"never";
+            pthread_mutex_lock(&gDiagLock);
+            telMs = gLastSbTelMs; telRes = gLastSbTelResult ?: @"never";
+            pthread_mutex_unlock(&gDiagLock);
+            NSDictionary *o = @{@"ok": @YES, @"proc": @"SpringBoard", @"pid": @((int)getpid()),
+                                @"lastTelMs": @(telMs), @"lastTelResult": telRes};
+            NSData *j = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+            if (j) { NSMutableData *ln=[j mutableCopy]; [ln appendBytes:"\n" length:1]; (void)write(fd, ln.bytes, ln.length); }
+            close(fd); continue;
+        }
         if ([num isEqualToString:@"status"]) {
-            NSString *j = [sr_device_status_json() stringByAppendingString:@"\n"];
-            write(fd, j.UTF8String, strlen(j.UTF8String)); close(fd); continue;
+            NSString *j = [sr_device_status_json_on_main() stringByAppendingString:@"\n"];
+            (void)write(fd, j.UTF8String, strlen(j.UTF8String)); close(fd); continue;
         }
         sr_hook_log("dial","SpringBoard tel request %s (single open, instant ack)",num.UTF8String);
         sr_open_tel_url(num);
-        write(fd,"ok\n",3); close(fd);
+        (void)write(fd,"ok\n",3); close(fd);
     } return NULL;
 }
 static int sr_bind_tcp(int port);
@@ -445,11 +543,48 @@ static void sr_handle_command(NSString *line) {
     NSString *cmd = o[@"cmd"];
     if (![cmd isKindOfClass:[NSString class]]) return;
 
-    if ([cmd isEqualToString:@"ping"]) {
+    if ([cmd isEqualToString:@"diag"]) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *sbInfo = nil;
+            BOOL sbOk = sr_sb_probe(@"ping", &sbInfo);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                id center = sr_call_center();
+                id call = nil;
+                @try { call = [center valueForKey:@"currentCall"]; } @catch (NSException *e) {}
+                int st = sr_status_of(call);
+                long dialMs = -1, dialAt = 0; int dialOk = -1;
+                NSString *dialPath = @"none", *dialDetail = @"";
+                pthread_mutex_lock(&gDiagLock);
+                dialMs = gLastDialMs; dialAt = gLastDialAt; dialOk = gLastDialOk;
+                dialPath = gLastDialPath ?: @"none"; dialDetail = gLastDialDetail ?: @"";
+                pthread_mutex_unlock(&gDiagLock);
+                sr_emit_event(@{
+                    @"event": @"diag",
+                    @"proc": @"callservicesd",
+                    @"pid": @((int)getpid()),
+                    @"bind18765": @(gBind18765Ok == 1),
+                    @"ctrlClients": @(sr_client_count()),
+                    @"tuCallCenter": @(center != nil),
+                    @"tuDialRequest": @(NSClassFromString(@"TUDialRequest") != nil),
+                    @"tuHandle": @(NSClassFromString(@"TUHandle") != nil),
+                    @"dialSelectors": sr_dial_variants(center),
+                    @"callStatus": @(st),
+                    @"sb18767Ok": @(sbOk),
+                    @"sbInfo": sbInfo ?: @{},
+                    @"lastDialOk": @(dialOk),
+                    @"lastDialMs": @(dialMs),
+                    @"lastDialAgoSec": @(dialAt > 0 ? (long)time(NULL) - dialAt : -1),
+                    @"lastDialPath": dialPath,
+                    @"lastDialDetail": dialDetail,
+                });
+            });
+        });
+    } else if ([cmd isEqualToString:@"ping"]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             id center = sr_call_center();
             sr_emit_event(@{ @"event": @"pong",
-                @"detail": [NSString stringWithFormat:@"ctrl hook alive; TUCallCenter=%@ TUDialRequest=%@ TUHandle=%@ dialSel=%@",
+                @"detail": [NSString stringWithFormat:@"ctrl hook alive clients=%d; TUCallCenter=%@ TUDialRequest=%@ TUHandle=%@ dialSel=%@",
+                    sr_client_count(),
                     center ? @"ok" : @"nil",
                     NSClassFromString(@"TUDialRequest") ? @"ok" : @"missing",
                     NSClassFromString(@"TUHandle") ? @"ok" : @"missing",
@@ -457,23 +592,37 @@ static void sr_handle_command(NSString *line) {
         });
     } else if ([cmd isEqualToString:@"dial"]) {
         NSString *number = [o[@"number"] description] ?: @"";
+        long startMs = sr_ctrl_now_ms();
         sr_hook_log("dial", "dial attempt %s (tel-primary)", number.UTF8String);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             // TU dial returns ok but silently never calls (device-proven
             // 2026-12-22). tel: via SpringBoard is PRIMARY (app test call
             // proved it); TU only if SpringBoard tel fails.
             BOOL sent = sr_forward_tel_to_springboard(number);
-            sr_hook_log("dial", "tel-primary via SpringBoard ok=%d", sent);
+            long elapsed = sr_ctrl_now_ms() - startMs;
+            sr_hook_log("dial", "tel-primary via SpringBoard ok=%d elapsed=%ldms", sent, elapsed);
+            pthread_mutex_lock(&gDiagLock);
+            gLastDialMs = elapsed; gLastDialAt = (long)time(NULL); gLastDialOk = sent ? 1 : 0;
+            gLastDialPath = sent ? @"SpringBoard tel:" : @"TU fallback";
+            gLastDialDetail = sent ? [NSString stringWithFormat:@"SpringBoard ack in %ldms", elapsed] : @"SpringBoard 18767 unreachable";
+            pthread_mutex_unlock(&gDiagLock);
             if (sent) {
                 sr_emit_event(@{ @"event": @"dial_ack", @"ok": @YES,
-                    @"number": number, @"detail": @"tel: via SpringBoard (primary)" });
+                    @"number": number, @"elapsedMs": @(elapsed),
+                    @"detail": [NSString stringWithFormat:@"tel: via SpringBoard (primary, %ldms)", elapsed] });
             } else {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSString *detail = @"";
                     BOOL dialOk = sr_dial(number, &detail);
-                    sr_hook_log("dial", "TU secondary ok=%d detail=%s", dialOk, detail.UTF8String);
+                    long tuMs = sr_ctrl_now_ms() - startMs;
+                    sr_hook_log("dial", "TU secondary ok=%d elapsed=%ldms detail=%s", dialOk, tuMs, detail.UTF8String);
+                    pthread_mutex_lock(&gDiagLock);
+                    gLastDialMs = tuMs; gLastDialOk = dialOk ? 1 : 0;
+                    gLastDialDetail = detail ?: @"";
+                    pthread_mutex_unlock(&gDiagLock);
                     sr_emit_event(@{ @"event": @"dial_ack", @"ok": @(dialOk),
-                        @"number": number, @"detail": [@"tel-primary failed; TU: " stringByAppendingString:detail ?: @""] });
+                        @"number": number, @"elapsedMs": @(tuMs),
+                        @"detail": [@"tel-primary failed (SpringBoard 18767 down — respring/userspace reboot); TU: " stringByAppendingString:detail ?: @""] });
                 });
             }
             // Verify: report call state 4s and 12s after dial so bridge/XS
@@ -608,12 +757,15 @@ static void *sr_accept_loop(void *arg) {
             usleep(200 * 1000);
             continue;
         }
+#ifdef SO_NOSIGPIPE
+        int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
         sr_client_add(fd); // never displace bridge/probe clients
         pthread_t th;
         if (pthread_create(&th, NULL, sr_client_reader, (void *)(intptr_t)fd) == 0)
             pthread_detach(th);
-        // Send the current state at once so the bridge can sync.
-        sr_send_status_now(@"client connected");
+        // Send the current state on the main queue so TUCallCenter stays thread-safe.
+        dispatch_async(dispatch_get_main_queue(), ^{ sr_send_status_now(@"client connected"); });
     }
     return NULL;
 }
@@ -640,11 +792,19 @@ static void *sr_ctrl_bind_retry(void *unused){ (void)unused;
     // few seconds; old code bound once, failed, and dial stayed refused
     // until next reboot. Retry for 60s.
     for(int i=0;i<60;i++){ int tfd=sr_bind_tcp(18765);
-      if(tfd>=0){ gListenFd=tfd; int *arg=(int*)malloc(sizeof(int));*arg=tfd;
+      if(tfd>=0){ gBind18765Ok=1; gListenFd=tfd; int *arg=(int*)malloc(sizeof(int));*arg=tfd;
         pthread_t th; if(pthread_create(&th,NULL,sr_accept_loop,arg)==0)pthread_detach(th);
         sr_hook_log("ctrl","tcp 18765 listening after %d retr%s",i,i==1?"y":"ies"); return NULL; }
       sleep(1); }
     sr_hook_log("ctrl","tcp 18765 bind FAILED after 60s - dial will be refused, userspace reboot needed");
+    return NULL; }
+static void *sr_sb_bind_retry(void *unused){ (void)unused;
+    for(int i=0;i<30;i++){ int fd=sr_bind_tcp(18767);
+      if(fd>=0){ gBind18767Ok=1;
+        pthread_t th; if(pthread_create(&th,NULL,sr_sb_tel_loop,(void*)(intptr_t)fd)==0)pthread_detach(th);
+        sr_hook_log("ctor","SpringBoard tel listening 18767 after %d retr%s",i,i==1?"y":"ies"); return NULL; }
+      sleep(1); }
+    sr_hook_log("ctor","SpringBoard tel 18767 bind FAILED after 30s");
     return NULL; }
 static void sr_start_server(void) {
     // TCP primary: daemon sandbox denies unix socket files (proven device).
@@ -659,9 +819,8 @@ __attribute__((constructor))
 static void sr_control_init(void) {
     sr_hook_log("ctor", "SimRelayHook loaded");
     if (sr_proc_is("SpringBoard")) {
-        int fd = sr_bind_tcp(18767);
-        if (fd >= 0) { pthread_t th; if (pthread_create(&th,NULL,sr_sb_tel_loop,(void*)(intptr_t)fd)==0) pthread_detach(th); }
-        sr_hook_log("ctor", "SpringBoard tel fallback listening 18767 fd=%d", fd);
+        pthread_t th; if (pthread_create(&th,NULL,sr_sb_bind_retry,NULL)==0) pthread_detach(th);
+        sr_hook_log("ctor", "SpringBoard tel bind retry started for 18767");
         return;
     }
     if (!sr_proc_is("callservicesd")) {

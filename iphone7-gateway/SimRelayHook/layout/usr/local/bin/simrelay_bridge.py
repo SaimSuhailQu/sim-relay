@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.13"
+GW_VERSION = "0.3.14"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -148,7 +148,36 @@ def _encrypt_block(rk, block):
 _GCM_R = 0xE1000000000000000000000000000000
 
 
-def _ghash_mul(x, y):
+def _ghash_mul_table(h):
+    # Precompute 16x256 byte lookup tables for GF(2^128) multiply by h.
+    # Equivalent to the 128-bit loop, ~8x faster per frame on iPhone 7.
+    v = h
+    bit_v = [0] * 128
+    for i in range(127, -1, -1):
+        bit_v[i] = v
+        v = ((v >> 1) ^ _GCM_R) if (v & 1) else (v >> 1)
+    tbl = []
+    for w in range(16):
+        bs = bit_v[8 * w:8 * w + 8]
+        row = [0] * 256
+        for n in range(1, 256):
+            lsb = n & -n
+            row[n] = row[n ^ lsb] ^ bs[lsb.bit_length() - 1]
+        tbl.append(row)
+    return tbl
+
+
+def _ghash_mul(x, y, tbl=None):
+    if tbl is not None:
+        z = 0
+        for w in range(16):
+            b = x & 0xFF
+            if b:
+                z ^= tbl[w][b]
+            x >>= 8
+            if not x:
+                break
+        return z
     z = 0
     v = y
     for i in range(127, -1, -1):
@@ -161,12 +190,33 @@ def _ghash_mul(x, y):
     return z
 
 
-def _ghash(h, data):
+def _ghash(h, data, tbl=None):
     y = 0
     for i in range(0, len(data), 16):
         block = int.from_bytes(data[i:i + 16].ljust(16, b"\0"), "big")
-        y = _ghash_mul(y ^ block, h)
+        y = _ghash_mul(y ^ block, h, tbl)
     return y
+
+
+_AES_CACHE = {}
+_AES_CACHE_LOCK = threading.Lock()
+
+
+def _aes_ctx(key):
+    ctx = _AES_CACHE.get(key)
+    if ctx is not None:
+        return ctx
+    with _AES_CACHE_LOCK:
+        ctx = _AES_CACHE.get(key)
+        if ctx is None:
+            rk = _expand_key(key)
+            h = int.from_bytes(_encrypt_block(rk, bytes(16)), "big")
+            tbl = _ghash_mul_table(h)
+            if len(_AES_CACHE) > 32:
+                _AES_CACHE.clear()
+            ctx = (rk, h, tbl)
+            _AES_CACHE[key] = ctx
+    return ctx
 
 
 def _gcm_ctr(rk, j0, data):
@@ -180,12 +230,12 @@ def _gcm_ctr(rk, j0, data):
     return bytes(out)
 
 
-def _gcm_tag(rk, h, j0, aad, ct):
+def _gcm_tag(rk, h, j0, aad, ct, tbl=None):
     p = (16 - len(aad) % 16) % 16
     q = (16 - len(ct) % 16) % 16
     data = aad + b"\0" * p + ct + b"\0" * q + \
         struct.pack(">QQ", len(aad) * 8, len(ct) * 8)
-    s = _ghash(h, data)
+    s = _ghash(h, data, tbl)
     e = int.from_bytes(_encrypt_block(rk, j0), "big")
     return (s ^ e).to_bytes(16, "big")
 
@@ -193,21 +243,19 @@ def _gcm_tag(rk, h, j0, aad, ct):
 def aes_gcm_encrypt(key, nonce, aad, plaintext):
     if len(nonce) != 12:
         raise ValueError("nonce must be 12 bytes")
-    rk = _expand_key(key)
-    h = int.from_bytes(_encrypt_block(rk, bytes(16)), "big")
+    rk, h, tbl = _aes_ctx(key)
     j0 = nonce + b"\0\0\0\1"
     ct = _gcm_ctr(rk, j0, plaintext)
-    return ct + _gcm_tag(rk, h, j0, aad, ct)
+    return ct + _gcm_tag(rk, h, j0, aad, ct, tbl)
 
 
 def aes_gcm_decrypt(key, nonce, aad, blob):
     if len(nonce) != 12 or len(blob) < 16:
         raise ValueError("bad nonce or ciphertext")
     ct, tag = blob[:-16], blob[-16:]
-    rk = _expand_key(key)
-    h = int.from_bytes(_encrypt_block(rk, bytes(16)), "big")
+    rk, h, tbl = _aes_ctx(key)
     j0 = nonce + b"\0\0\0\1"
-    if not hmac.compare_digest(_gcm_tag(rk, h, j0, aad, ct), tag):
+    if not hmac.compare_digest(_gcm_tag(rk, h, j0, aad, ct, tbl), tag):
         raise ValueError("authentication failed")
     return _gcm_ctr(rk, j0, ct)
 
@@ -554,39 +602,43 @@ class UnixLink:
         self.name = name
         self.port = port
         self.sock = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.on_connect = on_connect
 
     def ensure(self):
-        if self.sock is not None:
-            return True
-        cands = ([("tcp", self.port)] if self.port else []) + [("unix", p) for p in self.paths]
-        for kind, cand in cands:
-          try:
-            if kind == "tcp":
-                s = socket.create_connection(("127.0.0.1", cand), timeout=3); s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.settimeout(None)
-                label = "127.0.0.1:%d" % cand
-            else:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.connect(cand)
-                label = cand
-            self.path = label
-            self.sock = s
-            if self.on_connect:
-                try:
-                    self.on_connect()
-                except Exception:
-                    pass
-            log("%s socket connected (%s)" % (self.name, self.path))
-            return True
-          except OSError:
-            self.sock = None
-            continue
-        return False
-
-    def drop(self):
         with self.lock:
+            if self.sock is not None:
+                return True
+            cands = ([("tcp", self.port)] if self.port else []) + [("unix", p) for p in self.paths]
+            for kind, cand in cands:
+                try:
+                    if kind == "tcp":
+                        s = socket.create_connection(("127.0.0.1", cand), timeout=3)
+                        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        s.settimeout(None)
+                        label = "127.0.0.1:%d" % cand
+                    else:
+                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s.connect(cand)
+                        label = cand
+                    self.path = label
+                    self.sock = s
+                    if self.on_connect:
+                        try:
+                            self.on_connect()
+                        except Exception:
+                            pass
+                    log("%s socket connected (%s)" % (self.name, self.path))
+                    return True
+                except OSError:
+                    self.sock = None
+                    continue
+            return False
+
+    def drop(self, expected_sock=None):
+        with self.lock:
+            if expected_sock is not None and self.sock is not expected_sock:
+                return  # already replaced by a fresh connection
             if self.sock is not None:
                 try:
                     self.sock.close()
@@ -990,10 +1042,13 @@ class Bridge:
             self._loopback_dev = sess.device_id
             self._lb_carry = b""
             self._lb_echoed = 0
-            # Precursor so XS opens its idle tone gate/playback even if
-            # its local start raced the first echoed frames.
-            self._send_sess(sess, {"type": "test_tone"})
-            log("test loopback armed for %s (%s)" % (sess.device_name, sess.transport))
+            # Precursor to all sessions of this device so XS opens playback
+            # even if its local start raced the first echoed frames.
+            with self.lock:
+                pool = [x for x in list(self.sessions.values()) + list(self.local_sessions.values()) if x.authed and x.device_id == sess.device_id]
+            for x in (pool or [sess]):
+                self._send_sess(x, {"type": "test_tone"})
+            log("test loopback armed for %s (%s, %d session(s))" % (sess.device_name, sess.transport, len(pool or [sess])))
         elif t == "audio_start":
             self.audio_started = True
             self.audio.ensure()
@@ -1186,10 +1241,11 @@ class Bridge:
                         if line:
                             self.on_tweak_event(line.decode("utf-8", "replace"))
             except Exception:
-                self.ctrl.drop()
+                self.ctrl.drop(sock)
                 time.sleep(0.5)
 
     def device_loop(self):
+        sb_missing_logged = False
         while True:
             try:
                 sk = socket.create_connection(("127.0.0.1", 18767), timeout=3)
@@ -1203,8 +1259,13 @@ class Bridge:
                 o = json.loads(data.decode("utf-8", "replace").strip() or "{}")
                 if isinstance(o, dict) and o:
                     self.device.update(o)
-            except Exception:
-                pass
+                if sb_missing_logged:
+                    sb_missing_logged = False
+                    log("SpringBoard 18767 is now reachable")
+            except Exception as e:
+                if not sb_missing_logged:
+                    sb_missing_logged = True
+                    log("SpringBoard 18767 unreachable (%s) - respring/userspace reboot needed for tel: dialing" % e)
             time.sleep(15)
 
     def send_test_tone(self, sess=None):
@@ -1235,17 +1296,20 @@ class Bridge:
 
     def tone_watch_loop(self):
         """Gateway-app Send Tone: helper touches the file, bridge sends.
-        Own thread: audio_loop blocks in recv once connected and never
-        rechecked the file, so the button silently did nothing."""
-        _tone_mtime = 0
+        Seed initial mtime on startup (None if absent) so the VERY FIRST
+        tap sends the tone instead of silently priming _tone_mtime."""
+        tone_path = "/var/jb/tmp/simrelay_test_tone"
+        try:
+            _tone_mtime = os.path.getmtime(tone_path)
+        except OSError:
+            _tone_mtime = None
         while True:
             try:
-                _m = os.path.getmtime("/var/jb/tmp/simrelay_test_tone")
+                _m = os.path.getmtime(tone_path)
                 if _m != _tone_mtime:
-                    if _tone_mtime:
-                        log("test tone requested from gateway app")
-                        self.send_test_tone()
                     _tone_mtime = _m
+                    log("test tone requested from gateway app")
+                    self.send_test_tone()
             except OSError:
                 pass
             time.sleep(0.5)
@@ -1268,8 +1332,9 @@ class Bridge:
                     while len(buf) >= FRAME_BYTES:
                         frame, buf = buf[:FRAME_BYTES], buf[FRAME_BYTES:]
                         self.on_downlink(frame)
-            except Exception:
-                self.audio.drop()
+            except Exception as e:
+                log("audio socket closed (%s) - reconnecting" % e)
+                self.audio.drop(sock)
                 time.sleep(0.5)
 
     def on_downlink(self, frame):
@@ -1411,7 +1476,11 @@ class Bridge:
                     else:
                         self.on_binary(ws, payload, True)
             except Exception as e:
-                log("internet relay closed: %s" % e)
+                msg = str(e)
+                if "CERTIFICATE_VERIFY_FAILED" in msg:
+                    log("internet relay closed: %s — install 'ca-certificates' in Sileo!" % msg)
+                else:
+                    log("internet relay closed: %s" % msg)
             with self.relay_lock:
                 if self.relay_ws is not None:
                     self.relay_ws.closed = True
@@ -1500,6 +1569,11 @@ def load_config():
     if not cfg.get("code"):
         cfg["code"] = "".join(secrets.choice(CODE_CHARS) for _ in range(8))
         changed = True
+    else:
+        norm = str(cfg["code"]).strip().upper()
+        if norm != cfg["code"]:
+            cfg["code"] = norm
+            changed = True
     if "secret" not in cfg or not cfg.get("secret"):
         cfg["secret"] = secrets.token_hex(16)
         changed = True
