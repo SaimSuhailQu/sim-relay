@@ -52,7 +52,7 @@ object ShizukuCapture {
 /** Runs in the Shizuku UserService process as shell (uid 2000) or
  *  root (uid 0). No Context APIs here — AudioRecord only. */
 class ShizukuCaptureService : IShizukuCapture.Stub() {
-    @Volatile private var running = false
+    companion object { @Volatile var running = false }
     @Volatile private var callActive = false
     @Volatile private var callback: IShizukuCaptureCallback? = null
     private var worker: Thread? = null
@@ -82,34 +82,122 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     // cached forever. scrcpy's FakeContext uses ActivityThread
     // .systemMain() + getSystemContext(). Try every route, diag each
     // failure with its cause, never cache a failure.
-    private fun bindShellApp(at: Class<*>, thread: Any) {
-        try {
-            val bindData = Class.forName("android.app.ActivityThread\$AppBindData")
-                .getDeclaredConstructor().apply { isAccessible = true }.newInstance()
-            val info = ApplicationInfo().apply {
-                packageName = "com.android.shell"; uid = Process.myUid()
-            }
-            bindData.javaClass.getDeclaredField("appInfo")
-                .apply { isAccessible = true }.set(bindData, info)
-            try { bindData.javaClass.getDeclaredField("processName")
-                .apply { isAccessible = true }.set(bindData, "com.android.shell") }
-            catch (e: Exception) { }
-            at.getDeclaredField("mBoundApplication")
-                .apply { isAccessible = true }.set(thread, bindData)
-            try {
-                at.getDeclaredField("sCurrentActivityThread")
-                    .apply { isAccessible = true }.set(null, thread)
-            } catch (e: Exception) { }
-        } catch (e: Exception) {
-            diag("Shizuku mBoundApplication bind failed: ${e.javaClass.simpleName} ${e.message}")
+    private fun fieldInHierarchy(cls: Class<*>, name: String): java.lang.reflect.Field? {
+        var c: Class<*>? = cls
+        while (c != null) {
+            try { return c.getDeclaredField(name).apply { isAccessible = true } }
+            catch (e: Exception) { c = c.superclass }
         }
+        return null
+    }
+    private fun readBoundPackage(at: Class<*>, thread: Any): String? = try {
+        val bound = at.getDeclaredField("mBoundApplication")
+            .apply { isAccessible = true }.get(thread)
+        val info = bound?.let {
+            it.javaClass.getDeclaredField("appInfo")
+                .apply { isAccessible = true }.get(it) as? ApplicationInfo }
+        info?.packageName
+    } catch (e: Exception) { null }
+    private fun currentOpPackageName(at: Class<*>): String? = try {
+        at.getDeclaredMethod("currentOpPackageName")
+            .apply { isAccessible = true }.invoke(null) as? String
+    } catch (e: Exception) { null }
+    // v1.7.4 diag: Capture Test all BLOCKED, dummy via context failed
+    // "package=android does not belong to uid=2000" — attribution was
+    // assumed, never verified at build time. Bind must land on the
+    // thread currentOpPackageName() actually reads
+    // (currentActivityThread), mutate its existing AppBindData in
+    // place (replacing it can be overwritten / ignored), then READ
+    // BACK both mBoundApplication and currentOpPackageName().
+    private fun bindShellApp(at: Class<*>, thread: Any): Boolean {
+        return try {
+            val boundField = at.getDeclaredField("mBoundApplication")
+                .apply { isAccessible = true }
+            val existing = boundField.get(thread)
+            if (existing != null) {
+                val infoField = existing.javaClass.getDeclaredField("appInfo")
+                    .apply { isAccessible = true }
+                val info = infoField.get(existing) as? ApplicationInfo
+                if (info != null) {
+                    info.packageName = "com.android.shell"; info.uid = Process.myUid()
+                } else infoField.set(existing, ApplicationInfo().apply {
+                    packageName = "com.android.shell"; uid = Process.myUid() })
+                try { existing.javaClass.getDeclaredField("processName")
+                    .apply { isAccessible = true }.set(existing, "com.android.shell") }
+                catch (e: Exception) { }
+            } else {
+                val bindData = Class.forName("android.app.ActivityThread\$AppBindData")
+                    .getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+                bindData.javaClass.getDeclaredField("appInfo")
+                    .apply { isAccessible = true }.set(bindData, ApplicationInfo().apply {
+                        packageName = "com.android.shell"; uid = Process.myUid() })
+                try { bindData.javaClass.getDeclaredField("processName")
+                    .apply { isAccessible = true }.set(bindData, "com.android.shell") }
+                catch (e: Exception) { }
+                boundField.set(thread, bindData)
+            }
+            try { at.getDeclaredField("sCurrentActivityThread")
+                .apply { isAccessible = true }.set(null, thread) }
+            catch (e: Exception) { }
+            // currentOpPackageName may fall back to mInitialApplication
+            // when mBoundApplication is absent on some builds: rename
+            // its LoadedApk too so no path still says "android".
+            try {
+                val init = at.getDeclaredField("mInitialApplication")
+                    .apply { isAccessible = true }.get(thread)
+                if (init != null) {
+                    val apk = fieldInHierarchy(init.javaClass, "mLoadedApk")?.get(init)
+                    if (apk != null) fieldInHierarchy(apk.javaClass, "mPackageName")
+                        ?.set(apk, "com.android.shell")
+                }
+            } catch (e: Exception) { }
+            readBoundPackage(at, thread) == "com.android.shell"
+        } catch (e: Exception) {
+            diag("Shizuku mBoundApplication bind failed: ${cause(e)}")
+            false
+        }
+    }
+    @Volatile private var attributionVerified = false
+    // Apply + verify attribution right before AudioRecord is built
+    // (pre-API31 AudioRecord reads ActivityThread.currentOpPackageName
+    // in its constructor; setContext does not exist on sdk30).
+    @Synchronized private fun ensureShellAttribution(reason: String): Boolean {
+        val at = try { Class.forName("android.app.ActivityThread") }
+            catch (e: Exception) {
+                diag("Shizuku attribution verify ($reason): ActivityThread failed ${cause(e)}")
+                return false }
+        val before = currentOpPackageName(at)
+        if (before == "com.android.shell" && attributionVerified) return true
+        // Bind the thread currentOpPackageName() reads FIRST.
+        var cur = try { at.getDeclaredMethod("currentActivityThread")
+            .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { null }
+        if (cur != null) bindShellApp(at, cur)
+        var after = currentOpPackageName(at)
+        if (after != "com.android.shell") {
+            shellContext() // systemMain route creates + binds its thread
+            cur = try { at.getDeclaredMethod("currentActivityThread")
+                .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { null }
+            if (cur != null) bindShellApp(at, cur)
+            after = currentOpPackageName(at)
+        }
+        attributionVerified = after == "com.android.shell"
+        diag("Shizuku attribution verify ($reason): currentOpPackageName before=$before after=$after boundPkg=${cur?.let { readBoundPackage(at, it) }} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} ${if (attributionVerified) "APPLIED" else "NOT APPLIED"}")
+        return attributionVerified
     }
     private fun cause(e: Exception): String {
         val c = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
         return "${c.javaClass.simpleName} ${c.message}"
     }
     @Synchronized private fun shellContext(): Context? {
-        shellCtx?.let { return it }
+        shellCtx?.let { cached ->
+            try {
+                val at = Class.forName("android.app.ActivityThread")
+                val cur = at.getDeclaredMethod("currentActivityThread")
+                    .apply { isAccessible = true }.invoke(null)
+                if (cur != null && readBoundPackage(at, cur) != "com.android.shell")
+                    bindShellApp(at, cur)
+            } catch (e: Exception) { }
+            return cached }
         val at = try { Class.forName("android.app.ActivityThread") }
             catch (e: Exception) { diag("Shizuku ActivityThread class failed: ${cause(e)}"); return null }
         // (name, thread supplier)
@@ -173,21 +261,10 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         val now = System.currentTimeMillis()
         if (now - lastDummyAt < 8000) return
         lastDummyAt = now
-        val ctx = shellContext()
-        if (ctx != null) {
-            try {
-                val intent = Intent(Intent.ACTION_MAIN)
-                    .addCategory(Intent.CATEGORY_LAUNCHER)
-                    .setComponent(ComponentName("com.android.shell", "com.android.shell.HeapDumpActivity"))
-                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(intent)
-                diag("Shizuku dummy HeapDumpActivity started ($reason) — shell foreground for app-op")
-                Thread.sleep(800); return
-            } catch (e: Exception) {
-                diag("Shizuku dummy HeapDumpActivity via context failed ($reason): ${e.javaClass.simpleName} ${e.message} — trying am start")
-            }
-        }
-        // No context needed: we ARE shell (uid 2000), am start works.
+        // am start only: startActivity via the system context always
+        // fails "package=android does not belong to uid=2000" (v1.7.4
+        // diag) because ContextImpl carries its own package. We ARE
+        // shell (uid 2000), am start needs no context.
         val r = shellCmd("am", "start", "-n", "com.android.shell/.HeapDumpActivity")
         diag("Shizuku dummy HeapDumpActivity via am start ($reason): $r")
         Thread.sleep(800)
@@ -200,20 +277,9 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     private fun allowRecordAppOp() {
         if (appOpTried) return
         appOpTried = true
-        try {
-            val ctx = shellContext() ?: run {
-                diag("Shizuku app-op via cmd: " + shellCmd("cmd", "appops", "set", "--uid", "com.android.shell", "RECORD_AUDIO", "allow"))
-                return
-            }
-            val aom = ctx.getSystemService(Context.APP_OPS_SERVICE)
-            aom.javaClass.getMethod("setMode", Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, String::class.java, Int::class.javaPrimitiveType)
-                .invoke(aom, 27, Process.myUid(), "com.android.shell", 0)
-            diag("Shizuku app-op RECORD_AUDIO setMode allow for com.android.shell uid=${Process.myUid()}")
-        } catch (e: Exception) {
-            val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
-            diag("Shizuku app-op setMode failed: ${cause.javaClass.simpleName} ${cause.message}")
-        }
+        val set = shellCmd("cmd", "appops", "set", "--uid", "com.android.shell", "RECORD_AUDIO", "allow")
+        val get = shellCmd("cmd", "appops", "get", "com.android.shell", "RECORD_AUDIO")
+        diag("Shizuku app-op RECORD_AUDIO set allow: '${set.ifEmpty { "ok" }}' get: $get")
     }
 
     @SuppressLint("MissingPermission")
@@ -226,6 +292,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             AudioFormat.ENCODING_PCM_16BIT)
         val bufSize = maxOf(if (minBuf > 0) minBuf * 2 else 0, 6400 * channels * rate / 16000)
         val builder = AudioRecord.Builder()
+        ensureShellAttribution("buildRecord")
         val ctx = shellContext()
         if (ctx != null && Build.VERSION.SDK_INT >= 31) {
             try { builder.setContext(ctx) }
@@ -437,7 +504,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(5)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(6)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
