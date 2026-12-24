@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.16"
+GW_VERSION = "0.3.17"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -955,7 +955,7 @@ class Bridge:
             if not ok:
                 culprits.append("%s: %s" % (name, fix))
         leg(True, "link", "bridge %s state=%s" % (GW_VERSION, state))
-        leg(not in_call or bool(owner), "owner", "owner=%s state=%s" % (owner or "none", state),
+        leg(not in_call or bool(owner) or self.audio_down > 0 or self.audio_up > 0, "owner", "owner=%s state=%s" % (owner or "none", state),
             "call with no owner - downlink sent to nobody; answer/dial from XS")
         leg(not in_call or self.audio_down > 0, "capture-frames",
             "downForwarded=%d" % self.audio_down,
