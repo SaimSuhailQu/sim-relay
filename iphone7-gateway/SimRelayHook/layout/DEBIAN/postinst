@@ -16,11 +16,11 @@ else
 fi
 chmod 644 /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist 2>/dev/null || true
 chmod 755 /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib 2>/dev/null || true
-# ElleKit/Dopamine reads TweakInject; make sure tweak is visible there too.
-if [ -d /var/jb/usr/lib/TweakInject ]; then
-  ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.dylib /var/jb/usr/lib/TweakInject/SimRelayHook.dylib
-  ln -sf /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.plist /var/jb/usr/lib/TweakInject/SimRelayHook.plist
-fi
+# NEVER ln -sf into TweakInject: on Dopamine rootless
+# Library/MobileSubstrate/DynamicLibraries is a symlink TO usr/lib/TweakInject,
+# so ln -sf replaced the dpkg-owned dylib with a symlink to itself and
+# Sileo reported the tweak corrupt/missing. dpkg already put files in place.
+ls -la /var/jb/Library/MobileSubstrate/DynamicLibraries/SimRelayHook.* 2>&1 || true
 chmod 755 /var/jb/usr/local/bin/simrelay_bridge.py 2>/dev/null || true
 # Old bridge logged the pairing secret: purge old logs on install.
 : > /var/jb/tmp/simrelay_bridge.log 2>/dev/null || true
@@ -31,7 +31,7 @@ chmod 755 /var/jb/usr/local/bin/simrelay_bridge.py 2>/dev/null || true
 # Do NOT bootout/kickstart helper now: when Install/Repair runs dpkg via
 # the helper, killing helper kills dpkg mid-configure -> half-configured.
 # Defer daemon restarts until dpkg has finished.
-nohup sh -c 'sleep 5; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.helper 2>/dev/null; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null; killall -9 callservicesd mediaserverd 2>/dev/null; echo "deferred restarts done $(date)" >>/var/jb/tmp/simrelay_postinst.log' >/dev/null 2>&1 &
-echo "deferred helper/bridge/daemon restart scheduled (5s)"
+nohup sh -c 'sleep 10; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null; killall -9 callservicesd mediaserverd 2>/dev/null; echo "deferred restarts done $(date)" >>/var/jb/tmp/simrelay_postinst.log' >/dev/null 2>&1 &
+echo "deferred bridge/daemon restart scheduled (10s, helper NOT kickstarted: killing helper mid-install half-configured dpkg)"
 ls -la /var/jb/tmp/simrelay_* 2>/dev/null || true
 exit 0

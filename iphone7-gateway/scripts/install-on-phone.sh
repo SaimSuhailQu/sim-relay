@@ -31,8 +31,12 @@ if [ -z "$DEB" ]; then
 fi
 if [ -n "$DEB" ] && [ -f "$DEB" ]; then
     echo "== Installing tweak package: $DEB"
+    # Recover a previous half-configured state (old repair killed helper
+    # mid-dpkg) before installing, else Sileo keeps showing corrupt.
+    "$DPKG" --configure -a 2>&1; echo "[dpkg --configure -a exit $?]"
     "$DPKG" -i "$DEB"; echo "[dpkg -i exit $?]"
     "$DPKG" --configure com.simrelay.iphone7gateway 2>&1; echo "[dpkg --configure exit $?]"
+    "$DPKG" --configure -a 2>&1; echo "[dpkg --configure -a exit $?]"
     echo "--- postinst log (plain error if half-configured):"
     tail -n 20 /var/jb/tmp/simrelay_postinst.log 2>/dev/null || echo "(no postinst log - postinst never ran)"
     "$DPKG" -s com.simrelay.iphone7gateway 2>/dev/null | grep -E '^(Package|Version|Status):' || true
@@ -50,20 +54,20 @@ chmod 700 "$JB/etc/simrelay" 2>/dev/null || true
 install -m 755 "$DIR/simrelay_bridge.py" "$JB/usr/local/bin/simrelay_bridge.py"
 install -m 644 "$DIR/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist"
 
-echo "== Helper daemon (deferred restart: helper may be running this installer)"
-nohup sh -c 'sleep 5; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.helper 2>/dev/null' >/dev/null 2>&1 &
+echo "== Helper daemon: bootstrap only here; restart deferred to END of installer (kickstarting helper mid-install killed dpkg -> half-configured/corrupt in Sileo)"
+launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null || true
 
 echo "== Reloading tweak daemons"
 killall -9 callservicesd mediaserverd 2>/dev/null || true
 
-echo "== Rotating pairing secret (old secret was logged)"
-"$PY" -c "import json,secrets,os; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)) if os.path.exists(p) else {}; c['secret']=secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); print('secret rotated - re-pair XS')" 2>&1 || true
+echo "== Pairing secret kept across installs (create only if missing)"
+"$PY" -c "import json,secrets,os; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)) if os.path.exists(p) else {}; made=not c.get('secret'); c['secret']=c.get('secret') or secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); os.chmod(p,0o600); print('secret created' if made else 'secret kept - XS stays paired')" 2>&1 || true
 echo "== Starting bridge"
 launchctl bootout system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" 2>/dev/null || true
 launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" || true
 launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null || true
 sleep 3
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "$PY" -c "import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18765))==0 else 1)" && break; sleep 1; done; "$PY" -c "import socket; [print('LEG',n,p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766)]]"
+for i in $(seq 1 30); do "$PY" -c "import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18765))==0 else 1)" && break; sleep 1; done; "$PY" -c "import socket; [print('LEG',n,p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('audio',18766)]]"
 ls -la /tmp/simrelay_* 2>/dev/null || true
 
 echo "== Status"
@@ -74,5 +78,8 @@ echo "--- log: $JB/tmp/simrelay_bridge.log"
 tail -n 15 "$JB/tmp/simrelay_bridge.log" 2>/dev/null || true
 echo "--- hook log"
 tail -n 20 "$JB/tmp/simrelay_hook.log" 2>/dev/null || true
+# Now that dpkg+installer are finished, restart helper so new helper code
+# loads. Deferred 3s so this script's reply reaches the app first.
+nohup sh -c 'sleep 3; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.helper 2>/dev/null' >/dev/null 2>&1 &
 echo
 echo "Done. Pair with the QR / Copy Pairing Payload in the gateway app."

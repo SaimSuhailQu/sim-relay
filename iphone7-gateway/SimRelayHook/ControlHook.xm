@@ -34,8 +34,20 @@
 #define AUDIO_SOCK "/var/jb/tmp/simrelay_audio.sock"
 
 static int gListenFd = -1;
-static int gClientFd = -1;
+// Multi-client: bridge + app probes/dial-test + status checks all connect.
+// Old single-client code closed the previous fd on every new connect, so a
+// status probe or Dial Test killed the bridge control connection (and vice
+// versa) -> dial refused/no ack. Broadcast events to every client instead.
+#define SR_MAX_CLIENTS 16
+static int gClientFds[SR_MAX_CLIENTS];
 static pthread_mutex_t gClientLock = PTHREAD_MUTEX_INITIALIZER;
+static void sr_clients_init_once(void){ static int done=0; if(!done){done=1; for(int i=0;i<SR_MAX_CLIENTS;i++)gClientFds[i]=-1;} }
+static void sr_client_add(int fd){ pthread_mutex_lock(&gClientLock); sr_clients_init_once();
+  for(int i=0;i<SR_MAX_CLIENTS;i++) if(gClientFds[i]<0){gClientFds[i]=fd;break;}
+  pthread_mutex_unlock(&gClientLock); }
+static void sr_client_remove(int fd){ pthread_mutex_lock(&gClientLock); sr_clients_init_once();
+  for(int i=0;i<SR_MAX_CLIENTS;i++) if(gClientFds[i]==fd)gClientFds[i]=-1;
+  pthread_mutex_unlock(&gClientLock); }
 static int gLastStatus = -1;
 static NSString *gLastUuid = nil;
 static NSString *gLastNumber = nil;
@@ -111,23 +123,15 @@ static int sr_status_of(id call) {
 
 static void sr_send_line(NSString *line) {
     NSData *data = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-    pthread_mutex_lock(&gClientLock);
-    int fd = gClientFd;
-    if (fd >= 0) {
-        const uint8_t *p = (const uint8_t *)data.bytes;
-        size_t left = data.length;
-        while (left > 0) {
-            ssize_t n = write(fd, p, left);
-            if (n <= 0) {
-                close(fd);
-                gClientFd = -1;
-                break;
-            }
-            p += n;
-            left -= (size_t)n;
-        }
-    }
+    pthread_mutex_lock(&gClientLock); sr_clients_init_once();
+    int fds[SR_MAX_CLIENTS]; int count=0;
+    for(int i=0;i<SR_MAX_CLIENTS;i++) if(gClientFds[i]>=0) fds[count++]=gClientFds[i];
     pthread_mutex_unlock(&gClientLock);
+    for(int i=0;i<count;i++){ int fd=fds[i];
+        const uint8_t *p = (const uint8_t *)data.bytes; size_t left = data.length;
+        while (left > 0) { ssize_t n = write(fd, p, left);
+            if (n <= 0) { sr_client_remove(fd); shutdown(fd, SHUT_RDWR); break; }
+            p += n; left -= (size_t)n; } }
 }
 
 static void sr_emit_status(int status, NSString *uuid, NSString *number, NSString *name) {
@@ -590,9 +594,7 @@ static void *sr_client_reader(void *arg) {
         }
         if (pending.length > 65536) [pending setLength:0];
     }
-    pthread_mutex_lock(&gClientLock);
-    if (gClientFd == fd) gClientFd = -1;
-    pthread_mutex_unlock(&gClientLock);
+    sr_client_remove(fd);
     close(fd);
     return NULL;
 }
@@ -606,10 +608,7 @@ static void *sr_accept_loop(void *arg) {
             usleep(200 * 1000);
             continue;
         }
-        pthread_mutex_lock(&gClientLock);
-        if (gClientFd >= 0) close(gClientFd); // one bridge connection only
-        gClientFd = fd;
-        pthread_mutex_unlock(&gClientLock);
+        sr_client_add(fd); // never displace bridge/probe clients
         pthread_t th;
         if (pthread_create(&th, NULL, sr_client_reader, (void *)(intptr_t)fd) == 0)
             pthread_detach(th);
@@ -635,11 +634,21 @@ static int sr_bind_tcp(int port){
  int one=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
  struct sockaddr_in a; memset(&a,0,sizeof(a)); a.sin_family=AF_INET; a.sin_port=htons(port); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
  if(bind(fd,(struct sockaddr*)&a,sizeof(a))!=0){sr_hook_log("ctrl","tcp bind 127.0.0.1:%d failed errno=%d %s",port,errno,strerror(errno));close(fd);return -1;}
- if(listen(fd,4)!=0){close(fd);return -1;} sr_hook_log("ctrl","listening tcp 127.0.0.1:%d",port); return fd;}
+ if(listen(fd,16)!=0){close(fd);return -1;} sr_hook_log("ctrl","listening tcp 127.0.0.1:%d",port); return fd;}
+static void *sr_ctrl_bind_retry(void *unused){ (void)unused;
+    // After killall/repair the old callservicesd may still hold 18765 for a
+    // few seconds; old code bound once, failed, and dial stayed refused
+    // until next reboot. Retry for 60s.
+    for(int i=0;i<60;i++){ int tfd=sr_bind_tcp(18765);
+      if(tfd>=0){ gListenFd=tfd; int *arg=(int*)malloc(sizeof(int));*arg=tfd;
+        pthread_t th; if(pthread_create(&th,NULL,sr_accept_loop,arg)==0)pthread_detach(th);
+        sr_hook_log("ctrl","tcp 18765 listening after %d retr%s",i,i==1?"y":"ies"); return NULL; }
+      sleep(1); }
+    sr_hook_log("ctrl","tcp 18765 bind FAILED after 60s - dial will be refused, userspace reboot needed");
+    return NULL; }
 static void sr_start_server(void) {
     // TCP primary: daemon sandbox denies unix socket files (proven device).
-    int tfd=sr_bind_tcp(18765);
-    if(tfd>=0){gListenFd=tfd; int *arg=(int*)malloc(sizeof(int));*arg=tfd; pthread_t th; if(pthread_create(&th,NULL,sr_accept_loop,arg)==0)pthread_detach(th);}
+    pthread_t bth; if(pthread_create(&bth,NULL,sr_ctrl_bind_retry,NULL)==0)pthread_detach(bth);
     mkdir("/var/jb/tmp",0777);
     const char *paths[]={CTRL_SOCK,CTRL_SOCK_ALT};
     for(int i=0;i<2;i++){int fd=sr_bind_one(paths[i]); if(fd<0)continue;

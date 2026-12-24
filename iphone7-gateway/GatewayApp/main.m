@@ -53,9 +53,9 @@ static NSString *const kDaemonPlist = @"/var/jb/Library/LaunchDaemons/com.simrel
 static NSString *const kDaemonLabel = @"system/com.simrelay.bridge";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.11/com.simrelay.iphone7gateway_0.7.1_iphoneos-arm64.deb";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.12/com.simrelay.iphone7gateway_0.7.2_iphoneos-arm64.deb";
 static NSString *const kStageDir = @"/var/jb/tmp/simrelay-app";
-static NSString *const kAppVersion = @"0.5.11";
+static NSString *const kAppVersion = @"0.5.12";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -465,6 +465,21 @@ static UIColor *kBad(void)     { return SRColor(0xF87171); }
 // Root helper daemon client. Persona spawn is denied on device
 // (2026-12-22 screenshot: Operation not permitted, uid 501), so root work
 // goes to simrelay-helper (LaunchDaemon in the .deb, uid 0).
+// Dial/Ping retry: right after Repair/install, callservicesd is restarting
+// and 18765 refuses for a few seconds. Old code failed instantly
+// ("control refused, no call"). Retry connect for up to 25s.
+static NSDictionary *SRSocketExchangeRetry(NSString *path, NSString *jsonLine,
+                                      NSTimeInterval seconds,
+                                      BOOL (^stop)(NSDictionary *json, NSString *line)) {
+    NSDictionary *r = nil;
+    for (int i = 0; i < 25; i++) {
+        r = SRSocketExchange(path, jsonLine, seconds, stop);
+        if ([r[@"connected"] boolValue]) return r;
+        sleep(1);
+    }
+    return r;
+}
+
 static NSDictionary *SRHelperRequest(NSDictionary *req, NSTimeInterval seconds) {
     if (access(kHelperSock.fileSystemRepresentation, F_OK) != 0) {
         SRBreadcrumb(@"helper request skipped: socket file missing");
@@ -1065,7 +1080,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.11)");
+    SRBreadcrumb(@"viewDidLoad done, NO auto-refresh (v0.5.12)");
     [self setBusy:NO text:@"Ready. Checking helper, auto-reviving if needed..."];
     // Auto-revive helper once per launch, background, guarded timeouts.
     // Route: sudo NOPASSWD exact revive script (deb-installed), then
@@ -1212,8 +1227,10 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         if ([r[@"output"] containsString:@"unknown cmd"]) {
             return [NSString stringWithFormat:@"%@\nOld helper does not know install_repair. Next step: install the new .deb once via Filza/Sileo (link in STATUS), then tap Install / Repair again. Nothing was changed.", reviveLog];
         }
-        // Helper restarts itself (deferred) after dpkg; wait for new helper.
-        for (int i = 0; i < 10 && !SRHelperAlive(); i++) sleep(1);
+        // Installer restarts helper 3s after finishing (never mid-dpkg);
+        // wait for that restart so repair_all runs on the NEW helper.
+        sleep(6);
+        for (int i = 0; i < 15 && !SRHelperAlive(); i++) sleep(1);
         // Pairing secret is KEPT across installs so the paired XS keeps
         // working. Re-pair XS only if it reports pairing failed.
         NSDictionary *rep = SRHelperRequest(@{@"cmd": @"repair_all"}, 120);
@@ -1285,7 +1302,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 - (void)updateTapped {
     // TrollStore one-tap install scheme; URL is this version's IPA.
     // Bump with kAppVersion each release.
-    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.11/SimRelayGateway-0.5.11.ipa";
+    NSString *ipa = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-app-v0.5.12/SimRelayGateway-0.5.12.ipa";
     NSString *enc = [ipa stringByAddingPercentEncodingWithAllowedCharacters:
                      [NSCharacterSet URLQueryAllowedCharacterSet]];
     NSURL *url = [NSURL URLWithString:
@@ -1307,7 +1324,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             @"Note: this briefly displaces the bridge's control connection; "
              "the bridge reconnects on its own.\n"];
         __block BOOL gotPong = NO;
-        NSDictionary *r = SRSocketExchange(kCtrlSock, @"{\"cmd\":\"ping\"}", 3.0,
+        NSDictionary *r = SRSocketExchangeRetry(kCtrlSock, @"{\"cmd\":\"ping\"}", 3.0,
             ^BOOL(NSDictionary *json, NSString *line) {
                 if ([json[@"event"] isEqualToString:@"pong"]) { gotPong = YES; return YES; }
                 return NO;
@@ -1397,7 +1414,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         NSString *req = [[NSString alloc] initWithData:reqData encoding:NSUTF8StringEncoding];
         __block NSDictionary *ack = nil;
         __block NSDictionary *lastStatus = nil;
-        NSDictionary *r = SRSocketExchange(kCtrlSock, req, 6.0,
+        NSDictionary *r = SRSocketExchangeRetry(kCtrlSock, req, 6.0,
             ^BOOL(NSDictionary *json, NSString *line) {
                 NSString *event = json[@"event"];
                 if ([event isEqualToString:@"dial_ack"]) {
@@ -1840,7 +1857,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.11");
+    SRBreadcrumb(@"main start v0.5.12");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
