@@ -148,6 +148,7 @@ class Relay {
   int lastPlaybackPeak = 0, maxPlaybackPeak = 0;
   int micFramesSeen = 0, micPeak = 0;
   String voiceVerdict = ''; bool voiceDiagRunning = false;
+  String doctorVerdict = ''; String gatewayDoctor = '';
   int gwAudioPeak = 0, gwAudioSilent = 0; bool gwAudioHeard = false;
   String gwAudioSource = '';
   String gwAudioMode = 'voicecall';
@@ -797,6 +798,11 @@ class Relay {
         diag('Gateway diagnostics received (Settings → Share)');
         gatewayDiagnostics = '${o['text'] ?? ''}';
         break;
+      case 'doctor_report':
+        gatewayDoctor = '${o['text'] ?? ''}';
+        diag('Gateway Doctor received');
+        doctorVerdict = doctorReport();
+        break;
       case 'test_tone':
         diag('TEST TONE from gateway — loudspeaker test playback, route in next line');
         testToneUntil = DateTime.now().add(const Duration(seconds: 5));
@@ -883,6 +889,46 @@ class Relay {
     }
     return 'Connected and ready. Next step: dial a number, or call the iPhone 7 and answer here.';
   }
+  /// Root-cause Doctor, same shape on XS, Android gateway and
+  /// iPhone 7 gateway: every leg OK/BAD, culprits named with next
+  /// step. One tap here also asks the gateway for its Doctor, so a
+  /// single paste settles capture vs link vs XS playback.
+  String doctorReport() {
+    final inCall = callState == 'active' || callState == 'dialing';
+    final culprits = <String>[];
+    final lines = <String>[];
+    void leg(bool ok, String name, String detail, [String fix = '']) {
+      lines.add('${ok ? 'OK  ' : 'BAD '} [$name] $detail');
+      if (!ok) culprits.add('$name: $fix');
+    }
+    leg(connected && authed, 'link', 'connected=$connected authed=$authed path=$activePath rtt=${rttMs ?? '-'}ms',
+        'link down — audio tests mean nothing until connected; check gateway app + Wi-Fi/relay');
+    leg(!inCall || isCallOwner, 'owner', 'state=$callState owner=$callOwnerName',
+        'not call owner — downlink goes to the owning handset only; answer/dial from this phone');
+    leg(!inCall || audioFrames > 0, 'downlink-frames', 'down=$audioFrames gatewaySent=$gwAudioSent',
+        'no frames arriving — gateway capture or owner leg; read Gateway Doctor below');
+    leg(!inCall || maxPlaybackPeak > 200, 'downlink-voice',
+        'playbackPeak recent=$lastPlaybackPeak max=$maxPlaybackPeak gatewayPeak=$gwAudioPeak heard=$gwAudioHeard source=$gwAudioSource mode=$gwAudioMode',
+        'frames arrive silent/weak — gateway tap/unit selection or XS session; check per-tap/unit peaks in Gateway Doctor');
+    leg(!inCall || audioTxFrames > 0, 'uplink', 'up=$audioTxFrames gatewayRecv=$gwAudioRecv',
+        'mic not sending — microphone permission / audio session leg on XS');
+    leg(health.isNotEmpty, 'gateway-health', 'gateway=${health['gwVersion'] ?? '?'} audioMode=${health['audioMode'] ?? '?'} shizuku=${health['shizukuStatus'] ?? ''}',
+        'no gateway status yet — wait for connection, tap Doctor again');
+    final verdict = culprits.isEmpty
+        ? '--- NO CULPRIT in XS legs --- if still silent, read Gateway Doctor culprits below'
+        : '--- CULPRITS FOUND (${culprits.length}) ---\n' +
+            culprits.asMap().entries.map((e) => '${e.key + 1}. ${e.value}').join('\n');
+    return '=== DOCTOR VERDICT (XS v$appVersion) ===\n' + lines.join('\n') + '\n' + verdict +
+        (gatewayDoctor.isEmpty ? '\n\nGateway Doctor: requested — tap Doctor again in 2s to include it'
+                               : '\n\n$gatewayDoctor');
+  }
+  String runDoctor() {
+    send({'type': 'doctor'});
+    send({'type': 'get_diagnostics'});
+    doctorVerdict = doctorReport();
+    diag(doctorVerdict);
+    return doctorVerdict;
+  }
   String diagnosticsExport() {
     final buf = StringBuffer()
       ..writeln('What this means: ${plainSummary()}')
@@ -897,6 +943,7 @@ class Relay {
       ..writeln('Audio frames down=$audioFrames up=$audioTxFrames '
           'gateway sent=$gwAudioSent recv=$gwAudioRecv source=$gwAudioSource')
       ..writeln('Gateway health: ${jsonEncode(health)}')
+      ..writeln(doctorVerdict.isEmpty ? 'Doctor: (not run - Settings > Call audio > Doctor)' : doctorVerdict)
       ..writeln('Voice verdict: ${voiceVerdict.isEmpty ? '(not run - Settings > Call audio > Voice diagnosis)' : voiceVerdict}')
       ..writeln()
       ..writeln('Audit log:')
@@ -3437,6 +3484,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       style: TextStyle(color: dim)),
                   value: speaker,
                   onChanged: (v) => _setSpeaker(v, persist: true),
+                ),
+                ListTile(
+                  title: const Text('Doctor (Find Culprit) — why is voice silent?', style: TextStyle(color: ink)),
+                  subtitle: Text(relay.doctorVerdict.isEmpty
+                      ? 'One tap checks link, owner, downlink, uplink and asks the gateway for its Doctor. Best tapped DURING a silent call.'
+                      : relay.doctorVerdict, style: const TextStyle(color: dim)),
+                  trailing: const Icon(Icons.medical_services_outlined, color: green),
+                  onTap: () {
+                    final verdict = relay.runDoctor();
+                    showDialog<void>(context: context, builder: (_) => AlertDialog(
+                      backgroundColor: graphiteCard,
+                      title: const Text('Doctor verdict', style: TextStyle(color: ink)),
+                      content: SingleChildScrollView(child: Text(verdict, style: const TextStyle(color: dim, fontSize: 13))),
+                      actions: [
+                        TextButton(onPressed: () async { await Clipboard.setData(ClipboardData(text: verdict)); }, child: const Text('Copy')),
+                        TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK')),
+                      ],
+                    ));
+                  },
                 ),
                 ListTile(
                   title: const Text('Voice diagnosis (easy) — tap, then speak when asked', style: TextStyle(color: ink)),
