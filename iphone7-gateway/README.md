@@ -31,7 +31,7 @@ and web client pair with it the same way.
 
 ## Gateway app (no laptop, TrollStore)
 
-Download `SimRelayGateway-0.5.15.ipa` from the **iphone7-gateway-app-v0.5.15**
+Download `SimRelayGateway-0.5.16.ipa` from the **iphone7-gateway-app-v0.5.16**
 GitHub release (built by `.github/workflows/iphone7-gateway-app.yml`),
 open it in TrollStore on the jailbroken iPhone 7, then in the app tap
 **Install / Repair**, then **Userspace Reboot** (or **Respring**) so
@@ -154,9 +154,9 @@ bundle-ID filters reliably); each hook constructor runs only in its own
 daemon and logs injection/bind results to `/var/jb/tmp/simrelay_hook.log`.
 
 **One-time, no laptop:** download
-`com.simrelay.iphone7gateway_0.7.5_iphoneos-arm64.deb` from the
-`iphone7-gateway-v0.5.15` release in Safari on the iPhone 7, open with
+`com.simrelay.iphone7gateway_0.7.6_iphoneos-arm64.deb` from the
+`iphone7-gateway-v0.5.16` release in Safari on the iPhone 7, open with
 Filza/Sileo -> Install (ElleKit + Python 3 + `ca-certificates` first),
-userspace reboot if asked. Then install `SimRelayGateway-0.5.15.ipa` via
+userspace reboot if asked. Then install `SimRelayGateway-0.5.16.ipa` via
 TrollStore, tap **Run Doctor (Find Culprit)** to verify ports `18765`,
 `18767`, and `18769`.

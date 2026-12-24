@@ -34,7 +34,7 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/theos
       APP_NAME: SimRelayGateway
-      IPA_NAME: SimRelayGateway-0.5.15.ipa
+      IPA_NAME: SimRelayGateway-0.5.16.ipa
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -167,15 +167,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: simrelay-iphone7-gateway-app-ipa
-          path: SimRelayGateway-0.5.15.ipa
+          path: SimRelayGateway-0.5.16.ipa
           if-no-files-found: error
 
       - name: Publish release asset
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: iphone7-gateway-app-v0.5.15
-          name: iPhone 7 gateway app v0.5.15 (TrollStore IPA)
+          tag_name: iphone7-gateway-app-v0.5.16
+          name: iPhone 7 gateway app v0.5.16 (TrollStore IPA)
           body: |
             SIM Relay iPhone 7 gateway control app for iOS 15 (rootless
             Dopamine + TrollStore).
@@ -188,6 +188,6 @@ jobs:
 
             Built by CI from main.
           files: |
-            SimRelayGateway-0.5.15.ipa
+            SimRelayGateway-0.5.16.ipa
             iphone7-gateway/SimRelayHook/packages/*.deb
           make_latest: false

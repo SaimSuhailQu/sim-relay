@@ -33,6 +33,7 @@
 #include <stdatomic.h>
 #include <math.h>
 #include <poll.h>
+#include <dlfcn.h>
 #include <time.h>
 #import "RingBuffer.h"
 #import "HookLog.h"
@@ -100,6 +101,10 @@ static _Atomic int gFeederSilentFrames = 0;
 static _Atomic int gBind18766Ok = 0;
 static _Atomic int gBind18768Ok = 0;
 static _Atomic int gBind18769Ok = 0;
+static _Atomic int gBindErr18766 = 0;
+static _Atomic int gBindErr18768 = 0;
+static _Atomic int gBindErr18769 = 0;
+static _Atomic int gHookAttempts = 0;
 static _Atomic int gHookMask = 0; // bit0=render bit1=setprop bit2=getprop bit3=process bit4=init
 static _Atomic int gBypassFileExists = 0;
 static _Atomic int gFlagFileExists = 0;
@@ -360,12 +365,12 @@ static int bind_one(const char *path){
  struct sockaddr_un addr;memset(&addr,0,sizeof(addr));addr.sun_family=AF_UNIX;strncpy(addr.sun_path,path,sizeof(addr.sun_path)-1);
  if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))!=0){sr_hook_log("audio","bind %s failed errno=%d %s (sandbox?)",path,errno,strerror(errno));close(fd);return -1;}
  chmod(path,0666); if(listen(fd,4)!=0){close(fd);return -1;} sr_hook_log("audio","listening on %s",path); return fd;}
-static int bind_tcp(int port){
- int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){sr_hook_log("audio","tcp socket failed errno=%d %s",errno,strerror(errno));return -1;}
+static int bind_tcp_err(int port, int *errOut){
+ int fd=socket(AF_INET,SOCK_STREAM,0); if(fd<0){if(errOut)*errOut=errno;return -1;}
  int one=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
  struct sockaddr_in a;memset(&a,0,sizeof(a));a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
- if(bind(fd,(struct sockaddr*)&a,sizeof(a))!=0){sr_hook_log("audio","tcp bind 127.0.0.1:%d failed errno=%d %s",port,errno,strerror(errno));close(fd);return -1;}
- if(listen(fd,8)!=0){close(fd);return -1;} sr_hook_log("audio","listening tcp 127.0.0.1:%d",port); return fd;}
+ if(bind(fd,(struct sockaddr*)&a,sizeof(a))!=0){if(errOut)*errOut=errno;close(fd);return -1;}
+ if(listen(fd,8)!=0){if(errOut)*errOut=errno;close(fd);return -1;} if(errOut)*errOut=0; return fd;}
 
 static NSString *sr_audio_diag_json(void) {
     long nowMs = sr_now_ms();
@@ -410,6 +415,10 @@ static NSString *sr_audio_diag_json(void) {
         @"bind18766": @(atomic_load(&gBind18766Ok) == 1),
         @"bind18768": @(atomic_load(&gBind18768Ok) == 1),
         @"bind18769": @(atomic_load(&gBind18769Ok) == 1),
+        @"bindErr18766": @(atomic_load(&gBindErr18766)),
+        @"bindErr18768": @(atomic_load(&gBindErr18768)),
+        @"bindErr18769": @(atomic_load(&gBindErr18769)),
+        @"hookAttempts": @(atomic_load(&gHookAttempts)),
         @"hookMask": @(atomic_load(&gHookMask)),
         @"renderCalls": @(atomic_load(&gRenderCalls)),
         @"relayActive": @(relayActive == 1),
@@ -462,8 +471,16 @@ static void *diag_accept_loop(void *arg) {
 
 static void *audio_bind_retry_thread(void *arg) {
     int port = *(int *)arg; free(arg);
-    for (int i = 0; i < 60; i++) {
-        int fd = bind_tcp(port);
+    // Retry FOREVER (v0.5.16): after userspace reboot an old mediaserverd
+    // can hold 18766/18768 while the new instance binds only 18769; the
+    // old 60s give-up left Doctor culprits hookMask/bind/bridge forever
+    // until another reboot. When the old holder dies we take over alone.
+    for (int i = 0;; i++) {
+        int err = 0;
+        int fd = bind_tcp_err(port, &err);
+        if (port == 18766) atomic_store(&gBindErr18766, err);
+        else if (port == 18768) atomic_store(&gBindErr18768, err);
+        else if (port == 18769) atomic_store(&gBindErr18769, err);
         if (fd >= 0) {
             if (port == 18766) {
                 atomic_store(&gBind18766Ok, 1);
@@ -479,13 +496,13 @@ static void *audio_bind_retry_thread(void *arg) {
                 int *pa = (int *)malloc(sizeof(int)); *pa = fd;
                 pthread_t th; if (pthread_create(&th, NULL, diag_accept_loop, pa) == 0) pthread_detach(th);
             }
-            sr_hook_log("audio", "tcp %d listening after %d retr%s", port, i, i == 1 ? "y" : "ies");
+            sr_hook_log("audio", "tcp %d listening after %d retr%s (bind-retry-forever)", port, i, i == 1 ? "y" : "ies");
             return NULL;
         }
-        sleep(1);
+        if (i == 0 || i % 30 == 29)
+            sr_hook_log("audio", "tcp %d bind failed errno=%d %s attempt=%d - retrying forever", port, err, strerror(err), i + 1);
+        sleep(i < 10 ? 1 : 5);
     }
-    sr_hook_log("audio", "tcp %d bind FAILED after 60s", port);
-    return NULL;
 }
 static void start_bind_retry(int port) {
     int *p = (int *)malloc(sizeof(int)); *p = port;
@@ -956,6 +973,44 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id
     return orig_AudioUnitSetProperty(unit, id, scope, element, data, size);
 }
 
+
+// Defined after hook functions; constructor spawns it (see above).
+static int sr_try_install_hooks(void) {
+    void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
+    if (!at) at = dlopen("AudioToolbox", RTLD_NOW);
+    struct { const char *name; void *hook; void **orig; int bit; void *fallback; } jobs[] = {
+        {"AudioUnitRender", (void *)hook_AudioUnitRender, (void **)&orig_AudioUnitRender, 1, (void *)AudioUnitRender},
+        {"AudioUnitSetProperty", (void *)hook_AudioUnitSetProperty, (void **)&orig_AudioUnitSetProperty, 2, (void *)AudioUnitSetProperty},
+        {"AudioUnitGetProperty", (void *)hook_AudioUnitGetProperty, (void **)&orig_AudioUnitGetProperty, 4, (void *)AudioUnitGetProperty},
+        {"AudioUnitProcess", (void *)hook_AudioUnitProcess, (void **)&orig_AudioUnitProcess, 8, (void *)AudioUnitProcess},
+        {"AudioUnitInitialize", (void *)hook_AudioUnitInitialize, (void **)&orig_AudioUnitInitialize, 16, (void *)AudioUnitInitialize},
+    };
+    int mask = 0;
+    for (int i = 0; i < 5; i++) {
+        if (*jobs[i].orig) { mask |= jobs[i].bit; continue; }
+        void *target = at ? dlsym(at, jobs[i].name) : NULL;
+        if (!target) target = dlsym(RTLD_DEFAULT, jobs[i].name);
+        if (!target) target = jobs[i].fallback;
+        if (target && target != jobs[i].hook)
+            MSHookFunction(target, jobs[i].hook, jobs[i].orig);
+        if (*jobs[i].orig && *jobs[i].orig != jobs[i].hook) mask |= jobs[i].bit;
+        else *jobs[i].orig = NULL;
+    }
+    atomic_store(&gHookMask, mask);
+    return mask;
+}
+void *sr_hook_install_thread(void *arg) {
+    (void)arg;
+    for (int i = 1;; i++) {
+        atomic_store(&gHookAttempts, i);
+        int mask = sr_try_install_hooks();
+        sr_hook_log("audio", "hooks installed mask=0x%x attempt=%d render=%p setprop=%p (dlopen-dlsym-hooks)",
+                    mask, i, (void *)orig_AudioUnitRender, (void *)orig_AudioUnitSetProperty);
+        if (mask == 0x1f) return NULL;
+        sleep(i < 10 ? 1 : 5);
+    }
+}
+
 __attribute__((constructor))
 static void sr_audio_init(void) {
     gIsPrimary = sr_proc_is("mediaserverd");
@@ -975,24 +1030,19 @@ static void sr_audio_init(void) {
         pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);
         pthread_t th2; if(pthread_create(&th2,NULL,feeder_client_loop,NULL)==0)pthread_detach(th2);
     }
-    MSHookFunction((void *)AudioUnitRender, (void *)hook_AudioUnitRender,
-                   (void **)&orig_AudioUnitRender);
-    MSHookFunction((void *)AudioUnitSetProperty, (void *)hook_AudioUnitSetProperty,
-                   (void **)&orig_AudioUnitSetProperty);
-    MSHookFunction((void *)AudioUnitGetProperty, (void *)hook_AudioUnitGetProperty,
-                   (void **)&orig_AudioUnitGetProperty);
-    MSHookFunction((void *)AudioUnitProcess, (void *)hook_AudioUnitProcess,
-                   (void **)&orig_AudioUnitProcess);
-    MSHookFunction((void *)AudioUnitInitialize, (void *)hook_AudioUnitInitialize,
-                   (void **)&orig_AudioUnitInitialize);
-    int mask = 0;
-    if (orig_AudioUnitRender) mask |= 1;
-    if (orig_AudioUnitSetProperty) mask |= 2;
-    if (orig_AudioUnitGetProperty) mask |= 4;
-    if (orig_AudioUnitProcess) mask |= 8;
-    if (orig_AudioUnitInitialize) mask |= 16;
-    atomic_store(&gHookMask, mask);
-    sr_hook_log("audio", "hooks installed mask=0x%x render=%p setprop=%p",
-                mask, (void *)orig_AudioUnitRender, (void *)orig_AudioUnitSetProperty);
+    // Hook install (v0.5.16 hookMask=0 fix): at mediaserverd constructor
+    // time after userspace reboot AudioToolbox may not be loaded yet, so
+    // (void*)AudioUnitRender is a lazy stub in OUR image and ElleKit
+    // MSHookFunction fails leaving orig NULL / mask=0 (device 2026-12-24
+    // v0.5.16: Doctor culprits hookMask=0 + 18766/18768 bind + bridge).
+    // dlopen the framework and hook the real dlsym addresses; retry in a
+    // thread until mask is full. Only NULL origs are (re)hooked, so a
+    // retry can never chain our hook into itself.
+    {
+        pthread_t th;
+        extern void *sr_hook_install_thread(void *);
+        if (pthread_create(&th, NULL, sr_hook_install_thread, NULL) == 0) pthread_detach(th);
+        else sr_hook_log("audio", "hook install thread create failed");
+    }
     (void)gActive;
 }
