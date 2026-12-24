@@ -102,6 +102,100 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         at.getDeclaredMethod("currentOpPackageName")
             .apply { isAccessible = true }.invoke(null) as? String
     } catch (e: Exception) { null }
+    // v1.7.5 diag (Oppo sdk30): boundPkg=com.android.shell but
+    // currentOpPackageName stayed com.simrelay.gateway NOT APPLIED.
+    // Root cause: currentOpPackageName() does NOT read
+    // mBoundApplication — AOSP: am.getApplication().getOpPackageName(),
+    // i.e. mInitialApplication -> ContextImpl.mOpPackageName (cached
+    // string, gateway). Renaming LoadedApk.mPackageName alone never
+    // touches that cached field. Mutate the whole chain in place:
+    // Application.mBase (ContextImpl) mOpPackageName/mPackageName,
+    // its LoadedApk (mPackageInfo) name + ApplicationInfo pkg/uid,
+    // walking any wrapper chain.
+    private fun trySetField(obj: Any, name: String, value: Any?): Boolean = try {
+        val f = fieldInHierarchy(obj.javaClass, name) ?: return false
+        f.set(obj, value); true
+    } catch (e: Exception) { false }
+    private fun mutateContextChain(ctx: Any?) {
+        var cur: Any? = ctx; var depth = 0
+        while (cur != null && depth < 6) {
+            trySetField(cur, "mOpPackageName", "com.android.shell")
+            trySetField(cur, "mPackageName", "com.android.shell")
+            trySetField(cur, "mBasePackageName", "com.android.shell")
+            try {
+                val apk = fieldInHierarchy(cur.javaClass, "mPackageInfo")?.get(cur)
+                    ?: fieldInHierarchy(cur.javaClass, "mLoadedApk")?.get(cur)
+                if (apk != null) {
+                    trySetField(apk, "mPackageName", "com.android.shell")
+                    val info = fieldInHierarchy(apk.javaClass, "mApplicationInfo")
+                        ?.get(apk) as? ApplicationInfo
+                    if (info != null) {
+                        info.packageName = "com.android.shell"; info.uid = Process.myUid()
+                    }
+                }
+            } catch (e: Exception) { }
+            cur = try { fieldInHierarchy(cur.javaClass, "mBase")?.get(cur) }
+                  catch (e: Exception) { null }
+            depth++
+        }
+    }
+    private fun initialApplication(at: Class<*>, thread: Any): Any? = try {
+        at.getDeclaredField("mInitialApplication")
+            .apply { isAccessible = true }.get(thread)
+    } catch (e: Exception) { null }
+    private fun mutateInitialApplication(at: Class<*>, thread: Any) {
+        try {
+            val init = initialApplication(at, thread) ?: return
+            try {
+                val info = (init as? Context)?.applicationInfo
+                if (info != null) {
+                    info.packageName = "com.android.shell"; info.uid = Process.myUid()
+                }
+            } catch (e: Exception) { }
+            val base = try { fieldInHierarchy(init.javaClass, "mBase")?.get(init) }
+                       catch (e: Exception) { null }
+            mutateContextChain(base)
+            mutateContextChain(init)
+        } catch (e: Exception) { }
+    }
+    // If in-place mutation is refused (final fields on some builds),
+    // replace mInitialApplication itself with a plain Application
+    // attached to ShellContext: getApplication().getOpPackageName()
+    // then returns com.android.shell by construction. Original base
+    // is kept underneath so resources/services still resolve.
+    private fun replaceInitialApplication(at: Class<*>, thread: Any): Boolean {
+        return try {
+            val init = initialApplication(at, thread)
+            val origBase = init?.let {
+                try { fieldInHierarchy(it.javaClass, "mBase")?.get(it) as? Context }
+                catch (e: Exception) { null } }
+            val baseCtx: Context = shellContext()
+                ?: origBase?.let { ShellContext(it) } ?: return false
+            val fake = android.app.Application()
+            var cls: Class<*>? = fake.javaClass; var attached = false
+            while (cls != null && !attached) {
+                try {
+                    cls.getDeclaredMethod("attach", Context::class.java)
+                        .apply { isAccessible = true }.invoke(fake, baseCtx)
+                    attached = true
+                } catch (e: Exception) { cls = cls.superclass }
+            }
+            if (!attached) return false
+            at.getDeclaredField("mInitialApplication")
+                .apply { isAccessible = true }.set(thread, fake)
+            try {
+                val all = at.getDeclaredField("mAllApplications")
+                    .apply { isAccessible = true }.get(thread) as? MutableList<Any?>
+                if (all != null && init != null) {
+                    val i = all.indexOf(init); if (i >= 0) all[i] = fake
+                }
+            } catch (e: Exception) { }
+            diag("Shizuku mInitialApplication replaced with shell Application (was ${init?.javaClass?.simpleName}) opPkg=${fake.opPackageName}")
+            fake.opPackageName == "com.android.shell"
+        } catch (e: Exception) {
+            diag("Shizuku mInitialApplication replace failed: ${cause(e)}"); false
+        }
+    }
     // v1.7.4 diag: Capture Test all BLOCKED, dummy via context failed
     // "package=android does not belong to uid=2000" — attribution was
     // assumed, never verified at build time. Bind must land on the
@@ -139,18 +233,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             try { at.getDeclaredField("sCurrentActivityThread")
                 .apply { isAccessible = true }.set(null, thread) }
             catch (e: Exception) { }
-            // currentOpPackageName may fall back to mInitialApplication
-            // when mBoundApplication is absent on some builds: rename
-            // its LoadedApk too so no path still says "android".
-            try {
-                val init = at.getDeclaredField("mInitialApplication")
-                    .apply { isAccessible = true }.get(thread)
-                if (init != null) {
-                    val apk = fieldInHierarchy(init.javaClass, "mLoadedApk")?.get(init)
-                    if (apk != null) fieldInHierarchy(apk.javaClass, "mPackageName")
-                        ?.set(apk, "com.android.shell")
-                }
-            } catch (e: Exception) { }
+            mutateInitialApplication(at, thread)
             readBoundPackage(at, thread) == "com.android.shell"
         } catch (e: Exception) {
             diag("Shizuku mBoundApplication bind failed: ${cause(e)}")
@@ -168,20 +251,31 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 return false }
         val before = currentOpPackageName(at)
         if (before == "com.android.shell" && attributionVerified) return true
-        // Bind the thread currentOpPackageName() reads FIRST.
-        var cur = try { at.getDeclaredMethod("currentActivityThread")
+        // The UserService process's own ActivityThread is the one
+        // currentOpPackageName() reads (sCurrentActivityThread).
+        // Keep THAT thread current throughout: shellContext()'s
+        // systemMain route swaps sCurrentActivityThread to a new
+        // thread, which would strand the bind on the wrong object.
+        val cur = try { at.getDeclaredMethod("currentActivityThread")
             .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { null }
         if (cur != null) bindShellApp(at, cur)
         var after = currentOpPackageName(at)
-        if (after != "com.android.shell") {
-            shellContext() // systemMain route creates + binds its thread
-            cur = try { at.getDeclaredMethod("currentActivityThread")
-                .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { null }
-            if (cur != null) bindShellApp(at, cur)
+        if (after != "com.android.shell" && cur != null) {
+            // In-place ContextImpl mutation refused: swap the
+            // Application object currentOpPackageName() reads.
+            replaceInitialApplication(at, cur)
+            // replaceInitialApplication may call shellContext(),
+            // which can swap sCurrentActivityThread: restore ours
+            // and re-bind before reading back.
+            try { at.getDeclaredField("sCurrentActivityThread")
+                .apply { isAccessible = true }.set(null, cur) }
+            catch (e: Exception) { }
+            bindShellApp(at, cur)
             after = currentOpPackageName(at)
         }
         attributionVerified = after == "com.android.shell"
-        diag("Shizuku attribution verify ($reason): currentOpPackageName before=$before after=$after boundPkg=${cur?.let { readBoundPackage(at, it) }} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} ${if (attributionVerified) "APPLIED" else "NOT APPLIED"}")
+        val appOp = cur?.let { initialApplication(at, it) as? Context }?.opPackageName
+        diag("Shizuku attribution verify ($reason): currentOpPackageName before=$before after=$after appOpPkg=$appOp boundPkg=${cur?.let { readBoundPackage(at, it) }} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} ${if (attributionVerified) "APPLIED" else "NOT APPLIED"}")
         return attributionVerified
     }
     private fun cause(e: Exception): String {
@@ -201,10 +295,13 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         val at = try { Class.forName("android.app.ActivityThread") }
             catch (e: Exception) { diag("Shizuku ActivityThread class failed: ${cause(e)}"); return null }
         // (name, thread supplier)
+        // currentActivityThread FIRST: systemMain() swaps
+        // sCurrentActivityThread to a fresh thread, stranding the
+        // attribution bind (v1.7.5 NOT APPLIED leg).
         val routes: List<Pair<String, () -> Any?>> = listOf(
-            "systemMain" to { at.getDeclaredMethod("systemMain")
-                .apply { isAccessible = true }.invoke(null) },
             "currentActivityThread" to { at.getDeclaredMethod("currentActivityThread")
+                .apply { isAccessible = true }.invoke(null) },
+            "systemMain" to { at.getDeclaredMethod("systemMain")
                 .apply { isAccessible = true }.invoke(null) },
             "freshThread" to { at.getDeclaredConstructor()
                 .apply { isAccessible = true }.newInstance() })
@@ -293,11 +390,13 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         val bufSize = maxOf(if (minBuf > 0) minBuf * 2 else 0, 6400 * channels * rate / 16000)
         val builder = AudioRecord.Builder()
         ensureShellAttribution("buildRecord")
-        val ctx = shellContext()
-        if (ctx != null && Build.VERSION.SDK_INT >= 31) {
-            try { builder.setContext(ctx) }
-            catch (e: Exception) { diag("Shizuku Builder.setContext failed: ${e.javaClass.simpleName} ${e.message}") }
-        } else if (ctx != null) diag("Shizuku setContext needs API31+, sdk=${Build.VERSION.SDK_INT} — op-package attribution via mBoundApplication")
+        if (Build.VERSION.SDK_INT >= 31) {
+            val ctx = shellContext()
+            if (ctx != null) {
+                try { builder.setContext(ctx) }
+                catch (e: Exception) { diag("Shizuku Builder.setContext failed: ${e.javaClass.simpleName} ${e.message}") }
+            }
+        } else diag("Shizuku setContext needs API31+, sdk=${Build.VERSION.SDK_INT} — op-package attribution via mInitialApplication")
         return builder.setAudioSource(src).setAudioFormat(fmt)
             .setBufferSizeInBytes(bufSize).build()
     }
@@ -504,7 +603,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(6)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(7)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
