@@ -122,8 +122,10 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 .apply { isAccessible = true }.newInstance() })
         for ((name, supply) in routes) {
             try {
-                val thread = supply() ?: run {
-                    diag("Shizuku shell context route $name: thread null"); continue }
+                val thread = supply()
+                if (thread == null) {
+                    diag("Shizuku shell context route $name: thread null"); continue
+                }
                 bindShellApp(at, thread)
                 val sys = try {
                     at.getDeclaredMethod("getSystemContext")
