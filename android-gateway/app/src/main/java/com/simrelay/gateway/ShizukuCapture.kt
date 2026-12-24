@@ -91,9 +91,17 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             AudioFormat.ENCODING_PCM_16BIT)
         val bufSize = maxOf(if (minBuf > 0) minBuf * 2 else 0, 6400 * channels)
         val ctx = shellContext()
-        // AudioRecord.Builder(Context) (attribution) exists API 31+.
-        val builder = if (ctx != null && Build.VERSION.SDK_INT >= 31) AudioRecord.Builder(ctx)
-                      else AudioRecord.Builder()
+        // AudioRecord.Builder(Context) (attribution) is not in the
+        // public SDK stubs — construct reflectively, fall back plain.
+        val builder = if (ctx != null) {
+            try {
+                AudioRecord.Builder::class.java
+                    .getConstructor(Context::class.java).newInstance(ctx)
+            } catch (e: Exception) {
+                diag("Shizuku Builder(Context) unavailable: ${e.javaClass.simpleName} — plain builder")
+                AudioRecord.Builder()
+            }
+        } else AudioRecord.Builder()
         return builder.setAudioSource(src).setAudioFormat(fmt)
             .setBufferSizeInBytes(bufSize).build()
     }
