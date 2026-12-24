@@ -76,52 +76,80 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 .setPackageName("com.android.shell").build()
     }
     @Volatile private var shellCtx: Context? = null
-    @Volatile private var shellCtxTried = false
-    private fun shellContext(): Context? {
-        if (shellCtxTried) return shellCtx
-        shellCtxTried = true
+    // v1.7.3 diag: "dummy activity skipped: no shell context",
+    // captured=0 — the fresh-constructor ActivityThread never produced
+    // a system context (no Looper/systemMain init) and the failure was
+    // cached forever. scrcpy's FakeContext uses ActivityThread
+    // .systemMain() + getSystemContext(). Try every route, diag each
+    // failure with its cause, never cache a failure.
+    private fun bindShellApp(at: Class<*>, thread: Any) {
         try {
-            val at = Class.forName("android.app.ActivityThread")
-            val thread = at.getDeclaredConstructor()
-                .apply { isAccessible = true }.newInstance()
+            val bindData = Class.forName("android.app.ActivityThread\$AppBindData")
+                .getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+            val info = ApplicationInfo().apply {
+                packageName = "com.android.shell"; uid = Process.myUid()
+            }
+            bindData.javaClass.getDeclaredField("appInfo")
+                .apply { isAccessible = true }.set(bindData, info)
+            try { bindData.javaClass.getDeclaredField("processName")
+                .apply { isAccessible = true }.set(bindData, "com.android.shell") }
+            catch (e: Exception) { }
+            at.getDeclaredField("mBoundApplication")
+                .apply { isAccessible = true }.set(thread, bindData)
             try {
                 at.getDeclaredField("sCurrentActivityThread")
                     .apply { isAccessible = true }.set(null, thread)
-            } catch (e: Exception) { diag("Shizuku sCurrentActivityThread set failed: ${e.javaClass.simpleName}") }
-            // Android 11 (sdk 30, the Oppo) has no Builder.setContext
-            // (API 31+): AudioRecord attribution there comes from
-            // ActivityThread.currentOpPackageName(), which reads
-            // mBoundApplication.appInfo.packageName and falls back to
-            // "android" — uid 2000 + package "android" is exactly what
-            // app-op refuses (v1.7.2 diag: privacy mute worked, every
-            // source recordingState=1, captured=0). Bind the fresh
-            // thread as com.android.shell so the op package is shell.
-            try {
-                val bindData = Class.forName("android.app.ActivityThread\$AppBindData")
-                    .getDeclaredConstructor().apply { isAccessible = true }.newInstance()
-                val info = ApplicationInfo().apply {
-                    packageName = "com.android.shell"; uid = Process.myUid()
-                }
-                bindData.javaClass.getDeclaredField("appInfo")
-                    .apply { isAccessible = true }.set(bindData, info)
-                try { bindData.javaClass.getDeclaredField("processName")
-                    .apply { isAccessible = true }.set(bindData, "com.android.shell") }
-                catch (e: Exception) { }
-                at.getDeclaredField("mBoundApplication")
-                    .apply { isAccessible = true }.set(thread, bindData)
-            } catch (e: Exception) {
-                diag("Shizuku mBoundApplication bind failed: ${e.javaClass.simpleName} ${e.message}")
-            }
-            val sys = at.getDeclaredMethod("getSystemContext")
-                .apply { isAccessible = true }.invoke(thread) as Context
-            shellCtx = ShellContext(sys)
-            val opPkg = try { at.getDeclaredMethod("currentOpPackageName")
-                .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { "?" }
-            diag("Shizuku attribution context pkg=${shellCtx?.packageName} opPkg=${shellCtx?.opPackageName} currentOpPackageName=$opPkg uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
+            } catch (e: Exception) { }
         } catch (e: Exception) {
-            diag("Shizuku shell context failed: ${e.javaClass.simpleName} ${e.message} — unattributed fallback")
+            diag("Shizuku mBoundApplication bind failed: ${e.javaClass.simpleName} ${e.message}")
         }
-        return shellCtx
+    }
+    private fun cause(e: Exception): String {
+        val c = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
+        return "${c.javaClass.simpleName} ${c.message}"
+    }
+    @Synchronized private fun shellContext(): Context? {
+        shellCtx?.let { return it }
+        val at = try { Class.forName("android.app.ActivityThread") }
+            catch (e: Exception) { diag("Shizuku ActivityThread class failed: ${cause(e)}"); return null }
+        // (name, thread supplier)
+        val routes: List<Pair<String, () -> Any?>> = listOf(
+            "systemMain" to { at.getDeclaredMethod("systemMain")
+                .apply { isAccessible = true }.invoke(null) },
+            "currentActivityThread" to { at.getDeclaredMethod("currentActivityThread")
+                .apply { isAccessible = true }.invoke(null) },
+            "freshThread" to { at.getDeclaredConstructor()
+                .apply { isAccessible = true }.newInstance() })
+        for ((name, supply) in routes) {
+            try {
+                val thread = supply() ?: run {
+                    diag("Shizuku shell context route $name: thread null"); continue }
+                bindShellApp(at, thread)
+                val sys = try {
+                    at.getDeclaredMethod("getSystemContext")
+                        .apply { isAccessible = true }.invoke(thread) as? Context
+                } catch (e: Exception) {
+                    diag("Shizuku shell context route $name getSystemContext failed: ${cause(e)}")
+                    // Direct ContextImpl.createSystemContext(thread)
+                    try {
+                        Class.forName("android.app.ContextImpl")
+                            .getDeclaredMethod("createSystemContext", at)
+                            .apply { isAccessible = true }.invoke(null, thread) as? Context
+                    } catch (e2: Exception) {
+                        diag("Shizuku shell context route $name createSystemContext failed: ${cause(e2)}"); null
+                    }
+                } ?: continue
+                shellCtx = ShellContext(sys)
+                val opPkg = try { at.getDeclaredMethod("currentOpPackageName")
+                    .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { "?" }
+                diag("Shizuku attribution context via $name pkg=${shellCtx?.packageName} opPkg=${shellCtx?.opPackageName} currentOpPackageName=$opPkg uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
+                return shellCtx
+            } catch (e: Exception) {
+                diag("Shizuku shell context route $name failed: ${cause(e)}")
+            }
+        }
+        diag("Shizuku shell context: ALL routes failed — dummy activity/app-op via shell commands, capture unattributed")
+        return null
     }
 
     // Foreground/app-op leg (scrcpy Android 11 technique): RECORD_AUDIO
@@ -132,22 +160,35 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     // in that window is allowed and keeps running after it finishes.
     // Screen must be unlocked for the activity to resume.
     @Volatile private var lastDummyAt = 0L
+    private fun shellCmd(vararg cmd: String): String = try {
+        val proc = Runtime.getRuntime().exec(cmd)
+        val out = proc.inputStream.bufferedReader().readText().trim()
+        val err = proc.errorStream.bufferedReader().readText().trim()
+        proc.waitFor()
+        listOf(out, err).filter { it.isNotEmpty() }.joinToString(" ").take(160)
+    } catch (e: Exception) { "exec failed: ${e.javaClass.simpleName} ${e.message}" }
     private fun startDummyActivity(reason: String) {
         val now = System.currentTimeMillis()
         if (now - lastDummyAt < 8000) return
         lastDummyAt = now
-        val ctx = shellContext() ?: run { diag("Shizuku dummy activity skipped: no shell context"); return }
-        try {
-            val intent = Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LAUNCHER)
-                .setComponent(ComponentName("com.android.shell", "com.android.shell.HeapDumpActivity"))
-                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ctx.startActivity(intent)
-            diag("Shizuku dummy HeapDumpActivity started ($reason) — shell foreground for app-op")
-            Thread.sleep(800)
-        } catch (e: Exception) {
-            diag("Shizuku dummy HeapDumpActivity failed ($reason): ${e.javaClass.simpleName} ${e.message}")
+        val ctx = shellContext()
+        if (ctx != null) {
+            try {
+                val intent = Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setComponent(ComponentName("com.android.shell", "com.android.shell.HeapDumpActivity"))
+                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(intent)
+                diag("Shizuku dummy HeapDumpActivity started ($reason) — shell foreground for app-op")
+                Thread.sleep(800); return
+            } catch (e: Exception) {
+                diag("Shizuku dummy HeapDumpActivity via context failed ($reason): ${e.javaClass.simpleName} ${e.message} — trying am start")
+            }
         }
+        // No context needed: we ARE shell (uid 2000), am start works.
+        val r = shellCmd("am", "start", "-n", "com.android.shell/.HeapDumpActivity")
+        diag("Shizuku dummy HeapDumpActivity via am start ($reason): $r")
+        Thread.sleep(800)
     }
 
     // Belt and braces: ask AppOps to allow RECORD_AUDIO (op 27) for
@@ -158,7 +199,10 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         if (appOpTried) return
         appOpTried = true
         try {
-            val ctx = shellContext() ?: return
+            val ctx = shellContext() ?: run {
+                diag("Shizuku app-op via cmd: " + shellCmd("cmd", "appops", "set", "--uid", "com.android.shell", "RECORD_AUDIO", "allow"))
+                return
+            }
             val aom = ctx.getSystemService(Context.APP_OPS_SERVICE)
             aom.javaClass.getMethod("setMode", Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType, String::class.java, Int::class.javaPrimitiveType)
@@ -197,6 +241,62 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         worker = thread(isDaemon = true, name = "simrelay-shizuku-capture") { captureLoop() }
     }
     override fun setCallActive(active: Boolean) { callActive = active }
+    // Capture Test: no call needed. Each source 2s; verdict names
+    // which sources leave RECORDSTATE_STOPPED + frames/peak. This is
+    // the deciding leg that used to need a full relay call per try.
+    override fun testCapture(cb: IShizukuCaptureCallback?) {
+        callback = cb
+        if (running) { diag("Capture Test: capture already running — end the call first"); return }
+        running = true
+        thread(isDaemon = true, name = "simrelay-shizuku-test") {
+            try {
+                diag("Capture Test starting uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} (no call: silent frames OK, recordingState is the verdict)")
+                allowRecordAppOp(); startDummyActivity("capture test")
+                val sources = listOf(
+                    MediaRecorder.AudioSource.VOICE_DOWNLINK to "VOICE_DOWNLINK",
+                    MediaRecorder.AudioSource.VOICE_CALL to "VOICE_CALL",
+                    8 to "REMOTE_SUBMIX",
+                    MediaRecorder.AudioSource.MIC to "MIC")
+                var anyStarted = false
+                for ((src, name) in sources) {
+                    var record: AudioRecord? = null
+                    try {
+                        record = buildRecord(src, 1, 16000)
+                        record.startRecording()
+                        var waited = 0
+                        while (record.recordingState != AudioRecord.RECORDSTATE_RECORDING && waited < 1500) {
+                            Thread.sleep(50); waited += 50
+                        }
+                        var frames = 0L; var peak = 0
+                        if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            anyStarted = true
+                            val buf = ByteArray(640); val until = System.currentTimeMillis() + 2000
+                            while (System.currentTimeMillis() < until) {
+                                val n = try { record.read(buf, 0, buf.size, AudioRecord.READ_NON_BLOCKING) } catch (e: Exception) { -1 }
+                                if (n > 0) { frames++
+                                    var i = 0
+                                    while (i + 1 < n) {
+                                        val v = (buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8)
+                                        val a = if (v > 32767) 65536 - v else v
+                                        if (a > peak) peak = a
+                                        i += 2
+                                    }
+                                } else Thread.sleep(5)
+                            }
+                        }
+                        diag("Capture Test $name: recordingState=${record.recordingState} frames=$frames peak=$peak ${if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) "STARTED" else "BLOCKED"}")
+                    } catch (e: Exception) {
+                        diag("Capture Test $name failed: ${e.javaClass.simpleName} ${e.message}")
+                    } finally {
+                        try { record?.stop() } catch (e: Exception) { }
+                        try { record?.release() } catch (e: Exception) { }
+                    }
+                }
+                diag(if (anyStarted) "Capture Test verdict: capture CAN start — test a relay call for voice"
+                     else "Capture Test verdict: ALL sources BLOCKED (recordingState=1) — send this diag")
+            } finally { running = false }
+        }
+    }
     override fun stopCapture() {
         running = false
         worker?.interrupt(); worker = null
@@ -329,18 +429,19 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
 /** App-process client: binds the UserService, forwards frames. */
 class ShizukuCaptureClient(
     private val onFrame: (ByteArray) -> Unit,
-    private val diag: (String) -> Unit) {
+    private val diag: (String) -> Unit,
+    private val testOnly: Boolean = false) {
     @Volatile private var service: IShizukuCapture? = null
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(4)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(5)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
             bound = true
-            diag("Shizuku UserService connected — starting capture")
-            try { service?.startCapture(callback) }
+            diag("Shizuku UserService connected — starting ${if (testOnly) "Capture Test" else "capture"}")
+            try { if (testOnly) service?.testCapture(callback) else service?.startCapture(callback) }
             catch (e: Exception) { diag("Shizuku startCapture failed: ${e.message}") }
         }
         override fun onServiceDisconnected(name: ComponentName?) {

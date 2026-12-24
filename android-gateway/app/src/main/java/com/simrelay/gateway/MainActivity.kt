@@ -317,6 +317,21 @@ class MainActivity : Activity() {
                 "acoustic" -> "Speaker pickup: NOT private — people near S8 can hear. Applies from next call"
                 "shizuku" -> "Shizuku pickup: ${ShizukuCapture.status()}. Applies from next call"
                 else -> "Normal private pickup. Applies from next call" }, Toast.LENGTH_LONG).show() } })
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Capture Test (Shizuku) — no call needed, verdict in diagnostics"
+            setOnClickListener {
+                if (!ShizukuCapture.ready()) {
+                    ShizukuCapture.requestPermission(1001)
+                    Toast.makeText(this@MainActivity, "Shizuku: ${ShizukuCapture.status()}", Toast.LENGTH_LONG).show()
+                } else {
+                    val client = ShizukuCaptureClient({ }, { line ->
+                        GatewayService.instance?.diag(line)
+                        runOnUiThread { refreshCall() }
+                    }, testOnly = true)
+                    if (client.start())
+                        Toast.makeText(this@MainActivity, "Capture Test running (~10s) — watch diagnostics below, then Share diagnostics", Toast.LENGTH_LONG).show()
+                    else Toast.makeText(this@MainActivity, "Capture Test could not start — see diagnostics", Toast.LENGTH_LONG).show()
+                } } })
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background running (battery exemption)"; setOnClickListener {
             try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
