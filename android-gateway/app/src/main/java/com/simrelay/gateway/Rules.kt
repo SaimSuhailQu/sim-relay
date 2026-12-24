@@ -168,3 +168,56 @@ object Rules {
     // ---- scheduled SMS ----
     fun dueScheduled(at: Long, now: Long, sent: Boolean): Boolean = !sent && at <= now
 }
+
+/**
+ * Envelope AGC for 20ms PCM16 frames (v1.7.11, broken-voice fix).
+ * The old downlink AGC chased each frame's instantaneous peak: quiet
+ * frames between syllables drove gain to 7x in seconds, then a loud
+ * syllable hard-clipped (XS peak 30335, "broken like connection
+ * issue"). This tracks a slowly-decaying envelope instead, attacks
+ * DOWN fast, releases UP slow, caps gain, and soft-limits so peaks
+ * bend instead of clipping. Pure logic, unit-tested.
+ */
+class PcmAgc(private val target: Double = 11000.0,
+             private val maxGain: Double = 3.0) {
+    var gain = 1.0; private set
+    var envelope = 0.0; private set
+    fun reset() { gain = 1.0; envelope = 0.0 }
+    /** Process one frame in place on a copy; returns processed frame. */
+    fun process(frame: ByteArray): ByteArray {
+        var peak = 0; var i = 0
+        while (i + 1 < frame.size) {
+            var v = (frame[i].toInt() and 0xFF) or (frame[i + 1].toInt() shl 8)
+            if (v > 32767) v -= 65536
+            if (kotlin.math.abs(v) > peak) peak = kotlin.math.abs(v)
+            i += 2
+        }
+        // Envelope: instant attack, ~1.5s decay (0.987^50 ~= 0.52/s).
+        envelope = maxOf(peak.toDouble(), envelope * 0.987)
+        if (envelope > 200) {
+            val want = (target / envelope).coerceIn(1.0, maxGain)
+            // Fast down (stop clipping now), slow up (no pumping).
+            gain += (want - gain) * if (want < gain) 0.35 else 0.008
+        }
+        if (gain <= 1.02) return frame
+        val out = frame.copyOf(); var j = 0
+        while (j + 1 < out.size) {
+            var v = (out[j].toInt() and 0xFF) or (out[j + 1].toInt() shl 8)
+            if (v > 32767) v -= 65536
+            val s = softLimit(v * gain)
+            out[j] = (s and 0xFF).toByte(); out[j + 1] = ((s shr 8) and 0xFF).toByte()
+            j += 2
+        }
+        return out
+    }
+    companion object {
+        /** Soft knee above 0.7 FS: asymptotes to 32767, never clips. */
+        fun softLimit(x: Double): Int {
+            val a = kotlin.math.abs(x)
+            val knee = 23000.0
+            val y = if (a <= knee) a
+                    else knee + (32767.0 - knee) * (1.0 - kotlin.math.exp(-(a - knee) / (32767.0 - knee)))
+            return (if (x < 0) -y else y).toInt().coerceIn(-32768, 32767)
+        }
+    }
+}

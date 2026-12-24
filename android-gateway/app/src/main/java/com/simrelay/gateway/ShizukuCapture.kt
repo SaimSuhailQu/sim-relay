@@ -514,7 +514,12 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     @Volatile private var uplinkRoute = "none"
     @Volatile private var uplinkPlayed = 0L
     @Volatile private var uplinkErrors = 0L
-    private val uplinkQueue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(8)
+    // 20 frames = 400ms jitter buffer (was 8: drops under Wi-Fi
+    // jitter chopped the far side's hearing of the XS mic).
+    private val uplinkQueue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(20)
+    // XS mic was "a lot difficult to hear" (v1.7.10): lift it here,
+    // envelope AGC capped 6x with soft limiting, reset per call.
+    private val uplinkAgc = PcmAgc(target = 14000.0, maxGain = 6.0)
     @Volatile private var uplinkWriterAlive = false
 
     private fun setIncallMusic(on: Boolean): String {
@@ -549,7 +554,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(16000)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(maxOf(minBuf, 5120))
+                .setBufferSizeInBytes(maxOf(minBuf, 12800))
                 .setTransferMode(AudioTrack.MODE_STREAM).build()
         } catch (e: Exception) {
             uplinkRoute = "none track-create-failed ${cause(e)}"; diag("Uplink inject: $uplinkRoute"); return false
@@ -572,13 +577,14 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 while (true) {
                     val frame = try { uplinkQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: Exception) { null }
                     if (frame == null) { if (uplinkTrack == null) { uplinkWriterAlive = false; break } else continue }
+                    val boosted = uplinkAgc.process(frame)
                     // mono 640B -> stereo duplicate (incall_music
                     // mix port is stereo-constrained on Qualcomm)
-                    val stereo = ByteArray(frame.size * 2)
+                    val stereo = ByteArray(boosted.size * 2)
                     var i = 0
-                    while (i + 1 < frame.size) {
-                        stereo[i * 2] = frame[i]; stereo[i * 2 + 1] = frame[i + 1]
-                        stereo[i * 2 + 2] = frame[i]; stereo[i * 2 + 3] = frame[i + 1]
+                    while (i + 1 < boosted.size) {
+                        stereo[i * 2] = boosted[i]; stereo[i * 2 + 1] = boosted[i + 1]
+                        stereo[i * 2 + 2] = boosted[i]; stereo[i * 2 + 3] = boosted[i + 1]
                         i += 2
                     }
                     val w = try { uplinkTrack?.write(stereo, 0, stereo.size) ?: -1 } catch (e: Exception) { -1 }
@@ -599,7 +605,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         return true
     }
     override fun uplinkStatus(): String =
-        "route=$uplinkRoute played=$uplinkPlayed errors=$uplinkErrors callActive=$callActive"
+        "route=$uplinkRoute played=$uplinkPlayed errors=$uplinkErrors micGain=${"%.1f".format(uplinkAgc.gain)} micEnv=${uplinkAgc.envelope.toInt()} callActive=$callActive"
     @Synchronized private fun stopUplink() {
         val t = uplinkTrack; uplinkTrack = null
         uplinkQueue.clear()
@@ -608,7 +614,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             try { t.stop(); t.release() } catch (e: Exception) { }
             diag("Uplink inject: " + setIncallMusic(false))
         }
-        uplinkRoute = "none"; uplinkPlayed = 0; uplinkErrors = 0
+        uplinkRoute = "none"; uplinkPlayed = 0; uplinkErrors = 0; uplinkAgc.reset()
     }
     override fun stopCapture() {
         stopUplink()
@@ -678,7 +684,9 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             startedSource = selected.name; startedFrames = 0
             diag("Shizuku capture alive: taps=${taps.joinToString(",") { it.name }} selected=${selected.name} callActive=$callActive — selection can switch in-call, no recreation")
             var heard = false
-            var gain = 1.0
+            // v1.7.11 envelope AGC (was per-frame peak chase -> gain
+            // 7x -> hard clipping, broken voice on XS).
+            val agc = PcmAgc(target = 11000.0, maxGain = 3.0)
             var switchStreak = 0
             var lastDoctorAt = System.currentTimeMillis()
             var activeSince = if (callActive) System.currentTimeMillis() else 0L
@@ -693,7 +701,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                         diag("DOCTOR: call ACTIVE, selected=${selected.name} taps=${taps.joinToString(",") { it.name }} — watching every tap for far voice")
                     }
                     if (!callActive && wasActive) {
-                        wasActive = false; activeSince = 0L; gain = 1.0
+                        wasActive = false; activeSince = 0L; agc.reset()
                         diag("DOCTOR: call ended heard=$heard selected=${selected.name} " +
                             taps.joinToString(" ") { "${it.name}:frames=${it.frames},peak=${it.peak}" } +
                             " — taps stay pre-armed for next call")
@@ -727,23 +735,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                                     heard = true
                                     diag("Shizuku ${tap.name} HEARD SOUND peak=$peak — far voice on selected tap")
                                 }
-                                // Slow AGC: a real but quiet tap (peak
-                                // tens, XS silent) is lifted toward
-                                // 0.37 FS, capped 8x, never on silence.
-                                if (callActive && peak > 64) {
-                                    val want = (12000.0 / maxOf(peak, 1)).coerceIn(1.0, 8.0)
-                                    gain += (want - gain) * 0.02
-                                }
-                                val out = if (gain > 1.05) {
-                                    val g = frame.copyOf(); var j = 0
-                                    while (j + 1 < g.size) {
-                                        var v = (g[j].toInt() and 0xFF) or (g[j + 1].toInt() shl 8)
-                                        if (v > 32767) v -= 65536
-                                        val s2 = (v * gain).toInt().coerceIn(-32768, 32767)
-                                        g[j] = (s2 and 0xFF).toByte(); g[j + 1] = ((s2 shr 8) and 0xFF).toByte()
-                                        j += 2
-                                    }; g
-                                } else frame
+                                val out = if (callActive) agc.process(frame) else frame
                                 try { callback?.onFrame(out) } catch (e: Exception) {
                                     diag("Shizuku callback dead: ${e.message} — restarting taps")
                                     throw InterruptedException("callback dead")
@@ -772,7 +764,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                                 taps.all { it.recent <= 64 } -> "CULPRIT capture: every tap silent ${activeSecs}s into ACTIVE (far side not speaking, or ColorOS muted all taps)"
                                 else -> "voice on a non-selected tap — switch pending"
                             }
-                            diag("DOCTOR Shizuku active=${activeSecs}s selected=${selected.name} gain=${"%.1f".format(gain)} " +
+                            diag("DOCTOR Shizuku active=${activeSecs}s selected=${selected.name} gain=${"%.1f".format(agc.gain)} env=${agc.envelope.toInt()} " +
                                 taps.joinToString(" ") { "${it.name}:f=${it.frames},peak=${it.peak},recent=${it.recent}" } +
                                 " verdict: $verdict")
                         }
@@ -802,7 +794,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(11)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(12)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

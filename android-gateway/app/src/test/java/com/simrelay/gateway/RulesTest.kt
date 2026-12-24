@@ -120,6 +120,48 @@ class RulesTest {
         val done = q.map { it.copy(done = true) }
         assertEquals(3, Rules.shopAdd(done, "03001234567", "C", 1_700_000).size)
     }
+    private fun frameOf(peak: Int): ByteArray {
+        val f = ByteArray(640)
+        for (i in 0 until 320) {
+            val v = if (i % 2 == 0) peak else -peak
+            f[i * 2] = (v and 0xFF).toByte(); f[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+        return f
+    }
+    private fun peakOf(f: ByteArray): Int {
+        var p = 0; var i = 0
+        while (i + 1 < f.size) {
+            var v = (f[i].toInt() and 0xFF) or (f[i + 1].toInt() shl 8)
+            if (v > 32767) v -= 65536
+            if (kotlin.math.abs(v) > p) p = kotlin.math.abs(v); i += 2
+        }
+        return p
+    }
+    @Test fun agcDoesNotPumpOnQuietFramesThenClip() {
+        // v1.7.10 regression: quiet frames drove gain to 7x, loud
+        // syllable clipped at 30335. Envelope AGC must stay bounded.
+        val agc = PcmAgc(target = 11000.0, maxGain = 3.0)
+        repeat(250) { agc.process(frameOf(300)) } // 5s quiet
+        assertTrue("gain=${agc.gain}", agc.gain <= 3.0)
+        val out = agc.process(frameOf(9213)) // loud syllable from diag
+        assertTrue("peak=${peakOf(out)}", peakOf(out) < 29000)
+        // Sustained loud speech: gain falls back toward 1.
+        repeat(100) { agc.process(frameOf(9213)) }
+        assertTrue("gain=${agc.gain}", agc.gain < 1.6)
+    }
+    @Test fun agcLiftsQuietMic() {
+        val agc = PcmAgc(target = 14000.0, maxGain = 6.0)
+        var out = frameOf(1500)
+        repeat(500) { out = agc.process(frameOf(1500)) } // 10s low mic
+        assertTrue("gain=${agc.gain}", agc.gain > 3.0)
+        assertTrue("peak=${peakOf(out)}", peakOf(out) > 6000)
+        assertTrue(peakOf(out) < 29000)
+    }
+    @Test fun softLimitNeverClips() {
+        assertTrue(PcmAgc.softLimit(100000.0) < 32767)
+        assertTrue(PcmAgc.softLimit(-100000.0) > -32768)
+        assertEquals(1000, PcmAgc.softLimit(1000.0))
+    }
     @Test fun scheduledDue() {
         assertTrue(Rules.dueScheduled(100, 100, sent = false))
         assertFalse(Rules.dueScheduled(101, 100, sent = false))
