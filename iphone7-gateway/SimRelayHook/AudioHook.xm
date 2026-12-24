@@ -664,8 +664,15 @@ static void mono_to_buffer(AudioBufferList *io, UInt32 frames, const AudioStream
 // (render/process/callback/feeder copies of the same voice, offset in
 // time) interleaved them into broken audio. Lock while selected is
 // loud; only re-select after 5s of selected silence.
+static int sr_is_mic_chain(uint32_t subtype){
+  // agc2/sfcl = mic AGC chain (device 2026-12-24: identical peak=378
+  // across agc2/sfcl/sila while XS heard nothing, far heard XS mic).
+  // sila is ambiguous (silence/mic-side copies) - deprioritised below.
+  return subtype=='agc2' || subtype=='sfcl';
+}
 static int sr_select_source(AudioUnit unit, UInt32 bus, int rate, float peak, uint32_t subtype){
   int callRate=(rate==8000||rate==16000||rate==24000||rate==32000||rate==44100||rate==48000);
+  if(sr_is_mic_chain(subtype)) return 0; // never capture mic chain as downlink
   if(!callRate || peak<=0.002f) return (gSelectedUnit==(void*)unit && gSelectedBus==bus);
   long now=(long)time(NULL);
   if(gSelectedUnit==(void*)unit && gSelectedBus==bus) return 1;
@@ -682,6 +689,15 @@ static int sr_select_source(AudioUnit unit, UInt32 bus, int rate, float peak, ui
   else if(selLoud && now-selLoud>3) take=1;
   else if(now-selLoud>5) take=1;
   else if(now-gSelectedSince<3 && (int)(peak*1000)>selRecent*2 && selRecent>0) take=1; // early correction only
+  // Wrong-unit escape (2026-12-24): selected sila recent=98 downPeak=18
+  // XS silent while other units loud. A non-sila candidate >2x selected
+  // recent (and >50/1000) takes over even mid-call; sila candidate only
+  // takes over a silent/stale selection (handled above).
+  { uint32_t selSub=0; pthread_mutex_lock(&gUnitLock);
+    for(int i=0;i<48;i++) if(gUnits[i].unit==gSelectedUnit && gUnits[i].bus==gSelectedBus){selSub=gUnits[i].subtype;break;}
+    pthread_mutex_unlock(&gUnitLock);
+    if(subtype!='sila' && selSub=='sila' && (int)(peak*1000)>50 && (int)(peak*1000)>selRecent*2) take=1;
+    if(subtype=='sila' && selSub && selSub!='sila' && selRecent>20) take=0; }
   // Mixed graph (device diag: 48k sila/spp3 + 16k nbeq/bem2/sila): a native
   // 16k call unit always beats a 48k graph unit - no decimation, no aliasing.
   { int selRate=0; pthread_mutex_lock(&gUnitLock);
@@ -744,14 +760,20 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
   if(peak>0.01f) atomic_store(&gLastLoudMs,nowMs);
   int feederLoud = gIsPrimary && (nowMs-atomic_load(&gFeederLoudMs)<2000) && atomic_load(&gFeederActiveFd)>=0;
   if(!feederLoud){
-    atomic_store(&gDownPeakMilli,(int)(peak*1000));
-    // No per-chunk AGC: gain pumping every render chunk amplitude-modulated
-    // the voice into bzumm. Peak is already healthy; fixed unity gain.
-    atomic_store(&gGainMilli,1000);
+    { int pm=(int)(peak*1000); int cur=atomic_load(&gDownPeakMilli);
+      atomic_store(&gDownPeakMilli, pm>cur?pm:(cur*99)/100); } // decaying max, not last-chunk
+    // Slow AGC (2026-12-24 downPeak=18 XS silent): gain moves 0.2%/chunk
+    // toward peak 0.5FS, cap 4x - no per-chunk pumping/bzumm.
+    static float srGain=1.0f; static float srRecentPeak=0;
+    srRecentPeak = peak>srRecentPeak ? peak : srRecentPeak*0.995f;
+    float target = srRecentPeak>0.02f ? 0.5f/srRecentPeak : 1.0f;
+    if(target>4.0f)target=4.0f; if(target<1.0f)target=1.0f;
+    srGain += (target-srGain)*0.002f;
+    atomic_store(&gGainMilli,(int)(srGain*1000));
     float tmp[4096];
     uint32_t got=sr_resample_stateful(src,count,rate,unit,bus,tmp,4096);
     int16_t pcm[4096];
-    for(uint32_t i=0;i<got;i++){ float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f); }
+    for(uint32_t i=0;i<got;i++){ float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; v*=srGain; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f); }
     if(got) sr_down_write(pcm,got);
   }
   if(io && !sr_diag() && sr_uplink_fresh() && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<2000))

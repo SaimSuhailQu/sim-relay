@@ -390,7 +390,7 @@ static void sr_record_sb_tel(long queuedMs, NSString *result) {
     pthread_mutex_unlock(&gDiagLock);
 }
 static void sr_open_tel_url(NSString *number) {
-    // v0.5.14 async-tel-open: device-proven 2026-12-24 openSensitiveURL
+    // v0.5.15 async-tel-open: device-proven 2026-12-24 openSensitiveURL
     // blocks SpringBoard main queue 10017ms, returns nil, first downlink
     // +11.46s. Primary is UIApplication async openURL (completion, no
     // main-queue block). Sensitive open only on failure/no-completion

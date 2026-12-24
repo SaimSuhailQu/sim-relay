@@ -127,7 +127,7 @@ after the phone is jailbroken (section 1 is already done for you):
 
 You can also download the `.deb` by hand in Safari from the release
 page:
-`https://github.com/SaimSuhailQu/sim-relay/releases/tag/iphone7-gateway-v0.5.14`
+`https://github.com/SaimSuhailQu/sim-relay/releases/tag/iphone7-gateway-v0.5.15`
 Then open it in Filza and tap **Install**. The script above is easier
 because it also installs the bridge.
 
@@ -282,9 +282,9 @@ bundle-ID filters reliably); each hook constructor runs only in its own
 daemon and logs injection/bind results to `/var/jb/tmp/simrelay_hook.log`.
 
 **One-time, no laptop:** download
-`com.simrelay.iphone7gateway_0.7.4_iphoneos-arm64.deb` from the
-`iphone7-gateway-v0.5.14` release in Safari on the iPhone 7, open with
+`com.simrelay.iphone7gateway_0.7.5_iphoneos-arm64.deb` from the
+`iphone7-gateway-v0.5.15` release in Safari on the iPhone 7, open with
 Filza/Sileo -> Install (ElleKit + Python 3 + `ca-certificates` first),
-userspace reboot if asked. Then install `SimRelayGateway-0.5.14.ipa` via
+userspace reboot if asked. Then install `SimRelayGateway-0.5.15.ipa` via
 TrollStore, tap **Run Doctor (Find Culprit)** to verify ports `18765`,
 `18767`, and `18769`.

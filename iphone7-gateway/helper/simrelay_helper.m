@@ -140,7 +140,7 @@ static NSString *sr_doctor_script(void) {
         "        culprits.append('SpringBoard tel open took %dms (async dial should be <3s; check async-tel-open log)' % tms)\n"
         "if 'error' in aud:\n"
         "    print('FAIL [audio 18769] mediaserverd diag NOT listening (old .deb or hook not loaded):', aud['error'])\n"
-        "    culprits.append('mediaserverd audio hook missing/old -> install 0.7.4 deb + Userspace Reboot')\n"
+        "    culprits.append('mediaserverd audio hook missing/old -> install 0.7.5 deb + Userspace Reboot')\n"
         "else:\n"
         "    print('OK   [audio 18769] mediaserverd pid=%s hooks=0x%x renders=%s bridgeConn=%s drops=%s feeders=%s(active=%s)' % (aud.get('pid'), aud.get('hookMask',0), aud.get('renderCalls'), aud.get('bridgeConnected'), aud.get('bridgeDisconnects'), aud.get('feederCount'), aud.get('feederActive')))\n"
         "    print('     gate: relayActive=%s bypassFile=%s flagFile=%s flagAge=%ss statErr=(b=%s,f=%s) diag=%s tone=%s' % (aud.get('relayActive'), aud.get('bypassFile'), aud.get('flagFile'), aud.get('flagAgeSec'), aud.get('statBypassErrno'), aud.get('statFlagErrno'), aud.get('diag'), aud.get('diagTone')))\n"
