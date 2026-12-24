@@ -1,6 +1,8 @@
 package com.simrelay.gateway
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.AttributionSource
 import android.content.ComponentName
 import android.content.ServiceConnection
 import android.media.*
@@ -55,14 +57,22 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
 
     private fun diag(s: String) { try { callback?.onDiag(s) } catch (e: Exception) { } }
 
-    // Oppo/ColorOS proof 2026-12-24: unattributed AudioRecord in the
-    // shell process builds fine but startRecording() never leaves
-    // RECORDSTATE_STOPPED (1) — AudioFlinger/app-op checks the
-    // attributed package, and this process is not com.android.shell
-    // by attribution even though uid=2000. Build the record with a
-    // context attributed to the real shell package (the technique
-    // scrcpy uses for audio mirroring) so the permission check sees
-    // the package that owns CAPTURE_AUDIO_OUTPUT.
+    // Oppo/ColorOS proof 2026-12-24 (v1.7.1 diag): Builder(Context)
+    // does not exist (NoSuchMethod) so every source fell back
+    // unattributed and stayed recordingState=1, captured=0. The real
+    // API is Builder.setContext() (API 31+) with a context that calls
+    // itself com.android.shell: system context alone attributes as
+    // package "android" with uid 2000, which app-op refuses. Fresh
+    // ActivityThread (not systemMain/current) + ShellContext wrapper
+    // overriding package/op-package/attribution (scrcpy/XDA shell
+    // call-capture technique).
+    private class ShellContext(base: Context) : ContextWrapper(base) {
+        override fun getPackageName() = "com.android.shell"
+        override fun getOpPackageName() = "com.android.shell"
+        override fun getAttributionSource(): AttributionSource =
+            AttributionSource.Builder(Process.myUid())
+                .setPackageName("com.android.shell").build()
+    }
     @Volatile private var shellCtx: Context? = null
     @Volatile private var shellCtxTried = false
     private fun shellContext(): Context? {
@@ -70,13 +80,18 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         shellCtxTried = true
         try {
             val at = Class.forName("android.app.ActivityThread")
-            val thread = at.getMethod("currentActivityThread").invoke(null)
-            val sys = at.getMethod("getSystemContext").invoke(thread) as Context
-            shellCtx = try { sys.createPackageContext("com.android.shell", 0) }
-                       catch (e: Exception) { diag("Shizuku shell package context failed: ${e.javaClass.simpleName} ${e.message}"); sys }
-            diag("Shizuku attribution context pkg=${shellCtx?.packageName} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
+            val thread = at.getDeclaredConstructor()
+                .apply { isAccessible = true }.newInstance()
+            try {
+                at.getDeclaredField("sCurrentActivityThread")
+                    .apply { isAccessible = true }.set(null, thread)
+            } catch (e: Exception) { diag("Shizuku sCurrentActivityThread set failed: ${e.javaClass.simpleName}") }
+            val sys = at.getDeclaredMethod("getSystemContext")
+                .apply { isAccessible = true }.invoke(thread) as Context
+            shellCtx = if (Build.VERSION.SDK_INT >= 31) ShellContext(sys) else sys
+            diag("Shizuku attribution context pkg=${shellCtx?.packageName} opPkg=${shellCtx?.opPackageName} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
         } catch (e: Exception) {
-            diag("Shizuku system context failed: ${e.javaClass.simpleName} ${e.message} — unattributed fallback")
+            diag("Shizuku shell context failed: ${e.javaClass.simpleName} ${e.message} — unattributed fallback")
         }
         return shellCtx
     }
@@ -89,19 +104,13 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         val minBuf = AudioRecord.getMinBufferSize(rate,
             if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT)
-        val bufSize = maxOf(if (minBuf > 0) minBuf * 2 else 0, 6400 * channels)
+        val bufSize = maxOf(if (minBuf > 0) minBuf * 2 else 0, 6400 * channels * rate / 16000)
+        val builder = AudioRecord.Builder()
         val ctx = shellContext()
-        // AudioRecord.Builder(Context) (attribution) is not in the
-        // public SDK stubs — construct reflectively, fall back plain.
-        val builder = if (ctx != null) {
-            try {
-                AudioRecord.Builder::class.java
-                    .getConstructor(Context::class.java).newInstance(ctx)
-            } catch (e: Exception) {
-                diag("Shizuku Builder(Context) unavailable: ${e.javaClass.simpleName} — plain builder")
-                AudioRecord.Builder()
-            }
-        } else AudioRecord.Builder()
+        if (ctx != null && Build.VERSION.SDK_INT >= 31) {
+            try { builder.setContext(ctx) }
+            catch (e: Exception) { diag("Shizuku Builder.setContext failed: ${e.javaClass.simpleName} ${e.message}") }
+        } else if (ctx != null) diag("Shizuku setContext needs API31+, sdk=${Build.VERSION.SDK_INT} — plain builder")
         return builder.setAudioSource(src).setAudioFormat(fmt)
             .setBufferSizeInBytes(bufSize).build()
     }
@@ -128,19 +137,26 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         // mix (REMOTE_SUBMIX, gated on CAPTURE_AUDIO_OUTPUT which shell
         // holds on Android 11+), then stereo VOICE_CALL (some vendors
         // only start the telephony tap in stereo).
+        // (source, name, channels, rate); 48k variants last — some
+        // vendor HALs only start the telephony tap at native 48k.
         val sources = listOf(
-            Triple(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 1),
-            Triple(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL", 1),
-            Triple(8, "REMOTE_SUBMIX", 1),
-            Triple(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL_STEREO", 2),
-            Triple(MediaRecorder.AudioSource.VOICE_UPLINK, "VOICE_UPLINK", 1))
+            listOf(MediaRecorder.AudioSource.VOICE_DOWNLINK, 1, 16000),
+            listOf(MediaRecorder.AudioSource.VOICE_CALL, 1, 16000),
+            listOf(8, 1, 16000),
+            listOf(MediaRecorder.AudioSource.VOICE_CALL, 2, 16000),
+            listOf(MediaRecorder.AudioSource.VOICE_DOWNLINK, 1, 48000),
+            listOf(MediaRecorder.AudioSource.VOICE_CALL, 2, 48000),
+            listOf(MediaRecorder.AudioSource.VOICE_UPLINK, 1, 16000))
+        val names = listOf("VOICE_DOWNLINK","VOICE_CALL","REMOTE_SUBMIX",
+            "VOICE_CALL_STEREO","VOICE_DOWNLINK_48K","VOICE_CALL_STEREO_48K","VOICE_UPLINK")
         var index = 0
         var consecutiveStartFailures = 0
         while (running) {
-            val (src, name, channels) = sources[index % sources.size]; index++
+            val spec = sources[index % sources.size]; val name = names[index % names.size]; index++
+            val src = spec[0]; val channels = spec[1]; val rate = spec[2]
             var record: AudioRecord? = null
             try {
-                record = buildRecord(src, channels, 16000)
+                record = buildRecord(src, channels, rate)
                 if (record.state != AudioRecord.STATE_INITIALIZED) {
                     diag("Shizuku $name not initialised (state=${record.state} uid=${Process.myUid()}) — next source")
                     record.release(); Thread.sleep(200); continue
@@ -162,8 +178,8 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     continue
                 }
                 consecutiveStartFailures = 0
-                diag("Shizuku capture started: $name 16000Hz uid=${Process.myUid()} callActive=$callActive")
-                val buf = ByteArray(640 * channels)
+                diag("Shizuku capture started: $name ${rate}Hz uid=${Process.myUid()} callActive=$callActive")
+                val buf = ByteArray(640 * channels * rate / 16000)
                 val pending = java.io.ByteArrayOutputStream()
                 var lastFrameAt = System.currentTimeMillis()
                 var frames = 0L; var heard = false; var activeSilent = 0L
@@ -174,16 +190,21 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     val now = System.currentTimeMillis()
                     if (n > 0) {
                         lastFrameAt = now
-                        if (channels == 2) {
-                            var i = 0
-                            while (i + 3 < n) {
-                                val l = ((buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8)).let { if (it > 32767) it - 65536 else it }
-                                val r = ((buf[i + 2].toInt() and 0xFF) or (buf[i + 3].toInt() shl 8)).let { if (it > 32767) it - 65536 else it }
-                                val m = (l + r) / 2
+                        // Downmix + decimate to 16k mono (48k -> /3).
+                        val step = rate / 16000
+                        var i = 0; var sampleIdx = 0
+                        while (i + 2 * channels - 1 < n) {
+                            if (sampleIdx % step == 0) {
+                                var sum = 0
+                                for (c in 0 until channels) {
+                                    val v = ((buf[i + 2 * c].toInt() and 0xFF) or (buf[i + 2 * c + 1].toInt() shl 8))
+                                    sum += if (v > 32767) v - 65536 else v
+                                }
+                                val m = sum / channels
                                 pending.write(m and 0xFF); pending.write((m shr 8) and 0xFF)
-                                i += 4
                             }
-                        } else pending.write(buf, 0, n)
+                            sampleIdx++; i += 2 * channels
+                        }
                         while (pending.size() >= 640) {
                             val all = pending.toByteArray()
                             val frame = all.copyOfRange(0, 640)
@@ -233,7 +254,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(2)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(3)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

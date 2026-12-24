@@ -112,7 +112,16 @@ class AudioBridge(private val ctx: Context,
                 diag("Privacy route ($reason): Speaker pickup — NOT private, people near S8 can hear (${amState()})")
             } else {
                 if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
-                diag("Privacy route ($reason): Normal/private, S8 speaker stays OFF (${amState()})")
+                if (mode == "shizuku") {
+                    // Oppo proof 2026-12-24: XS mic worked but Oppo
+                    // speaker+mic stayed live. Mute the gateway mic
+                    // (injected XS uplink is an AudioTrack, not the
+                    // mic) and keep speaker OFF; re-asserted every
+                    // 2s in runShizukuCapture because ColorOS flips
+                    // route/mute back during the call.
+                    if (!am.isMicrophoneMute) am.isMicrophoneMute = true
+                    diag("Privacy route ($reason): Shizuku/private, gateway speaker OFF + mic MUTED (${amState()})")
+                } else diag("Privacy route ($reason): Normal/private, S8 speaker stays OFF (${amState()})")
             }
         } catch (e: Exception) { diag("Privacy route ($reason) failed: ${e.message}") }
     }
@@ -172,6 +181,7 @@ class AudioBridge(private val ctx: Context,
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.isSpeakerphoneOn = false
+            am.isMicrophoneMute = false
             am.mode = AudioManager.MODE_NORMAL
         } catch (e: Exception) { }
     }
@@ -302,7 +312,11 @@ class AudioBridge(private val ctx: Context,
         shizukuClient = client
         if (!client.start()) { shizukuClient = null; return false }
         client.setCallActive(callActive)
-        while (running) Thread.sleep(200)
+        var privacyTicks = 0
+        while (running) {
+            Thread.sleep(200)
+            if (++privacyTicks % 10 == 0) enforcePrivacy("shizuku re-assert")
+        }
         client.stop()
         if (shizukuClient === client) shizukuClient = null
         return true
