@@ -439,9 +439,12 @@ static void sr_open_tel_url(NSString *number) {
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
             inv.target = app; inv.selector = sel;
             NSDictionary *opts = @{};
-            [inv setArgument:&url atIndex:2];
-            [inv setArgument:&opts atIndex:3];
-            [inv setArgument:&completion atIndex:4];
+            __unsafe_unretained id urlArg = url;
+            __unsafe_unretained id optsArg = opts;
+            __unsafe_unretained id compArg = completion;
+            [inv setArgument:&urlArg atIndex:2];
+            [inv setArgument:&optsArg atIndex:3];
+            [inv setArgument:&compArg atIndex:4];
             [inv retainArguments];
             [inv invoke];
             sr_hook_log("dial", "async-tel-open dispatched in %ldms", sr_ctrl_now_ms() - startMs);

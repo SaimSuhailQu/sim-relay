@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.23';
+const appVersion = '1.6.24';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -454,11 +454,17 @@ class Relay {
         connect();
         return;
       }
+      // Ping FIRST: awaiting prefs/keepalive before ping inflated RTT to seconds.
+      if (_pingSent == null) {
+        _pingSent = DateTime.now();
+        send({'type': 'ping'});
+        Timer(const Duration(seconds: 4), () => _pingSent = null);
+      }
       // Keepalive health: if iOS stopped the silent engine, restart it
       // before the app gets suspended.
       try {
         final p = await SharedPreferences.getInstance();
-        if ((p.getBool('keepalive') ?? true) && callState != 'active') {
+        if ((p.getBool('keepalive') ?? true) && (callState == 'idle' || callState == 'ended')) { // never during dialing/ringing/active: keepalive fought call audio
           final st = await audioChannel.invokeMethod('keepalive_status');
           if ('$st'.contains('running=false')) {
             diag('Keepalive engine stopped ($st) — restarting');
@@ -466,10 +472,6 @@ class Relay {
           }
         }
       } catch (_) {}
-      if (_pingSent != null) return;
-      _pingSent = DateTime.now();
-      send({'type': 'ping'});
-      Timer(const Duration(seconds: 4), () => _pingSent = null);
     });
   }
 

@@ -42,6 +42,7 @@ import LocalAuthentication
   private var micRawFrames = 0
   private var micStartedAt = Date.distantPast
   private var micLastError = ""
+  private var lastEngineRestart = Date.distantPast
   private var privacyBlur: UIVisualEffectView?
 
   override func application(_ application: UIApplication,
@@ -231,7 +232,23 @@ import LocalAuthentication
       try session.setPreferredIOBufferDuration(0.02)
       try session.setActive(true)
       try? session.overrideOutputAudioPort(effectiveSpeaker ? .speaker : .none)
-    } catch { return "session failed: \(error.localizedDescription)" }
+    } catch {
+      // !int (560557684) = cannot interrupt others: keepalive/other
+      // session held it. Deactivate + retry once; never leave
+      // callAudioActive=true with a dead engine (silent XS).
+      let first = error as NSError
+      try? session.setActive(false, options: .notifyOthersOnDeactivation)
+      do {
+        try session.setCategory(.playAndRecord,
+                                mode: testSpeaker ? .default : .voiceChat,
+                                options: testSpeaker ? [.allowBluetooth, .defaultToSpeaker] : [.allowBluetooth])
+        try session.setActive(true)
+        try? session.overrideOutputAudioPort(effectiveSpeaker ? .speaker : .none)
+      } catch {
+        callAudioActive = false
+        return "session failed OSStatus=\(first.code) retry=\((error as NSError).code) \(error.localizedDescription)"
+      }
+    }
     if engine.isRunning && !force && micTapInstalled && micRawFrames > 0 { player.play(); return "already running micFrames=\(micFrames) micRaw=\(micRawFrames)" }
     if engine.isRunning && !force && micTapInstalled && Date().timeIntervalSince(micStartedAt) < 2 { player.play(); return "already running (mic starting) micRaw=\(micRawFrames)" }
     // Engine running >2s with zero tap callbacks = dead mic (micFrames=0
@@ -309,7 +326,9 @@ import LocalAuthentication
   @discardableResult
   private func startKeepalive() -> String {
     keepaliveWanted = true
-    if callAudioActive { return "deferred: call audio active" }
+    // Never fight call audio: dialing/ringing/active all set
+    // callAudioActive; a live mic tap also means a call owns session.
+    if callAudioActive || micTapInstalled { return "deferred: call audio active" }
     // Idle = playback ONLY. Defensively tear down any call-audio state
     // (input tap + engine) so the mic can never stay live while idle,
     // and if a previous call left the session in playAndRecord, restart
@@ -509,6 +528,15 @@ import LocalAuthentication
     // idle used to switch the microphone on (playAndRecord + input tap)
     // with nothing ever turning it off — the always-on mic indicator.
     // Mic runs only when Dart explicitly starts it for an active call.
+    if callAudioActive && !engine.isRunning {
+      // Session/engine died mid-call (!int): throttled restart so
+      // downlink does not stay silent while frames keep arriving.
+      let now = Date()
+      if now.timeIntervalSince(lastEngineRestart) > 2 {
+        lastEngineRestart = now
+        _ = startAudio(force: true)
+      }
+    }
     guard callAudioActive, engine.isRunning else { return peak }
     // Route watchdog: if earpiece chosen but route flipped to Speaker
     // (route change / engine rebuild), force receiver again.
