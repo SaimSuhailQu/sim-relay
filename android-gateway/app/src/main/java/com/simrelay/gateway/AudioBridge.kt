@@ -57,6 +57,19 @@ class AudioBridge(private val ctx: Context,
     @Volatile var playWriteErrors = 0L; private set
     @Volatile var droppedUplink = 0L; private set // quality: uplink frames dropped (queue full)
     @Volatile var captureGaps = 0L; private set // quality: >60ms gaps between captured frames
+    @Volatile var downPeakRecent = 0; private set
+    @Volatile var lastCaptureFrameAt = 0L; private set
+    @Volatile var activeSinceMs = 0L; private set
+    fun doctorLine(): String {
+        val activeSecs = if (callActive && activeSinceMs > 0)
+            (System.currentTimeMillis() - activeSinceMs) / 1000 else 0
+        val frameAge = if (lastCaptureFrameAt > 0)
+            (System.currentTimeMillis() - lastCaptureFrameAt) / 1000 else -1
+        return "mode=$mode running=$running preArmed=$preArmed callActive=$callActive activeSecs=$activeSecs " +
+            "source=$captureSourceUsed captured=$framesCaptured silent=$silentFrames peakRecent=$downPeakRecent " +
+            "heard=$heardSoundEver played=$framesPlayed playErrors=$playWriteErrors droppedUplink=$droppedUplink " +
+            "lastFrameAgeSecs=$frameAge ${amState()}"
+    }
 
     private val lock = Object()
     private var record: AudioRecord? = null // supervisor thread only
@@ -194,6 +207,8 @@ class AudioBridge(private val ctx: Context,
      *  the old recorder is always released before the new one. */
     fun onCallActive() {
         callActive = true
+        activeSinceMs = System.currentTimeMillis()
+        downPeakRecent = 0
         preArmDiagDone = false
         diag("Audio ACTIVE: keeping pre-armed Shizuku AudioRecord alive (preArmFrames=$preArmFrames source=$captureSourceUsed) — no recreation in-call")
         enforcePrivacy("telecom ACTIVE")
@@ -210,7 +225,7 @@ class AudioBridge(private val ctx: Context,
     fun onCallEndedKeepPrearm() {
         if (mode != "shizuku" || !running) { stop(); return }
         diag("Audio call ended: captured=$framesCaptured played=$framesPlayed heard=$heardSoundEver — keeping Shizuku AudioRecord pre-armed idle for next call")
-        callActive = false
+        callActive = false; activeSinceMs = 0
         preArmed = true; preArmFrames = 0; preArmDiagDone = false
         framesCaptured = 0; framesPlayed = 0; silentFrames = 0
         lastPeak = 0; heardSoundEver = false; droppedUplink = 0; captureGaps = 0
@@ -388,6 +403,8 @@ class AudioBridge(private val ctx: Context,
                     diag("Shizuku pre-arm frames flowing idle (peak=$peak) — discarding until ACTIVE")
             } else {
                 lastPeak = peak; framesCaptured++
+                lastCaptureFrameAt = System.currentTimeMillis()
+                downPeakRecent = maxOf(peak, (downPeakRecent * 0.92).toInt())
                 if (peak > 64) heardSoundEver = true else silentFrames++
                 recordDown?.invoke(frame)
                 send(frame)

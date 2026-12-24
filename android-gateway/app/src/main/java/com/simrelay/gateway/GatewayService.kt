@@ -536,7 +536,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.8")) } catch (e: Exception) { }
+                    "gwVersion" to "1.7.9")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -687,6 +687,53 @@ class GatewayService : Service() {
         audit("Device $id ${if (revoked) "REVOKED" else "un-revoked"} by $by")
         broadcastStatus()
     }
+    /** Root-cause Doctor, same shape on Android gateway, iPhone 7
+     *  gateway and XS: every leg named OK/CULPRIT with the next
+     *  step, so one paste settles which leg is dead instead of
+     *  guessing. Legs: link, owner, capture (down), uplink (up),
+     *  privacy route, Shizuku, permissions/default-dialer. */
+    fun doctorReport(): String {
+        val mode = Prefs.audioMode(this)
+        val online = devices.values.count { it.online }
+        val culprits = mutableListOf<String>()
+        val lines = mutableListOf<String>()
+        fun leg(ok: Boolean, name: String, detail: String, fix: String = "") {
+            lines.add("${if (ok) "OK  " else "BAD "} [$name] $detail")
+            if (!ok) culprits.add("$name: $fix")
+        }
+        leg(online > 0, "link", "clientsOnline=$online relay=$relayAuthed state=$lastEmittedState",
+            "no handset connected — check pairing/Wi-Fi/relay first, audio tests mean nothing while link is down")
+        leg(lastEmittedState != "active" || callOwnerId != null, "owner",
+            "owner=${callOwnerName.ifBlank { "none" }} state=$lastEmittedState",
+            "call active with no owner — downlink is sent to nobody by privacy design; answer/dial from the XS")
+        val a = audio
+        val captured = a?.framesCaptured ?: 0
+        val heard = a?.heardSoundEver ?: false
+        leg(lastEmittedState != "active" || captured > 0, "capture-frames",
+            "captured=$captured source=${a?.captureSourceUsed ?: "none"} mode=$mode",
+            "no capture frames in ACTIVE — capture leg dead (Shizuku taps / source creation), see DOCTOR Shizuku lines")
+        leg(lastEmittedState != "active" || heard, "capture-voice",
+            "heard=$heard peakRecent=${a?.downPeakRecent ?: 0} silent=${a?.silentFrames ?: 0}",
+            "frames flow but all silent — wrong/muted tap; v1.7.9 multi-tap selection should switch, check per-tap peaks")
+        leg(lastEmittedState != "active" || (a?.framesPlayed ?: 0) > 0, "uplink",
+            "played=${a?.framesPlayed ?: 0} recv=$audioFramesRecv sent=$audioFramesSent",
+            "XS mic frames not played on gateway — uplink leg (owner/track), not capture")
+        if (mode == "shizuku")
+            leg(ShizukuCapture.ready(), "shizuku", ShizukuCapture.status(),
+                "start Shizuku via wireless debugging and grant permission, then Capture Test")
+        leg(isDefaultDialer(), "default-dialer", "defaultDialer=${isDefaultDialer()}",
+            "set SIM Relay as default phone app — Android silently refuses answer/end/route otherwise")
+        leg(hasPerm(Manifest.permission.RECORD_AUDIO), "mic-permission",
+            "recordAudio=${hasPerm(Manifest.permission.RECORD_AUDIO)}",
+            "grant microphone permission in app settings")
+        lines.add("audio: ${a?.doctorLine() ?: "not started"}")
+        val verdict = if (culprits.isEmpty())
+            "--- NO CULPRIT in gateway legs --- if XS still silent, culprit is XS playback/session leg: run Doctor on XS"
+        else "--- CULPRITS FOUND (${culprits.size}) ---\n" +
+            culprits.mapIndexed { i, c -> "${i + 1}. $c" }.joinToString("\n")
+        return "=== DOCTOR VERDICT (Android gateway v1.7.9) ===\n" +
+            lines.joinToString("\n") + "\n" + verdict
+    }
     /** Diagnostics export text (no pairing code/secret inside). */
     fun diagnosticsExport(): String {
         // v1.6.5: recent diag lines FIRST-class in the export. The
@@ -694,7 +741,8 @@ class GatewayService : Service() {
         // capture lines out before the user shared the log, so a
         // capture=0 report arrived with no capture evidence at all.
         val log = synchronized(diagLog) { diagLog.take(300) }
-        return "SIM Relay gateway diagnostics v1.6.5\n" +
+        return "SIM Relay gateway diagnostics v1.7.9\n" +
+            doctorReport() + "\n\n" +
             callControlSummary() +
             "\n\nDiagnostics (newest first, ${log.size} lines):\n" +
             log.joinToString("\n").ifBlank { "(empty)" } +
@@ -707,7 +755,7 @@ class GatewayService : Service() {
         "audioPeak" to (audio?.lastPeak ?: 0), "audioSilent" to (audio?.silentFrames ?: 0),
         "audioCaptured" to (audio?.framesCaptured ?: 0), "audioPlayed" to (audio?.framesPlayed ?: 0),
         "audioDroppedUplink" to (audio?.droppedUplink ?: 0), "audioCaptureGaps" to (audio?.captureGaps ?: 0),
-        "audioHeard" to (audio?.heardSoundEver ?: false), "audioRunning" to (audio?.running ?: false),
+        "audioHeard" to (audio?.heardSoundEver ?: false), "audioPeakRecent" to (audio?.downPeakRecent ?: 0), "shizukuStatus" to if (Prefs.audioMode(this) == "shizuku") ShizukuCapture.status() else "", "audioRunning" to (audio?.running ?: false),
         "nonOwnerDownlinkSkipped" to nonOwnerDownlinkSkipped, "nonOwnerUplinkDropped" to nonOwnerUplinkDropped,
         "devices" to devicesJson(), "callOwnerId" to (callOwnerId ?: ""), "callOwnerName" to callOwnerName,
         "defaultDialer" to isDefaultDialer(),
@@ -722,7 +770,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.8",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.9",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -923,7 +971,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.8"))
+                    "gwVersion" to "1.7.9"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -1019,7 +1067,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.8"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.9"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }
@@ -1080,6 +1128,8 @@ class GatewayService : Service() {
                 if (id.isNotBlank()) setDeviceRevoked(id, false, deviceName.ifBlank { "iPhone" })
             }
             "get_diagnostics" -> reply(msg("diagnostics", "text" to diagnosticsExport()))
+            "doctor" -> { val report = doctorReport(); diag(report.lineSequence().lastOrNull() ?: "doctor run")
+                reply(msg("doctor_report", "text" to report)) }
             // ---- v1.5.0 calling ----
             "hold_call" -> {
                 if (CallService.instance?.hold() == true) {

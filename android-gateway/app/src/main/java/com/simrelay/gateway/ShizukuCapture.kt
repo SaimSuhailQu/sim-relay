@@ -429,7 +429,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         diag("Shizuku capture starting as uid=${Process.myUid()} (2000=shell, 0=root) Android ${Build.VERSION.RELEASE}")
         worker = thread(isDaemon = true, name = "simrelay-shizuku-capture") { captureLoop() }
     }
-    override fun setCallActive(active: Boolean) { callActive = active }
+    override fun setCallActive(active: Boolean) { if (callActive != active) diag("Shizuku setCallActive=$active selected=$startedSource frames=$startedFrames"); callActive = active }
     // Capture Test: no call needed. Each source 2s; verdict names
     // which sources leave RECORDSTATE_STOPPED + frames/peak. This is
     // the deciding leg that used to need a full relay call per try.
@@ -500,92 +500,97 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
 
     @SuppressLint("MissingPermission")
     private fun captureLoop() {
-        // Far side first (private, no local voice echo), then the mix.
-        // Ladder: far-side downlink, full call mix, privileged output
-        // mix (REMOTE_SUBMIX, gated on CAPTURE_AUDIO_OUTPUT which shell
-        // holds on Android 11+), then stereo VOICE_CALL (some vendors
-        // only start the telephony tap in stereo).
-        // (source, name, channels, rate); 48k variants last — some
-        // vendor HALs only start the telephony tap at native 48k.
-        val sources = listOf(
-            listOf(MediaRecorder.AudioSource.VOICE_DOWNLINK, 1, 16000),
-            listOf(MediaRecorder.AudioSource.VOICE_CALL, 1, 16000),
-            listOf(8, 1, 16000),
-            listOf(MediaRecorder.AudioSource.VOICE_CALL, 2, 16000),
-            listOf(MediaRecorder.AudioSource.VOICE_DOWNLINK, 1, 48000),
-            listOf(MediaRecorder.AudioSource.VOICE_CALL, 2, 48000),
-            listOf(MediaRecorder.AudioSource.VOICE_UPLINK, 1, 16000))
-        val names = listOf("VOICE_DOWNLINK","VOICE_CALL","REMOTE_SUBMIX",
-            "VOICE_CALL_STEREO","VOICE_DOWNLINK_48K","VOICE_CALL_STEREO_48K","VOICE_UPLINK")
-        var index = 0
-        var consecutiveStartFailures = 0
+        // v1.7.9 multi-source pre-arm (root-cause fix for "uplink
+        // works, XS hears nothing"): v1.7.8 pre-armed ONE source
+        // (VOICE_DOWNLINK first) idle and could never rotate in-call
+        // (creation refused), so a silent/muted downlink tap locked
+        // the whole call silent even if VOICE_CALL had the voice.
+        // Now every candidate tap is created IDLE and kept alive;
+        // selection between already-started records needs no
+        // in-call creation. Loudest real source wins during ACTIVE,
+        // same wrong-unit escape as the iPhone 7 gateway fix.
+        data class Tap(val src: Int, val name: String, val record: AudioRecord,
+                       val pending: java.io.ByteArrayOutputStream = java.io.ByteArrayOutputStream(),
+                       var frames: Long = 0, var peak: Int = 0, var recent: Int = 0,
+                       var lastFrameAt: Long = System.currentTimeMillis())
+        val specs = listOf(
+            MediaRecorder.AudioSource.VOICE_DOWNLINK to "VOICE_DOWNLINK",
+            MediaRecorder.AudioSource.VOICE_CALL to "VOICE_CALL",
+            8 to "REMOTE_SUBMIX")
         allowRecordAppOp()
         startDummyActivity("capture start")
+        var cycle = 0
         while (running) {
-            val spec = sources[index % sources.size]; val name = names[index % names.size]; index++
-            val src = spec[0]; val channels = spec[1]; val rate = spec[2]
-            var record: AudioRecord? = null
+            cycle++
+            val taps = mutableListOf<Tap>()
+            for ((src, name) in specs) {
+                var record: AudioRecord? = null
+                try {
+                    record = buildRecord(src, 1, 16000)
+                    if (record.state != AudioRecord.STATE_INITIALIZED) {
+                        diag("Shizuku pre-arm $name not initialised state=${record.state} uid=${Process.myUid()}")
+                        record.release(); continue
+                    }
+                    record.startRecording()
+                    var waited = 0
+                    while (running && record.recordingState != AudioRecord.RECORDSTATE_RECORDING && waited < 1500) {
+                        Thread.sleep(50); waited += 50
+                    }
+                    if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        diag("Shizuku pre-arm $name recordingState=${record.recordingState} after ${waited}ms — tap unavailable")
+                        record.release(); continue
+                    }
+                    taps.add(Tap(src, name, record))
+                    diag("Shizuku pre-arm $name STARTED idle=${!callActive} uid=${Process.myUid()}")
+                } catch (e: Exception) {
+                    diag("Shizuku pre-arm $name failed: ${e.javaClass.simpleName} ${e.message}")
+                    try { record?.release() } catch (_: Exception) { }
+                }
+            }
+            if (taps.isEmpty()) {
+                diag("DOCTOR culprit: no Shizuku tap could start (cycle $cycle callActive=$callActive) — Shizuku/foreground/app-op leg")
+                startDummyActivity("no tap started cycle $cycle", force = true)
+                allowRecordAppOpForce()
+                Thread.sleep(3000)
+                continue
+            }
+            var selected = taps.first()
+            startedSource = selected.name; startedFrames = 0
+            diag("Shizuku capture alive: taps=${taps.joinToString(",") { it.name }} selected=${selected.name} callActive=$callActive — selection can switch in-call, no recreation")
+            var heard = false
+            var gain = 1.0
+            var switchStreak = 0
+            var lastDoctorAt = System.currentTimeMillis()
+            var activeSince = if (callActive) System.currentTimeMillis() else 0L
+            var wasActive = callActive
+            val buf = ByteArray(640)
             try {
-                record = buildRecord(src, channels, rate)
-                if (record.state != AudioRecord.STATE_INITIALIZED) {
-                    diag("Shizuku $name not initialised (state=${record.state} uid=${Process.myUid()}) — next source")
-                    record.release(); Thread.sleep(200); continue
-                }
-                record.startRecording()
-                // Some vendors flip to RECORDING asynchronously; the old
-                // instant check released the record before it could start
-                // and thrashed the HAL. Poll briefly before giving up.
-                var waited = 0
-                while (running && record.recordingState != AudioRecord.RECORDSTATE_RECORDING && waited < 1500) {
-                    Thread.sleep(50); waited += 50
-                }
-                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                    consecutiveStartFailures++
-                    diag("Shizuku $name recordingState=${record.recordingState} after start+${waited}ms (state=${record.state} uid=${Process.myUid()} failures=$consecutiveStartFailures) — next source")
-                    record.release()
-                    // Whole ladder refused: shell likely fell out of
-                    // foreground again — re-raise the dummy activity.
-                    if (consecutiveStartFailures % sources.size == 0)
-                        startDummyActivity("ladder cycle $consecutiveStartFailures failures")
-                    // Back off instead of hammering every 150ms.
-                    Thread.sleep(if (consecutiveStartFailures >= sources.size) 2000 else 300)
-                    continue
-                }
-                consecutiveStartFailures = 0
-                startedSource = name; startedFrames = 0
-                diag("Shizuku capture started: $name ${rate}Hz uid=${Process.myUid()} callActive=$callActive ${if (!callActive) "(pre-armed idle — keeping alive through ringing/active)" else ""}")
-                val buf = ByteArray(640 * channels * rate / 16000)
-                val pending = java.io.ByteArrayOutputStream()
-                var lastFrameAt = System.currentTimeMillis()
-                var frames = 0L; var heard = false; var activeSilent = 0L
-                var noFrameDiagDone = false
-                var rotate: String? = null
                 while (running) {
-                    val n = try { record.read(buf, 0, buf.size, AudioRecord.READ_NON_BLOCKING) }
-                            catch (e: Exception) { -99 }
                     val now = System.currentTimeMillis()
-                    if (n > 0) {
-                        lastFrameAt = now
-                        // Downmix + decimate to 16k mono (48k -> /3).
-                        val step = rate / 16000
-                        var i = 0; var sampleIdx = 0
-                        while (i + 2 * channels - 1 < n) {
-                            if (sampleIdx % step == 0) {
-                                var sum = 0
-                                for (c in 0 until channels) {
-                                    val v = ((buf[i + 2 * c].toInt() and 0xFF) or (buf[i + 2 * c + 1].toInt() shl 8))
-                                    sum += if (v > 32767) v - 65536 else v
-                                }
-                                val m = sum / channels
-                                pending.write(m and 0xFF); pending.write((m shr 8) and 0xFF)
-                            }
-                            sampleIdx++; i += 2 * channels
-                        }
-                        while (pending.size() >= 640) {
-                            val all = pending.toByteArray()
+                    if (callActive && !wasActive) {
+                        wasActive = true; activeSince = now; heard = false
+                        taps.forEach { it.recent = 0; it.peak = 0 }
+                        diag("DOCTOR: call ACTIVE, selected=${selected.name} taps=${taps.joinToString(",") { it.name }} — watching every tap for far voice")
+                    }
+                    if (!callActive && wasActive) {
+                        wasActive = false; activeSince = 0L; gain = 1.0
+                        diag("DOCTOR: call ended heard=$heard selected=${selected.name} " +
+                            taps.joinToString(" ") { "${it.name}:frames=${it.frames},peak=${it.peak}" } +
+                            " — taps stay pre-armed for next call")
+                    }
+                    var anyRead = false
+                    for (tap in taps) {
+                        val n = try { tap.record.read(buf, 0, buf.size, AudioRecord.READ_NON_BLOCKING) }
+                                catch (e: Exception) { -99 }
+                        if (n <= 0) continue
+                        anyRead = true
+                        tap.lastFrameAt = now
+                        tap.pending.write(buf, 0, n)
+                        while (tap.pending.size() >= 640) {
+                            val all = tap.pending.toByteArray()
                             val frame = all.copyOfRange(0, 640)
-                            pending.reset()
-                            if (all.size > 640) pending.write(all, 640, all.size - 640)
+                            tap.pending.reset()
+                            if (all.size > 640) tap.pending.write(all, 640, all.size - 640)
                             var peak = 0; var i = 0
                             while (i + 1 < frame.size) {
                                 val v = (frame[i].toInt() and 0xFF) or (frame[i + 1].toInt() shl 8)
@@ -593,56 +598,78 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                                 if (a > peak) peak = a
                                 i += 2
                             }
-                            frames++; startedFrames = frames
-                            if (peak > 64 && callActive) {
-                                if (!heard) diag("Shizuku $name HEARD SOUND (peak $peak) — locked for this call")
-                                heard = true; activeSilent = 0
-                            } else if (callActive && !heard) {
-                                activeSilent++
-                                if (activeSilent == 200L)
-                                    diag("Shizuku $name silent 4s while ACTIVE — keeping record open (in-call recreation fails v1.7.6), still sending frames")
-                            }
-                            try { callback?.onFrame(frame) } catch (e: Exception) {
-                                rotate = "callback dead: ${e.message}"; break
+                            tap.frames++
+                            if (peak > tap.peak) tap.peak = peak
+                            tap.recent = maxOf(peak, (tap.recent * 0.92).toInt())
+                            if (tap === selected) {
+                                startedFrames = tap.frames
+                                if (peak > 64 && callActive && !heard) {
+                                    heard = true
+                                    diag("Shizuku ${tap.name} HEARD SOUND peak=$peak — far voice on selected tap")
+                                }
+                                // Slow AGC: a real but quiet tap (peak
+                                // tens, XS silent) is lifted toward
+                                // 0.37 FS, capped 8x, never on silence.
+                                if (callActive && peak > 64) {
+                                    val want = (12000.0 / maxOf(peak, 1)).coerceIn(1.0, 8.0)
+                                    gain += (want - gain) * 0.02
+                                }
+                                val out = if (gain > 1.05) {
+                                    val g = frame.copyOf(); var j = 0
+                                    while (j + 1 < g.size) {
+                                        var v = (g[j].toInt() and 0xFF) or (g[j + 1].toInt() shl 8)
+                                        if (v > 32767) v -= 65536
+                                        val s2 = (v * gain).toInt().coerceIn(-32768, 32767)
+                                        g[j] = (s2 and 0xFF).toByte(); g[j + 1] = ((s2 shr 8) and 0xFF).toByte()
+                                        j += 2
+                                    }; g
+                                } else frame
+                                try { callback?.onFrame(out) } catch (e: Exception) {
+                                    diag("Shizuku callback dead: ${e.message} — restarting taps")
+                                    throw InterruptedException("callback dead")
+                                }
                             }
                         }
-                        if (rotate != null) break
-                        // No silent-rotate while ACTIVE: releasing a
-                        // started record in-call cannot be recreated
-                        // (v1.7.6 Cannot create AudioRecord).
-                    } else {
-                        // Keep-alive: a started record is NEVER
-                        // released for no-frames/silence — recreating
-                        // it in-call is the proven Cannot-create
-                        // failure. Diag once, keep reading.
-                        if (now - lastFrameAt >= 5000 && !noFrameDiagDone) {
-                            noFrameDiagDone = true
-                            diag("Shizuku $name no frames 5s (callActive=$callActive) — keeping pre-armed record open, not rotating")
-                        }
-                        Thread.sleep(5)
                     }
+                    // Wrong-tap escape: selected quiet, another tap
+                    // clearly carrying voice -> switch selection only.
+                    if (callActive) {
+                        val best = taps.maxByOrNull { it.recent }
+                        if (best != null && best !== selected && best.recent > 800 &&
+                            best.recent > selected.recent * 4 + 200) {
+                            if (++switchStreak >= 10) {
+                                diag("DOCTOR culprit: selected ${selected.name} recent=${selected.recent} silent/weak, ${best.name} recent=${best.recent} has voice — switching tap (no recreation)")
+                                selected = best; startedSource = best.name
+                                switchStreak = 0; heard = best.recent > 64
+                            }
+                        } else switchStreak = 0
+                        if (now - lastDoctorAt >= 5000) {
+                            lastDoctorAt = now
+                            val activeSecs = if (activeSince > 0) (now - activeSince) / 1000 else 0
+                            val verdict = when {
+                                heard -> "far voice captured on ${selected.name}"
+                                taps.all { it.frames == 0L } -> "CULPRIT capture: no tap delivering frames"
+                                taps.all { it.recent <= 64 } -> "CULPRIT capture: every tap silent ${activeSecs}s into ACTIVE (far side not speaking, or ColorOS muted all taps)"
+                                else -> "voice on a non-selected tap — switch pending"
+                            }
+                            diag("DOCTOR Shizuku active=${activeSecs}s selected=${selected.name} gain=${"%.1f".format(gain)} " +
+                                taps.joinToString(" ") { "${it.name}:f=${it.frames},peak=${it.peak},recent=${it.recent}" } +
+                                " verdict: $verdict")
+                        }
+                    }
+                    if (!anyRead) Thread.sleep(5)
                 }
-                diag("Shizuku capture attempt end: $name frames=$frames heard=$heard reason=${rotate ?: "stopped"}")
-            } catch (e: InterruptedException) { break }
-              catch (e: Exception) {
-                consecutiveStartFailures++
-                diag("Shizuku $name failed: ${e.javaClass.simpleName} ${e.message} failures=$consecutiveStartFailures callActive=$callActive — next source")
-                // v1.7.6: exception path hammered every 150ms with no
-                // dummy re-raise. Whole ladder refused in-call likely
-                // means shell fell out of foreground (call UI on top):
-                // force dummy + back off.
-                if (consecutiveStartFailures % sources.size == 0) {
-                    startDummyActivity("create-failure cycle $consecutiveStartFailures", force = true)
-                    allowRecordAppOpForce()
-                    Thread.sleep(2000)
-                } else Thread.sleep(300)
-              }
-              finally {
-                try { record?.stop() } catch (e: Exception) { }
-                try { record?.release() } catch (e: Exception) { }
+            } catch (e: InterruptedException) {
+                if (!running) break
+            } finally {
+                for (tap in taps) {
+                    try { tap.record.stop() } catch (_: Exception) { }
+                    try { tap.record.release() } catch (_: Exception) { }
+                }
             }
-            if (running) Thread.sleep(150)
+            if (running) Thread.sleep(500)
         }
+        diag("Shizuku capture stopped")
     }
 }
 
@@ -655,7 +682,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(9)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(10)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

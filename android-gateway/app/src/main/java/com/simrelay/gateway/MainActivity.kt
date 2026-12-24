@@ -43,6 +43,12 @@ class MainActivity : Activity() {
     private lateinit var answerBtn: Button
     private lateinit var endBtn: Button
     private var lastRevokeSig = ""
+    private var lastHealthSig = ""
+    private lateinit var doctorView: TextView
+    private val pollHandler = Handler(Looper.getMainLooper())
+    private val pollRunnable = object : Runnable { override fun run() {
+        if (!isFinishing) { try { refreshCall() } catch (e: Exception) { }
+            pollHandler.postDelayed(this, 2000) } } }
     private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
         Manifest.permission.READ_PHONE_STATE, Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS,
@@ -50,7 +56,6 @@ class MainActivity : Activity() {
         Manifest.permission.RECEIVE_MMS, Manifest.permission.READ_PHONE_NUMBERS)
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
-        requestPermissions(permsList, 1)
         val code = Prefs.pairingCode(this)
         val ip = localIp()
         // Noir Graphite + ASCII waves, same values as SSmart POS:
@@ -61,7 +66,7 @@ class MainActivity : Activity() {
             intArrayOf(Color.argb(107, 0x17, 0x17, 0x1A), Color.argb(107, 0x10, 0x10, 0x12))).apply {
             cornerRadius = 48f; setStroke(2, Color.argb(20, 255, 255, 255)) }
         fun waves(): String {
-            val chars = " .:-=+*#%@"; val cols = 64; val rows = 110
+            val chars = " .:-=+*#%@"; val cols = 48; val rows = 60
             val sb = StringBuilder()
             for (r in 0 until rows) {
                 for (c in 0 until cols) {
@@ -317,6 +322,29 @@ class MainActivity : Activity() {
                 "acoustic" -> "Speaker pickup: NOT private — people near S8 can hear. Applies from next call"
                 "shizuku" -> "Shizuku pickup: ${ShizukuCapture.status()}. Applies from next call"
                 else -> "Normal private pickup. Applies from next call" }, Toast.LENGTH_LONG).show() } })
+        root.addView(tv("Doctor — find the culprit leg (same on Android, iPhone 7, XS)", 18f, "#3CDC78"))
+        doctorView = tv("Tap Run Doctor. During a silent call it names the dead leg: link, owner, capture, uplink, Shizuku, route.", 13f, "#8E8E93").apply { gravity = Gravity.START }
+        root.addView(doctorView)
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
+            text = "Run Doctor (Find Culprit)"
+            setOnClickListener {
+                val svc = GatewayService.instance
+                doctorView.text = svc?.doctorReport()
+                    ?: "Gateway not running yet — wait a few seconds, tap again. If it never starts, share diagnostics."
+                doctorView.setTextColor(Color.parseColor(
+                    if (doctorView.text.contains("CULPRITS FOUND")) "#FF5A5A" else "#3CDC78"))
+            } })
+        val doctorRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        doctorRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = "Relay Audio ON (pre-arm)"
+            setOnClickListener { GatewayService.instance?.preArmShizuku("manual Relay Audio ON")
+                Toast.makeText(this@MainActivity, "Pre-arming capture taps idle — Doctor shows verdict", Toast.LENGTH_LONG).show() } })
+        doctorRow.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
+            text = "Bypass (Normal Calls)"
+            setOnClickListener { Prefs.setAudioMode(this@MainActivity, "voicecall")
+                GatewayService.instance?.onAudioModeChanged()
+                Toast.makeText(this@MainActivity, "Bypass: Normal private pickup, Shizuku pre-arm stopped idle. Normal calls unaffected.", Toast.LENGTH_LONG).show() } })
+        root.addView(doctorRow)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
             text = "Capture Test (Shizuku) — no call needed, verdict in diagnostics"
             setOnClickListener {
@@ -372,8 +400,16 @@ class MainActivity : Activity() {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             setMargins(48, 0, 48, 42) })
         setContentView(frame)
-        startGateway()
-        maybeOnboard()
+        // First screen renders before optional startup: a gateway /
+        // permission failure must never close the app on open
+        // (v1.7.8 report: app closes when opened).
+        try { requestPermissions(permsList, 1) } catch (e: Exception) { }
+        pollHandler.postDelayed({
+            try { startGateway() } catch (e: Exception) {
+                Toast.makeText(this, "Gateway start failed: ${e.message} — tap Doctor / share diagnostics", Toast.LENGTH_LONG).show()
+            }
+            try { maybeOnboard() } catch (e: Exception) { }
+        }, 400)
     }
 
     /** v1.6.0 first-run wizard: chained dialogs, once, skippable.
@@ -414,12 +450,18 @@ class MainActivity : Activity() {
         Handler(Looper.getMainLooper()).postDelayed({ show(0) }, 1200)
     }
     override fun onResume() { super.onResume()
-        status.text = if (GatewayService.instance != null) "Gateway running" else "Gateway starting…"
-        refreshDevices(); refreshCall()
-        // Poll while visible so call state + diagnostics stay live.
-        val h = Handler(Looper.getMainLooper())
-        h.postDelayed(object : Runnable { override fun run() {
-            if (!isFinishing) { refreshCall(); h.postDelayed(this, 1000) } } }, 1000) }
+        try {
+            if (::status.isInitialized)
+                status.text = if (GatewayService.instance != null) "Gateway running" else "Gateway starting…"
+            if (::devicesView.isInitialized) refreshDevices()
+            refreshCall()
+        } catch (e: Exception) { }
+        // ONE poll loop, removed on pause. v1.7.8 added a new 1s
+        // handler on every resume and rebuilt health buttons every
+        // tick — handler/button pile-up until the app closed.
+        pollHandler.removeCallbacks(pollRunnable)
+        pollHandler.postDelayed(pollRunnable, 2000) }
+    override fun onPause() { super.onPause(); pollHandler.removeCallbacks(pollRunnable) }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         // Listener registered before READ_PHONE_STATE was granted may
@@ -579,7 +621,9 @@ class MainActivity : Activity() {
             healthView.text = (if (bad == 0) "✓ Ready — everything below is set" else "⚠ Needs attention: $bad thing(s)") +
                 "\n" + rows.joinToString("\n") { (if (it.first) "✓ " else "✗ ") + it.second }
             healthView.setTextColor(Color.parseColor(if (bad == 0) "#3CDC78" else "#FFB340"))
-            if (::healthFixRow.isInitialized) {
+            val healthSig = rows.joinToString(",") { it.first.toString() }
+            if (::healthFixRow.isInitialized && healthSig != lastHealthSig) {
+                lastHealthSig = healthSig
                 healthFixRow.removeAllViews()
                 fun fix(label: String, action: () -> Unit) {
                     healthFixRow.addView(Button(this).apply {
@@ -683,6 +727,7 @@ class MainActivity : Activity() {
         }
     }
     private fun refreshDevices() {
+        if (!::devicesView.isInitialized) return
         devicesView.text = GatewayService.instance?.deviceSummary() ?: "Gateway starting…" }
     private fun startGateway() { startForegroundService(Intent(this, GatewayService::class.java)) }
     private fun localIp(): String = try {
