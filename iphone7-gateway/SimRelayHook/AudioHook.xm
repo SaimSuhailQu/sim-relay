@@ -442,6 +442,8 @@ static NSString *sr_audio_diag_json(void) {
     return j ? [[NSString alloc] initWithData:j encoding:NSUTF8StringEncoding] : @"{}";
 }
 
+static void *feeder_accept_loop(void *arg); // defined below (feeder section)
+
 static void *diag_accept_loop(void *arg) {
     int lfd = *(int *)arg; free(arg);
     for (;;) {

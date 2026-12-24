@@ -346,7 +346,7 @@ static BOOL sr_dial(NSString *number, NSString **detailOut) {
             NSMethodSignature *sig = [center methodSignatureForSelector:dialSel];
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
             inv.target = center; inv.selector = dialSel;
-            NSError *err = nil;
+            NSError * __autoreleasing err = nil;
             NSError * __autoreleasing *errPtr = &err;
             void (^completion)(id) = ^(id r){};
             [inv setArgument:&req atIndex:2];
