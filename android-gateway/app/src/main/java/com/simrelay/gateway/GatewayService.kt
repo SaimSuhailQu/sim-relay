@@ -536,7 +536,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.9")) } catch (e: Exception) { }
+                    "gwVersion" to "1.7.10")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -716,8 +716,12 @@ class GatewayService : Service() {
             "heard=$heard peakRecent=${a?.downPeakRecent ?: 0} silent=${a?.silentFrames ?: 0}",
             "frames flow but all silent — wrong/muted tap; v1.7.9 multi-tap selection should switch, check per-tap peaks")
         leg(lastEmittedState != "active" || (a?.framesPlayed ?: 0) > 0, "uplink",
-            "played=${a?.framesPlayed ?: 0} recv=$audioFramesRecv sent=$audioFramesSent",
+            "played=${a?.framesPlayed ?: 0} recv=$audioFramesRecv sent=$audioFramesSent route=${a?.uplinkRoute ?: "none"}",
             "XS mic frames not played on gateway — uplink leg (owner/track), not capture")
+        if (mode == "shizuku" && lastEmittedState == "active")
+            leg((a?.uplinkRoute ?: "").startsWith("telephony"), "uplink-inject",
+                "route=${a?.uplinkRoute ?: "none"}",
+                "no telephony-TX injection on this phone — XS mic uses earpiece acoustic fallback, gateway mic stays LIVE (not private) and far side may hear it weakly; send Doctor diag")
         if (mode == "shizuku")
             leg(ShizukuCapture.ready(), "shizuku", ShizukuCapture.status(),
                 "start Shizuku via wireless debugging and grant permission, then Capture Test")
@@ -731,7 +735,7 @@ class GatewayService : Service() {
             "--- NO CULPRIT in gateway legs --- if XS still silent, culprit is XS playback/session leg: run Doctor on XS"
         else "--- CULPRITS FOUND (${culprits.size}) ---\n" +
             culprits.mapIndexed { i, c -> "${i + 1}. $c" }.joinToString("\n")
-        return "=== DOCTOR VERDICT (Android gateway v1.7.9) ===\n" +
+        return "=== DOCTOR VERDICT (Android gateway v1.7.10) ===\n" +
             lines.joinToString("\n") + "\n" + verdict
     }
     /** Diagnostics export text (no pairing code/secret inside). */
@@ -741,7 +745,7 @@ class GatewayService : Service() {
         // capture lines out before the user shared the log, so a
         // capture=0 report arrived with no capture evidence at all.
         val log = synchronized(diagLog) { diagLog.take(300) }
-        return "SIM Relay gateway diagnostics v1.7.9\n" +
+        return "SIM Relay gateway diagnostics v1.7.10\n" +
             doctorReport() + "\n\n" +
             callControlSummary() +
             "\n\nDiagnostics (newest first, ${log.size} lines):\n" +
@@ -770,7 +774,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.9",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.10",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -971,7 +975,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.9"))
+                    "gwVersion" to "1.7.10"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -1067,7 +1071,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.9"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.10"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }

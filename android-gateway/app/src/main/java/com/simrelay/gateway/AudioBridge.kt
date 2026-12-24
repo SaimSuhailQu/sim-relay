@@ -54,6 +54,7 @@ class AudioBridge(private val ctx: Context,
     @Volatile var recordDown: ((ByteArray) -> Unit)? = null
     @Volatile var recordUp: ((ByteArray) -> Unit)? = null
     @Volatile var uplinkMuted = false
+    @Volatile var uplinkRoute = "none"; private set // telephony | earpiece-acoustic | none
     @Volatile var playWriteErrors = 0L; private set
     @Volatile var droppedUplink = 0L; private set // quality: uplink frames dropped (queue full)
     @Volatile var captureGaps = 0L; private set // quality: >60ms gaps between captured frames
@@ -67,7 +68,7 @@ class AudioBridge(private val ctx: Context,
             (System.currentTimeMillis() - lastCaptureFrameAt) / 1000 else -1
         return "mode=$mode running=$running preArmed=$preArmed callActive=$callActive activeSecs=$activeSecs " +
             "source=$captureSourceUsed captured=$framesCaptured silent=$silentFrames peakRecent=$downPeakRecent " +
-            "heard=$heardSoundEver played=$framesPlayed playErrors=$playWriteErrors droppedUplink=$droppedUplink " +
+            "heard=$heardSoundEver played=$framesPlayed playErrors=$playWriteErrors droppedUplink=$droppedUplink uplinkRoute=$uplinkRoute " +
             "lastFrameAgeSecs=$frameAge ${amState()}"
     }
 
@@ -160,9 +161,23 @@ class AudioBridge(private val ctx: Context,
                     // Capture Test unmuted STARTED, in-call muted
                     // Cannot create). Mute only once capture frames
                     // flow; re-assert every 2s applies it then.
-                    if (framesCaptured > 0) {
+                    // v1.7.10: mic mute ONLY when telephony-TX
+                    // injection is accepted. Muting while uplink
+                    // is earpiece playback kills XS mic to far
+                    // side (played>0, far hears nothing) — that
+                    // acoustic path was the old working uplink.
+                    val status = shizukuClient?.uplinkStatus() ?: "route=none"
+                    uplinkRoute = when {
+                        status.contains("route=telephony") -> "telephony"
+                        framesPlayed > 0 -> "earpiece-acoustic"
+                        else -> "none"
+                    }
+                    if (framesCaptured > 0 && uplinkRoute == "telephony") {
                         if (!am.isMicrophoneMute) am.isMicrophoneMute = true
-                        diag("Privacy route ($reason): Shizuku/private, gateway speaker OFF + mic MUTED (${amState()})")
+                        diag("Privacy route ($reason): Shizuku/private, speaker OFF + mic MUTED, uplink=telephony-TX ($status) (${amState()})")
+                    } else if (framesCaptured > 0) {
+                        if (am.isMicrophoneMute) am.isMicrophoneMute = false
+                        diag("Privacy route ($reason): Shizuku speaker OFF, mic LIVE for earpiece acoustic uplink — NOT private, no telephony-TX ($status) (${amState()})")
                     } else {
                         if (am.isMicrophoneMute) am.isMicrophoneMute = false
                         diag("Privacy route ($reason): Shizuku/private, speaker OFF, mic mute deferred until capture frames flow (${amState()})")
@@ -304,6 +319,15 @@ class AudioBridge(private val ctx: Context,
     fun play(frame: ByteArray) {
         if (!running || uplinkMuted) return
         recordUp?.invoke(frame)
+        // v1.7.10: shell telephony-TX injection first (private,
+        // mic can mute). False = no such route on this phone ->
+        // earpiece track below + mic stays live (acoustic).
+        if (mode == "shizuku" && callActive && shizukuClient?.playUplink(frame) == true) {
+            if (uplinkRoute != "telephony") { uplinkRoute = "telephony"; diag("Uplink route=telephony-TX injection (shell) — mic mute allowed") }
+            framesPlayed++
+            return
+        }
+        if (mode == "shizuku" && callActive && uplinkRoute == "none") uplinkRoute = "earpiece-acoustic"
         if (!playQueue.offer(frame)) { playQueue.poll(); droppedUplink++; playQueue.offer(frame) }
     }
 

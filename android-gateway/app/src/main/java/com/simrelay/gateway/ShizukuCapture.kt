@@ -429,7 +429,12 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         diag("Shizuku capture starting as uid=${Process.myUid()} (2000=shell, 0=root) Android ${Build.VERSION.RELEASE}")
         worker = thread(isDaemon = true, name = "simrelay-shizuku-capture") { captureLoop() }
     }
-    override fun setCallActive(active: Boolean) { if (callActive != active) diag("Shizuku setCallActive=$active selected=$startedSource frames=$startedFrames"); callActive = active }
+    override fun setCallActive(active: Boolean) {
+        if (callActive != active) diag("Shizuku setCallActive=$active selected=$startedSource frames=$startedFrames")
+        callActive = active
+        if (active) thread(isDaemon = true, name = "simrelay-uplink-probe") { ensureUplinkTrack() }
+        else stopUplink()
+    }
     // Capture Test: no call needed. Each source 2s; verdict names
     // which sources leave RECORDSTATE_STOPPED + frames/peak. This is
     // the deciding leg that used to need a full relay call per try.
@@ -491,7 +496,122 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             } finally { running = false }
         }
     }
+
+    // ---- v1.7.10 uplink injection (telephony TX) ----
+    // Root cause of "voice came from speaker but mic did not go
+    // through": app-process AudioTrack(STREAM_VOICE_CALL) only
+    // plays to earpiece/speaker; XS mic reached the far side
+    // acoustically through the live gateway mic. Privacy mute +
+    // speaker OFF (v1.7.2+) killed that path, so played>0 yet far
+    // side heard nothing. Real injection: stereo track in the
+    // shell process, preferred device TYPE_TELEPHONY (the modem
+    // uplink mix port, incall_music_uplink on Qualcomm HALs) +
+    // incall_music_enabled parameter. Only when that route is
+    // accepted may the gateway mic be muted (private). Otherwise
+    // playUplink returns false and AudioBridge falls back to
+    // earpiece playback with mic LIVE, labelled not private.
+    @Volatile private var uplinkTrack: AudioTrack? = null
+    @Volatile private var uplinkRoute = "none"
+    @Volatile private var uplinkPlayed = 0L
+    @Volatile private var uplinkErrors = 0L
+    private val uplinkQueue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(8)
+    @Volatile private var uplinkWriterAlive = false
+
+    private fun setIncallMusic(on: Boolean): String {
+        return try {
+            val ctx = shellContext() ?: return "no-shell-context"
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val m = AudioManager::class.java.getMethod("setParameters", String::class.java)
+            m.invoke(am, "incall_music_enabled=$on")
+            "setParameters(incall_music_enabled=$on) ok"
+        } catch (e: Exception) { "setParameters failed ${cause(e)}" }
+    }
+    @Synchronized private fun ensureUplinkTrack(): Boolean {
+        if (uplinkTrack != null) return uplinkRoute.startsWith("telephony")
+        val ctx = shellContext()
+        if (ctx == null) { uplinkRoute = "none no-shell-context"; diag("Uplink inject: $uplinkRoute"); return false }
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val outputs = try { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) } catch (e: Exception) { emptyArray() }
+        diag("Uplink inject: outputs=" + outputs.joinToString(",") { "${it.type}:${it.productName}" })
+        val telephony = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
+        if (telephony == null) {
+            uplinkRoute = "none no-TYPE_TELEPHONY-output"
+            diag("Uplink inject: $uplinkRoute — earpiece acoustic fallback, gateway mic must stay LIVE")
+            return false
+        }
+        diag("Uplink inject: " + setIncallMusic(true))
+        val minBuf = AudioTrack.getMinBufferSize(16000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        val track = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(16000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(maxOf(minBuf, 5120))
+                .setTransferMode(AudioTrack.MODE_STREAM).build()
+        } catch (e: Exception) {
+            uplinkRoute = "none track-create-failed ${cause(e)}"; diag("Uplink inject: $uplinkRoute"); return false
+        }
+        val accepted = try { track.setPreferredDevice(telephony) } catch (e: Exception) { false }
+        if (!accepted) {
+            uplinkRoute = "none preferred-TELEPHONY-rejected"
+            diag("Uplink inject: $uplinkRoute — earpiece acoustic fallback, gateway mic must stay LIVE")
+            try { track.release() } catch (e: Exception) { }
+            return false
+        }
+        try { track.setVolume(1.0f); track.play() } catch (e: Exception) { }
+        diag("Uplink inject: " + setIncallMusic(true))
+        uplinkTrack = track
+        uplinkRoute = "telephony id=${telephony.id} routedType=${try { track.routedDevice?.type } catch (e: Exception) { -1 }}"
+        diag("Uplink inject: route=$uplinkRoute state=${track.state} playState=${track.playState} — gateway mic may now be muted (private)")
+        if (!uplinkWriterAlive) {
+            uplinkWriterAlive = true
+            thread(isDaemon = true, name = "simrelay-shizuku-uplink") {
+                while (true) {
+                    val frame = try { uplinkQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: Exception) { null }
+                    if (frame == null) { if (uplinkTrack == null) { uplinkWriterAlive = false; break } else continue }
+                    // mono 640B -> stereo duplicate (incall_music
+                    // mix port is stereo-constrained on Qualcomm)
+                    val stereo = ByteArray(frame.size * 2)
+                    var i = 0
+                    while (i + 1 < frame.size) {
+                        stereo[i * 2] = frame[i]; stereo[i * 2 + 1] = frame[i + 1]
+                        stereo[i * 2 + 2] = frame[i]; stereo[i * 2 + 3] = frame[i + 1]
+                        i += 2
+                    }
+                    val w = try { uplinkTrack?.write(stereo, 0, stereo.size) ?: -1 } catch (e: Exception) { -1 }
+                    if (w > 0) uplinkPlayed++ else {
+                        uplinkErrors++
+                        if (uplinkErrors == 1L || uplinkErrors % 100 == 0L)
+                            diag("Uplink inject write=$w errors=$uplinkErrors route=$uplinkRoute")
+                    }
+                }
+            }
+        }
+        return true
+    }
+    override fun playUplink(frame: ByteArray?): Boolean {
+        if (frame == null || !callActive) return false
+        if (!ensureUplinkTrack()) return false
+        if (!uplinkQueue.offer(frame)) { uplinkQueue.poll(); uplinkQueue.offer(frame) }
+        return true
+    }
+    override fun uplinkStatus(): String =
+        "route=$uplinkRoute played=$uplinkPlayed errors=$uplinkErrors callActive=$callActive"
+    @Synchronized private fun stopUplink() {
+        val t = uplinkTrack; uplinkTrack = null
+        uplinkQueue.clear()
+        if (t != null) {
+            diag("Uplink inject stopped: played=$uplinkPlayed errors=$uplinkErrors route=$uplinkRoute")
+            try { t.stop(); t.release() } catch (e: Exception) { }
+            diag("Uplink inject: " + setIncallMusic(false))
+        }
+        uplinkRoute = "none"; uplinkPlayed = 0; uplinkErrors = 0
+    }
     override fun stopCapture() {
+        stopUplink()
         running = false
         worker?.interrupt(); worker = null
         diag("Shizuku capture stopped")
@@ -682,7 +802,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(10)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(11)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
@@ -706,6 +826,10 @@ class ShizukuCaptureClient(
         catch (e: Exception) { diag("Shizuku bindUserService failed: ${e.javaClass.simpleName} ${e.message}"); false }
     }
     fun setCallActive(active: Boolean) { try { service?.setCallActive(active) } catch (e: Exception) { } }
+    /** True only when shell telephony-TX injection accepted the
+     *  frame; false -> caller uses earpiece acoustic fallback. */
+    fun playUplink(frame: ByteArray): Boolean = try { service?.playUplink(frame) ?: false } catch (e: Exception) { false }
+    fun uplinkStatus(): String = try { service?.uplinkStatus() ?: "route=none service=null" } catch (e: Exception) { "route=none error=${e.message}" }
     fun stop() {
         try { service?.stopCapture() } catch (e: Exception) { }
         try { Shizuku.unbindUserService(args, conn, true) } catch (e: Exception) { }
