@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.AttributionSource
 import android.content.ComponentName
+import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.ApplicationInfo
 import android.media.*
 import android.os.Build
 import android.os.IBinder
@@ -86,14 +88,86 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 at.getDeclaredField("sCurrentActivityThread")
                     .apply { isAccessible = true }.set(null, thread)
             } catch (e: Exception) { diag("Shizuku sCurrentActivityThread set failed: ${e.javaClass.simpleName}") }
+            // Android 11 (sdk 30, the Oppo) has no Builder.setContext
+            // (API 31+): AudioRecord attribution there comes from
+            // ActivityThread.currentOpPackageName(), which reads
+            // mBoundApplication.appInfo.packageName and falls back to
+            // "android" — uid 2000 + package "android" is exactly what
+            // app-op refuses (v1.7.2 diag: privacy mute worked, every
+            // source recordingState=1, captured=0). Bind the fresh
+            // thread as com.android.shell so the op package is shell.
+            try {
+                val bindData = Class.forName("android.app.ActivityThread\$AppBindData")
+                    .getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+                val info = ApplicationInfo().apply {
+                    packageName = "com.android.shell"; uid = Process.myUid()
+                }
+                bindData.javaClass.getDeclaredField("appInfo")
+                    .apply { isAccessible = true }.set(bindData, info)
+                try { bindData.javaClass.getDeclaredField("processName")
+                    .apply { isAccessible = true }.set(bindData, "com.android.shell") }
+                catch (e: Exception) { }
+                at.getDeclaredField("mBoundApplication")
+                    .apply { isAccessible = true }.set(thread, bindData)
+            } catch (e: Exception) {
+                diag("Shizuku mBoundApplication bind failed: ${e.javaClass.simpleName} ${e.message}")
+            }
             val sys = at.getDeclaredMethod("getSystemContext")
                 .apply { isAccessible = true }.invoke(thread) as Context
-            shellCtx = if (Build.VERSION.SDK_INT >= 31) ShellContext(sys) else sys
-            diag("Shizuku attribution context pkg=${shellCtx?.packageName} opPkg=${shellCtx?.opPackageName} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
+            shellCtx = ShellContext(sys)
+            val opPkg = try { at.getDeclaredMethod("currentOpPackageName")
+                .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { "?" }
+            diag("Shizuku attribution context pkg=${shellCtx?.packageName} opPkg=${shellCtx?.opPackageName} currentOpPackageName=$opPkg uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
         } catch (e: Exception) {
             diag("Shizuku shell context failed: ${e.javaClass.simpleName} ${e.message} — unattributed fallback")
         }
         return shellCtx
+    }
+
+    // Foreground/app-op leg (scrcpy Android 11 technique): RECORD_AUDIO
+    // app-op is only allowed while the shell uid is foreground. The
+    // UserService is a cached background process, so startRecording()
+    // never leaves RECORDSTATE_STOPPED. Briefly starting shell's own
+    // HeapDumpActivity puts uid 2000 in the foreground; capture started
+    // in that window is allowed and keeps running after it finishes.
+    // Screen must be unlocked for the activity to resume.
+    @Volatile private var lastDummyAt = 0L
+    private fun startDummyActivity(reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastDummyAt < 8000) return
+        lastDummyAt = now
+        val ctx = shellContext() ?: run { diag("Shizuku dummy activity skipped: no shell context"); return }
+        try {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setComponent(ComponentName("com.android.shell", "com.android.shell.HeapDumpActivity"))
+                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(intent)
+            diag("Shizuku dummy HeapDumpActivity started ($reason) — shell foreground for app-op")
+            Thread.sleep(800)
+        } catch (e: Exception) {
+            diag("Shizuku dummy HeapDumpActivity failed ($reason): ${e.javaClass.simpleName} ${e.message}")
+        }
+    }
+
+    // Belt and braces: ask AppOps to allow RECORD_AUDIO (op 27) for
+    // shell. Shell may hold MANAGE_APP_OPS_MODES; if not, diag says so
+    // and the foreground activity above is the deciding leg.
+    @Volatile private var appOpTried = false
+    private fun allowRecordAppOp() {
+        if (appOpTried) return
+        appOpTried = true
+        try {
+            val ctx = shellContext() ?: return
+            val aom = ctx.getSystemService(Context.APP_OPS_SERVICE)
+            aom.javaClass.getMethod("setMode", Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType, String::class.java, Int::class.javaPrimitiveType)
+                .invoke(aom, 27, Process.myUid(), "com.android.shell", 0)
+            diag("Shizuku app-op RECORD_AUDIO setMode allow for com.android.shell uid=${Process.myUid()}")
+        } catch (e: Exception) {
+            val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
+            diag("Shizuku app-op setMode failed: ${cause.javaClass.simpleName} ${cause.message}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -110,7 +184,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         if (ctx != null && Build.VERSION.SDK_INT >= 31) {
             try { builder.setContext(ctx) }
             catch (e: Exception) { diag("Shizuku Builder.setContext failed: ${e.javaClass.simpleName} ${e.message}") }
-        } else if (ctx != null) diag("Shizuku setContext needs API31+, sdk=${Build.VERSION.SDK_INT} — plain builder")
+        } else if (ctx != null) diag("Shizuku setContext needs API31+, sdk=${Build.VERSION.SDK_INT} — op-package attribution via mBoundApplication")
         return builder.setAudioSource(src).setAudioFormat(fmt)
             .setBufferSizeInBytes(bufSize).build()
     }
@@ -151,6 +225,8 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             "VOICE_CALL_STEREO","VOICE_DOWNLINK_48K","VOICE_CALL_STEREO_48K","VOICE_UPLINK")
         var index = 0
         var consecutiveStartFailures = 0
+        allowRecordAppOp()
+        startDummyActivity("capture start")
         while (running) {
             val spec = sources[index % sources.size]; val name = names[index % names.size]; index++
             val src = spec[0]; val channels = spec[1]; val rate = spec[2]
@@ -173,6 +249,10 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     consecutiveStartFailures++
                     diag("Shizuku $name recordingState=${record.recordingState} after start+${waited}ms (state=${record.state} uid=${Process.myUid()} failures=$consecutiveStartFailures) — next source")
                     record.release()
+                    // Whole ladder refused: shell likely fell out of
+                    // foreground again — re-raise the dummy activity.
+                    if (consecutiveStartFailures % sources.size == 0)
+                        startDummyActivity("ladder cycle $consecutiveStartFailures failures")
                     // Back off instead of hammering every 150ms.
                     Thread.sleep(if (consecutiveStartFailures >= sources.size) 2000 else 300)
                     continue
@@ -254,7 +334,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(3)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(4)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
