@@ -76,6 +76,18 @@ jobs:
           cp -r ios-client/ios-overlay/AppIcon.appiconset scaffold/ios/Runner/Assets.xcassets/AppIcon.appiconset
           ls -l scaffold/ios/Runner/Assets.xcassets/AppIcon.appiconset
           cd scaffold
+          # Version truth: pubspec == Dart appVersion label == Info.plist.
+          # (v1.6.21 shipped with hardcoded label 1.6.19 - user installed
+          # the update and the app still said old version.)
+          PUBVER=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          VER=${PUBVER%%+*}; BUILD=${PUBVER##*+}
+          LABEL=$(grep "const appVersion" lib/main.dart | sed "s/.*'\([^']*\)'.*/\1/")
+          echo "pubspec=$PUBVER label=$LABEL"
+          test "$VER" = "$LABEL" || { echo "VERSION MISMATCH pubspec $VER vs appVersion label $LABEL"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VER" ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $BUILD" ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" ios/Runner/Info.plist
           /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Call audio through your gateway phone'" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'Connect to your gateway phone on Wi-Fi'" ios/Runner/Info.plist || true
           /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'Scan the pairing QR code on your gateway phone'" ios/Runner/Info.plist || true
@@ -105,6 +117,13 @@ jobs:
           APP=$(find build/ios -name Runner.app -maxdepth 5 | head -1); echo "App: $APP"; cp -r "$APP" Payload/
           zip -qry ../sim-relay-client.ipa Payload
           ls -l ../sim-relay-client.ipa
+          PUBVER=$(grep '^version:' pubspec.yaml | awk '{print $2}'); VER=${PUBVER%%+*}; BUILD=${PUBVER##*+}
+          IPA_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/Runner.app/Info.plist)
+          IPA_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Payload/Runner.app/Info.plist)
+          echo "IPA Info.plist version=$IPA_VER build=$IPA_BUILD expected $VER/$BUILD"
+          test "$IPA_VER" = "$VER" || { echo "IPA VERSION MISMATCH"; exit 1; }
+          test "$IPA_BUILD" = "$BUILD" || { echo "IPA BUILD MISMATCH"; exit 1; }
+          strings Payload/Runner.app/Frameworks/App.framework/App | grep -q "VOICE DIAGNOSIS v" || { echo "Voice diagnosis marker missing from IPA"; exit 1; }
           unzip -l ../sim-relay-client.ipa | grep -iE 'AppIcon|Assets.car' || true
       - uses: actions/upload-artifact@v4
         with: {name: client-ipa, path: sim-relay-client.ipa}

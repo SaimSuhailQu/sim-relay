@@ -540,6 +540,7 @@ class GatewayService : Service() {
                 val parsed = SimSession.parseAudio(message.array()) ?: return
                 if (parsed.first != sess.deviceId) return
                 val frame = sess.decryptAudio(parsed.second, parsed.third) ?: return
+                if (echoLoopback(sess, frame)) return
                 // Privacy: uplink only from the owning handset. No
                 // owner (e.g. answered on S8) = no handset audio.
                 if (callOwnerId != null && sess.deviceId == callOwnerId) {
@@ -573,6 +574,7 @@ class GatewayService : Service() {
                 val sess = sessionsByDevice[parsed.first] ?: return
                 if (!sess.authed) return
                 val frame = sess.decryptAudio(parsed.second, parsed.third) ?: return
+                if (echoLoopback(sess, frame)) return
                 // Privacy: uplink only from the owning handset. No
                 // owner (e.g. answered on S8) = no handset audio.
                 if (callOwnerId != null && sess.deviceId == callOwnerId) {
@@ -1019,6 +1021,7 @@ class GatewayService : Service() {
             "set_audio_mode" -> { Prefs.setAudioMode(this, o.optString("mode", "voicecall")); broadcastStatus() }
             "test_ring" -> sendTestRing()
             "test_tone" -> sendTestTone()
+            "test_loopback" -> armTestLoopback(deviceId)
             "reject_waiting" -> {
                 if (CallService.instance?.rejectWaiting() == true) diag("Waiting call rejected from iPhone")
                 else diag("Reject waiting: no waiting call")
@@ -1275,6 +1278,35 @@ class GatewayService : Service() {
      *  S8 cellular capture block, IP/iPhone RX intact. Tone silent =
      *  return path / iOS RX bug. Owner-only during a call; idle, all
      *  authed paired handsets (tone only, no call audio). */
+    @Volatile private var loopbackDeviceId: String? = null
+    @Volatile private var loopbackUntilMs = 0L
+    private var loopbackCarry = ByteArray(0)
+    /** XS send-tone loopback parity with iPhone 7 bridge: echo uplink
+     *  straight back as downlink for 6s (idle test only). */
+    fun armTestLoopback(deviceId: String) {
+        loopbackDeviceId = deviceId
+        loopbackUntilMs = System.currentTimeMillis() + 6000
+        loopbackCarry = ByteArray(0)
+        diag("TEST loopback armed for $deviceId")
+    }
+    private fun echoLoopback(sess: SimSession, frame: ByteArray): Boolean {
+        if (loopbackDeviceId != sess.deviceId || System.currentTimeMillis() > loopbackUntilMs) return false
+        var buf = loopbackCarry + frame
+        while (buf.size >= 640) {
+            val out = buf.copyOfRange(0, 640); buf = buf.copyOfRange(640, buf.size)
+            synchronized(sess.sendLock) {
+                try {
+                    val env = sess.encryptAudio(out)
+                    if (sess.transport == "local") {
+                        sessionsByConn.entries.firstOrNull { it.value === sess }?.key?.send(env)
+                    } else if (relayAuthed) { relayClient?.send(env) }
+                    Unit
+                } catch (e: Exception) { }
+            }
+        }
+        loopbackCarry = buf
+        return true
+    }
     fun sendTestTone() {
         val owner = callOwnerId
         broadcast(msg("test_tone", "ownerId" to (owner ?: "")))
