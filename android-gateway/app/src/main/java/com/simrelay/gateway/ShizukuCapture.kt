@@ -697,8 +697,8 @@ class ShizukuCaptureClient(
         }
     }
     private val callback = object : IShizukuCaptureCallback.Stub() {
-        override fun onFrame(frame: ByteArray?) { if (frame != null) onFrame(frame) }
-        override fun onDiag(line: String?) { if (line != null) diag(line) }
+        override fun onFrame(frame: ByteArray?) { if (frame != null) this@ShizukuCaptureClient.onFrame(frame) }
+        override fun onDiag(line: String?) { if (line != null) this@ShizukuCaptureClient.diag(line) }
     }
     fun start(): Boolean {
         if (!ShizukuCapture.ready()) { diag("Shizuku capture not ready: ${ShizukuCapture.status()}"); return false }
