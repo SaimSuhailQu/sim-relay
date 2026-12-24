@@ -119,8 +119,18 @@ class AudioBridge(private val ctx: Context,
                     // mic) and keep speaker OFF; re-asserted every
                     // 2s in runShizukuCapture because ColorOS flips
                     // route/mute back during the call.
-                    if (!am.isMicrophoneMute) am.isMicrophoneMute = true
-                    diag("Privacy route ($reason): Shizuku/private, gateway speaker OFF + mic MUTED (${amState()})")
+                    // v1.7.6: mic mute applied before capture creation
+                    // may block AudioRecord creation in-call (idle
+                    // Capture Test unmuted STARTED, in-call muted
+                    // Cannot create). Mute only once capture frames
+                    // flow; re-assert every 2s applies it then.
+                    if (framesCaptured > 0) {
+                        if (!am.isMicrophoneMute) am.isMicrophoneMute = true
+                        diag("Privacy route ($reason): Shizuku/private, gateway speaker OFF + mic MUTED (${amState()})")
+                    } else {
+                        if (am.isMicrophoneMute) am.isMicrophoneMute = false
+                        diag("Privacy route ($reason): Shizuku/private, speaker OFF, mic mute deferred until capture frames flow (${amState()})")
+                    }
                 } else diag("Privacy route ($reason): Normal/private, S8 speaker stays OFF (${amState()})")
             }
         } catch (e: Exception) { diag("Privacy route ($reason) failed: ${e.message}") }

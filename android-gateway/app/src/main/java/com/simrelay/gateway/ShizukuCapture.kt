@@ -356,9 +356,9 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         proc.waitFor()
         listOf(out, err).filter { it.isNotEmpty() }.joinToString(" ").take(160)
     } catch (e: Exception) { "exec failed: ${e.javaClass.simpleName} ${e.message}" }
-    private fun startDummyActivity(reason: String) {
+    private fun startDummyActivity(reason: String, force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (now - lastDummyAt < 8000) return
+        if (!force && now - lastDummyAt < 8000) return
         lastDummyAt = now
         // am start only: startActivity via the system context always
         // fails "package=android does not belong to uid=2000" (v1.7.4
@@ -373,6 +373,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     // shell. Shell may hold MANAGE_APP_OPS_MODES; if not, diag says so
     // and the foreground activity above is the deciding leg.
     @Volatile private var appOpTried = false
+    private fun allowRecordAppOpForce() { appOpTried = false; allowRecordAppOp() }
     private fun allowRecordAppOp() {
         if (appOpTried) return
         appOpTried = true
@@ -399,8 +400,22 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 catch (e: Exception) { diag("Shizuku Builder.setContext failed: ${e.javaClass.simpleName} ${e.message}") }
             }
         } else diag("Shizuku setContext needs API31+, sdk=${Build.VERSION.SDK_INT} — op-package attribution via mInitialApplication")
-        return builder.setAudioSource(src).setAudioFormat(fmt)
-            .setBufferSizeInBytes(bufSize).build()
+        return try {
+            builder.setAudioSource(src).setAudioFormat(fmt)
+                .setBufferSizeInBytes(bufSize).build()
+        } catch (e: Exception) {
+            // v1.7.6 in-call proof: Builder.build() throws
+            // UnsupportedOperationException "Cannot create AudioRecord"
+            // for every source during a telecom call, while the same
+            // sources START idle (Capture Test). Legacy constructor
+            // takes a different native path; try it before giving up.
+            diag("Shizuku buildRecord src=$src Builder failed: ${e.javaClass.simpleName} ${e.message} — legacy constructor")
+            ensureShellAttribution("legacyRecord")
+            @Suppress("DEPRECATION")
+            AudioRecord(src, rate,
+                if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, bufSize)
+        }
     }
 
     override fun startCapture(cb: IShizukuCaptureCallback?) {
@@ -571,13 +586,19 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                             if (peak > 64 && callActive) {
                                 if (!heard) diag("Shizuku $name HEARD SOUND (peak $peak) — locked for this call")
                                 heard = true; activeSilent = 0
-                            } else if (callActive && !heard) activeSilent++
+                            } else if (callActive && !heard) {
+                                activeSilent++
+                                if (activeSilent == 200L)
+                                    diag("Shizuku $name silent 4s while ACTIVE — keeping record open (in-call recreation fails v1.7.6), still sending frames")
+                            }
                             try { callback?.onFrame(frame) } catch (e: Exception) {
                                 rotate = "callback dead: ${e.message}"; break
                             }
                         }
                         if (rotate != null) break
-                        if (!heard && activeSilent >= 200) { rotate = "silent 4s while ACTIVE"; break }
+                        // No silent-rotate while ACTIVE: releasing a
+                        // started record in-call cannot be recreated
+                        // (v1.7.6 Cannot create AudioRecord).
                     } else {
                         val timeout = if (callActive) 900L else 2500L
                         if (now - lastFrameAt >= timeout) { rotate = "no frames ${now - lastFrameAt}ms"; break }
@@ -586,7 +607,19 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 }
                 diag("Shizuku capture attempt end: $name frames=$frames heard=$heard reason=${rotate ?: "stopped"}")
             } catch (e: InterruptedException) { break }
-              catch (e: Exception) { diag("Shizuku $name failed: ${e.javaClass.simpleName} ${e.message} — next source") }
+              catch (e: Exception) {
+                consecutiveStartFailures++
+                diag("Shizuku $name failed: ${e.javaClass.simpleName} ${e.message} failures=$consecutiveStartFailures callActive=$callActive — next source")
+                // v1.7.6: exception path hammered every 150ms with no
+                // dummy re-raise. Whole ladder refused in-call likely
+                // means shell fell out of foreground (call UI on top):
+                // force dummy + back off.
+                if (consecutiveStartFailures % sources.size == 0) {
+                    startDummyActivity("create-failure cycle $consecutiveStartFailures", force = true)
+                    allowRecordAppOpForce()
+                    Thread.sleep(2000)
+                } else Thread.sleep(300)
+              }
               finally {
                 try { record?.stop() } catch (e: Exception) { }
                 try { record?.release() } catch (e: Exception) { }
@@ -605,7 +638,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(7)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(8)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
