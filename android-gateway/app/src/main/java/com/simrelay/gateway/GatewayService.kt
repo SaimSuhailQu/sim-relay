@@ -34,11 +34,18 @@ class GatewayService : Service() {
     /** Audit event: persisted (Prefs) + diagnostics. Pair/revoke/lock/
      *  unlock/answer/end/rotate all land here. */
     fun audit(event: String) { Prefs.audit(this, event); diag("AUDIT $event") }
+    // Reentrancy guard: diag -> broadcast -> send error -> diag was a
+    // StackOverflow path (crash 2026-12-24 19:09, stack 995KB).
+    private val diagDepth = ThreadLocal.withInitial { 0 }
     fun diag(text: String) {
         val line = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
             .format(java.util.Date()) + " " + text
         synchronized(diagLog) { diagLog.add(0, line); while (diagLog.size > 400) diagLog.removeAt(diagLog.size - 1) }
-        broadcast(msg("diag", "message" to text))
+        val d = diagDepth.get() ?: 0
+        if (d >= 2) return
+        diagDepth.set(d + 1)
+        try { broadcast(msg("diag", "message" to text)) }
+        finally { diagDepth.set(d) }
     }
     fun isDefaultDialer(): Boolean = try {
         getSystemService(TelecomManager::class.java).defaultDialerPackage == packageName
@@ -169,9 +176,18 @@ class GatewayService : Service() {
         audio?.enforcePrivacy(reason)
     }
     /** Telecom route changed under us (user/Samsung/BT): re-apply. */
+    @Volatile private var applyingPrivacy = false
     fun onCallAudioRouteChanged(route: Int) {
-        if (lastEmittedState == "active" || lastEmittedState == "dialing" || lastEmittedState == "holding")
-            applyCallPrivacy("route change to ${CallService.instance?.routeName(route) ?: route}")
+        // Guard the ColorOS callback storm: applying privacy sets
+        // route/mode, which fires this again. Only act on a real
+        // non-earpiece route, never re-enter.
+        if (applyingPrivacy) return
+        if (route == android.telecom.CallAudioState.ROUTE_EARPIECE) return
+        if (lastEmittedState == "active" || lastEmittedState == "dialing" || lastEmittedState == "holding") {
+            applyingPrivacy = true
+            try { applyCallPrivacy("route change to ${CallService.instance?.routeName(route) ?: route}") }
+            finally { applyingPrivacy = false }
+        }
     }
     fun emitCallState(state: String, source: String, reason: String = "") {
         val terminal = state == "ended" || state == "missed"
@@ -207,7 +223,8 @@ class GatewayService : Service() {
             "muted" to muted, "heldNumber" to heldNumber,
             "suppressed" to (suppressedRing && (state == "ringing" || state == "missed"))))
         when (state) {
-            "ringing" -> Handler(Looper.getMainLooper()).postDelayed({
+            "ringing" -> { preArmShizuku("ringing, before answer/active")
+                Handler(Looper.getMainLooper()).postDelayed({
                 if (lastEmittedState == "ringing") {
                     diag("Re-broadcasting ringing (still ringing)")
                     broadcast(msg("call_state", "state" to "ringing", "number" to ringingNumber,
@@ -215,8 +232,9 @@ class GatewayService : Service() {
                         "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName,
                         "suppressed" to suppressedRing))
                 }
-            }, 6000)
-            "active" -> { audit("Call active (answered) owner=${callOwnerName.ifBlank { "S8/unknown" }} number=$ringingNumber"); val wasRunning = audio?.running == true; startAudio(); if (wasRunning) audio?.onCallActive() else audio?.callActive = true; applyCallPrivacy("ACTIVE"); diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}")
+            }, 6000) }
+            "dialing" -> preArmShizuku("dialing, before active")
+            "active" -> { audit("Call active (answered) owner=${callOwnerName.ifBlank { "S8/unknown" }} number=$ringingNumber"); val wasRunning = audio?.running == true; startAudio(); if (wasRunning && Prefs.audioMode(this) != "shizuku") audio?.onCallActive() else audio?.callActive = true; applyCallPrivacy("ACTIVE"); diag("Audio at ACTIVE: capture=${audio?.captureSourceUsed} owner=${callOwnerId ?: "none"}")
                 // v1.5.0 recording: only when the toggle is ON.
                 if (Prefs.recordingEnabled(this) && recorder?.recording != true) {
                     if (recorder == null) recorder = CallRecorder(this) { diag(it) }
@@ -240,7 +258,8 @@ class GatewayService : Service() {
                 recorder?.stop()?.let { f ->
                     broadcast(msg("recording_saved", "name" to f.name,
                         "size" to f.length(), "number" to ringingNumber)) }
-                audio?.stop(); ringingNumber = ""; callOwnerId = null; callOwnerName = ""
+                if (Prefs.audioMode(this) == "shizuku") audio?.onCallEndedKeepPrearm() else audio?.stop()
+                ringingNumber = ""; callOwnerId = null; callOwnerName = ""
                 muted = false; heldNumber = ""; waitingNumberGw = ""
                 // v1.6.3: physically undo mute so a call ended while
                 // muted cannot poison the next call's uplink.
@@ -425,7 +444,9 @@ class GatewayService : Service() {
             Thread.setDefaultUncaughtExceptionHandler { t, e ->
                 try { Prefs.get(this).edit().putString("lastCrash",
                     "${java.util.Date()} ${t.name}: ${e.javaClass.simpleName} ${e.message}").apply()
-                    Prefs.audit(this, "Crash recorded: ${e.javaClass.simpleName} ${e.message}")
+                    val frames = e.stackTrace.take(6).joinToString(" <- ") {
+                        "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+                    Prefs.audit(this, "Crash recorded: ${e.javaClass.simpleName} ${e.message} at $frames")
                 } catch (_: Exception) { }
                 prev?.uncaughtException(t, e)
             }
@@ -460,6 +481,7 @@ class GatewayService : Service() {
             checkScheduledSms(); checkMms(); checkAlerts() }, 8000)
         startWatchdog()
         diag("Gateway started · defaultDialer=${isDefaultDialer()} readPhoneState=${hasPerm(Manifest.permission.READ_PHONE_STATE)} answer=${hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)}")
+        Handler(Looper.getMainLooper()).postDelayed({ preArmShizuku("gateway start, idle") }, 2000)
         pendingPhoneState?.let { pendingPhoneState = null; onPhoneStateBroadcast(it.first, it.second) }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
@@ -514,7 +536,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.7")) } catch (e: Exception) { }
+                    "gwVersion" to "1.7.8")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -700,7 +722,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.7",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.8",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -901,7 +923,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.7"))
+                    "gwVersion" to "1.7.8"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -997,7 +1019,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.7"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.8"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }
@@ -1017,8 +1039,8 @@ class GatewayService : Service() {
             "hangup" -> hangup(deviceId, reply)
             "dtmf" -> dtmf(o.optString("digit"))
             "audio_start" -> startAudio()
-            "audio_stop" -> { audio?.stop(); broadcastStatus() }
-            "set_audio_mode" -> { Prefs.setAudioMode(this, o.optString("mode", "voicecall")); broadcastStatus() }
+            "audio_stop" -> { audio?.stop(); broadcastStatus(); preArmShizuku("after audio_stop, idle") }
+            "set_audio_mode" -> { Prefs.setAudioMode(this, o.optString("mode", "voicecall")); onAudioModeChanged(); broadcastStatus() }
             "test_ring" -> sendTestRing()
             "test_tone" -> sendTestTone()
             "test_loopback" -> armTestLoopback(deviceId)
@@ -1265,6 +1287,7 @@ class GatewayService : Service() {
                     } else diag("Selected SIM subId=$subId has no matching phone account — dialling on default SIM")
                 }
             } catch (e: Exception) { diag("SIM selection ignored: ${e.message}") }
+            preArmShizuku("outgoing dial, before ACTION_CALL")
             startActivity(dialIntent)
             emitCallState("dialing", "dial-command")
             Handler(Looper.getMainLooper()).postDelayed({ startAudio() }, 600)
@@ -1475,17 +1498,54 @@ class GatewayService : Service() {
             diag("Audio mode reset: Speaker pickup -> Normal/private (v1.6.5 privacy; re-select Speaker pickup only if Normal is silent — NOT private)")
         }
     }
+    /** Shizuku pre-arm: create the AudioRecord while IDLE (Capture
+     *  Test STARTED idle; in-call creation Cannot create). Kept
+     *  alive through ringing/active/ended; frames discarded until
+     *  ACTIVE+owner. No-op in Normal/Speaker modes. */
+    fun preArmShizuku(reason: String) {
+        if (Prefs.audioMode(this) != "shizuku") return
+        try {
+            if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
+                { text -> diag(text) })
+            if (audio?.running == true && audio?.modeName == "shizuku") {
+                diag("Shizuku pre-arm ($reason): capture already alive source=${audio?.captureSourceUsed}")
+                return
+            }
+            diag("Shizuku pre-arm ($reason): creating AudioRecord before call active/ringing")
+            audio?.callActive = false
+            audio?.start("shizuku", preArm = true)
+        } catch (e: Exception) {
+            diag("Shizuku pre-arm failed (call unaffected): ${e.javaClass.simpleName} ${e.message}")
+        }
+    }
+    fun onAudioModeChanged() {
+        val mode = Prefs.audioMode(this)
+        diag("Audio mode changed to $mode")
+        if (mode == "shizuku") preArmShizuku("mode selected, idle")
+        else if (audio?.preArmed == true && lastEmittedState !in listOf("active", "dialing", "holding")) {
+            diag("Audio mode $mode: stopping idle Shizuku pre-arm")
+            audio?.stop()
+        }
+    }
     private fun startAudio() {
         migrateAudioModeOnce()
         // Audio must NEVER take the call (or the process) down with it.
         try {
             if (audio == null) audio = AudioBridge(this, { frame -> broadcastAudio(frame) },
                 { text -> diag(text) })
+            val mode = Prefs.audioMode(this)
+            if (audio?.running == true && audio?.modeName == "shizuku" && mode == "shizuku") {
+                // Pre-armed record: keep it, never recreate in-call.
+                audio?.uplinkMuted = muted
+                if (lastEmittedState == "active") audio?.onCallActive()
+                else diag("Audio start: Shizuku pre-arm alive (state=$lastEmittedState) — keeping AudioRecord")
+                broadcastStatus(); return
+            }
             if (audio?.running != true) { audioFramesSent = 0; audioFramesRecv = 0; nonOwnerDownlinkSkipped = 0; nonOwnerUplinkDropped = 0 }
             audio?.callActive = lastEmittedState == "active"
             audio?.uplinkMuted = muted
             if (recorder?.recording == true) wireRecorderTaps()
-            audio?.start(Prefs.audioMode(this))
+            audio?.start(mode, preArm = mode == "shizuku" && lastEmittedState != "active")
             audio?.callActive = lastEmittedState == "active"
         } catch (e: Exception) {
             diag("Audio start failed (call unaffected): ${e.javaClass.simpleName} ${e.message}")

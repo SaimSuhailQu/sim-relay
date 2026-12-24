@@ -311,7 +311,7 @@ class MainActivity : Activity() {
             text = label(Prefs.audioMode(this@MainActivity)); setOnClickListener {
             val next = when (Prefs.audioMode(this@MainActivity)) {
                 "voicecall" -> "shizuku"; "shizuku" -> "acoustic"; else -> "voicecall" }
-            Prefs.setAudioMode(this@MainActivity, next); text = label(next)
+            Prefs.setAudioMode(this@MainActivity, next); text = label(next); GatewayService.instance?.onAudioModeChanged()
             if (next == "shizuku") ShizukuCapture.requestPermission(1001)
             Toast.makeText(this@MainActivity, when (next) {
                 "acoustic" -> "Speaker pickup: NOT private — people near S8 can hear. Applies from next call"

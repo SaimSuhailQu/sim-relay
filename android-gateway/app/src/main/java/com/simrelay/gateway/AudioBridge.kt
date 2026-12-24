@@ -69,6 +69,15 @@ class AudioBridge(private val ctx: Context,
     @Volatile private var restartRequested = false
     private val playQueue = ArrayBlockingQueue<ByteArray>(8)
     @Volatile private var shizukuClient: ShizukuCaptureClient? = null
+    // v1.7.8 pre-arm: Oppo proof idle Capture Test STARTED every
+    // source, in-call creation Cannot create AudioRecord. So the
+    // Shizuku record is created while IDLE (before ringing) and kept
+    // alive across ringing/active/ended. Frames are discarded until
+    // the call is ACTIVE (owner gate in GatewayService is second lock).
+    @Volatile var preArmed = false; private set
+    @Volatile private var preArmFrames = 0L
+    @Volatile private var preArmDiagDone = false
+    val modeName: String get() = mode
 
     private fun sourcesFor(mode: String): List<Int> =
         if (mode == "acoustic") listOf(
@@ -96,9 +105,23 @@ class AudioBridge(private val ctx: Context,
     /** Privacy + capture route: MODE_IN_CALL always (capture needs it),
      *  speakerphone only for explicit Speaker pickup. */
     fun enforcePrivacy(reason: String) {
+        // Pre-armed idle: do NOT switch to MODE_IN_CALL / focus /
+        // speaker / mute yet — Capture Test STARTED in MODE_NORMAL,
+        // in-call route setup is part of what blocks creation.
+        if (mode == "shizuku" && !callActive) {
+            if (!preArmDiagDone) {
+                preArmDiagDone = true
+                diag("Privacy route ($reason): Shizuku pre-armed idle — MODE_IN_CALL/privacy deferred until ACTIVE, frames discarded")
+            }
+            return
+        }
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            am.mode = AudioManager.MODE_IN_CALL
+            // Only set when changed: unconditional mode/speaker/mute
+            // sets fire onCallAudioStateChanged on ColorOS, which
+            // re-enters applyCallPrivacy -> enforcePrivacy (route
+            // callback storm, StackOverflow crash 2026-12-24 19:09).
+            if (am.mode != AudioManager.MODE_IN_CALL) am.mode = AudioManager.MODE_IN_CALL
             try {
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(AudioAttributes.Builder()
@@ -136,19 +159,28 @@ class AudioBridge(private val ctx: Context,
         } catch (e: Exception) { diag("Privacy route ($reason) failed: ${e.message}") }
     }
 
-    fun start(mode: String) {
+    fun start(mode: String, preArm: Boolean = false) {
         synchronized(lock) {
-            if (running) { diag("Audio start ignored: already running (mode=${this.mode} source=$captureSourceUsed)"); return }
+            if (running) {
+                if (this.mode == mode && mode == "shizuku") {
+                    diag("Audio start: Shizuku capture already ${if (preArmed) "pre-armed/alive" else "running"} (source=$captureSourceUsed callActive=$callActive) — keeping same AudioRecord")
+                    return
+                }
+                diag("Audio start ignored: already running (mode=${this.mode} source=$captureSourceUsed)"); return
+            }
             this.mode = mode
+            preArmed = preArm && mode == "shizuku"
+            preArmFrames = 0; preArmDiagDone = false
             running = true
             framesCaptured = 0; framesPlayed = 0; silentFrames = 0
             lastPeak = 0; heardSoundEver = false; playWriteErrors = 0; droppedUplink = 0; captureGaps = 0
             restartRequested = false
             generation++
         }
-        diag("Audio start: mode=$mode callActive=$callActive ${amState()}")
+        diag("Audio start: mode=$mode callActive=$callActive preArmed=$preArmed ${amState()}")
         enforcePrivacy("audio start")
-        startTrack()
+        if (!preArmed || callActive) startTrack()
+        else diag("Audio pre-arm: uplink track deferred until ACTIVE")
         synchronized(lock) {
             if (!supervisorAlive) {
                 supervisorAlive = true
@@ -162,6 +194,8 @@ class AudioBridge(private val ctx: Context,
      *  the old recorder is always released before the new one. */
     fun onCallActive() {
         callActive = true
+        preArmDiagDone = false
+        diag("Audio ACTIVE: keeping pre-armed Shizuku AudioRecord alive (preArmFrames=$preArmFrames source=$captureSourceUsed) — no recreation in-call")
         enforcePrivacy("telecom ACTIVE")
         if (!running) { diag("Audio ACTIVE but not running — start will use ACTIVE timeouts"); return }
         diag("Audio capture restart requested at telecom ACTIVE (was $captureSourceUsed captured=$framesCaptured silent=$silentFrames peak=$lastPeak)")
@@ -170,11 +204,35 @@ class AudioBridge(private val ctx: Context,
         startTrack()
     }
 
+    /** Call ended: keep the idle-created Shizuku record alive for
+     *  the next call (recreating in-call is the proven failure).
+     *  Counters/track/route reset; frames discarded while idle. */
+    fun onCallEndedKeepPrearm() {
+        if (mode != "shizuku" || !running) { stop(); return }
+        diag("Audio call ended: captured=$framesCaptured played=$framesPlayed heard=$heardSoundEver — keeping Shizuku AudioRecord pre-armed idle for next call")
+        callActive = false
+        preArmed = true; preArmFrames = 0; preArmDiagDone = false
+        framesCaptured = 0; framesPlayed = 0; silentFrames = 0
+        lastPeak = 0; heardSoundEver = false; droppedUplink = 0; captureGaps = 0
+        shizukuClient?.setCallActive(false)
+        playGeneration++; playQueue.clear()
+        synchronized(lock) {
+            try { track?.stop(); track?.release() } catch (e: Exception) { }
+            track = null
+        }
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+            if (am.isMicrophoneMute) am.isMicrophoneMute = false
+            if (am.mode != AudioManager.MODE_NORMAL) am.mode = AudioManager.MODE_NORMAL
+        } catch (e: Exception) { }
+    }
     fun stop() {
         val wasRunning: Boolean
         synchronized(lock) {
             wasRunning = running
             running = false
+            preArmed = false
             generation++
             restartRequested = false
         }
@@ -279,9 +337,18 @@ class AudioBridge(private val ctx: Context,
         try {
             while (true) {
                 synchronized(lock) { if (!running) { supervisorAlive = false; return } }
-                if (mode == "shizuku" && runShizukuCapture()) {
-                    synchronized(lock) { restartRequested = false }
-                    continue
+                if (mode == "shizuku") {
+                    if (runShizukuCapture()) {
+                        synchronized(lock) { restartRequested = false }
+                        continue
+                    }
+                    if (preArmed && !callActive) {
+                        // Idle pre-arm must never fall back to Normal
+                        // capture (mic/record open with no call).
+                        diag("Shizuku pre-arm waiting: not ready idle — retry in 5s, Normal fallback NOT started")
+                        Thread.sleep(5000)
+                        continue
+                    }
                 }
                 runCaptureCycle()
                 synchronized(lock) { restartRequested = false }
@@ -314,10 +381,17 @@ class AudioBridge(private val ctx: Context,
                 if (a > peak) peak = a
                 i += 2
             }
-            lastPeak = peak; framesCaptured++
-            if (peak > 64 && callActive) heardSoundEver = true else silentFrames++
-            recordDown?.invoke(frame)
-            send(frame)
+            if (!callActive) {
+                // Pre-armed idle/ringing: record alive, audio goes
+                // nowhere until ACTIVE + owner (privacy/bypass).
+                if (++preArmFrames == 1L)
+                    diag("Shizuku pre-arm frames flowing idle (peak=$peak) — discarding until ACTIVE")
+            } else {
+                lastPeak = peak; framesCaptured++
+                if (peak > 64) heardSoundEver = true else silentFrames++
+                recordDown?.invoke(frame)
+                send(frame)
+            }
         }, diag)
         shizukuClient = client
         if (!client.start()) { shizukuClient = null; return false }

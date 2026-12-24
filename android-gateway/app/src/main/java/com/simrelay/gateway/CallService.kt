@@ -66,7 +66,12 @@ class CallService : InCallService() {
                 log("Telecom DISCONNECTED ${disconnectCauseText(call)}")
             GatewayService.instance?.onTelecomCallState(call, state)
         }
+        private var lastDetailsState = -1
         override fun onDetailsChanged(call: Call, details: Call.Details) {
+            // Details fire constantly on ColorOS; re-emitting the
+            // same state each time storms privacy/audio paths.
+            if (call.state == lastDetailsState) return
+            lastDetailsState = call.state
             GatewayService.instance?.onTelecomCallState(call, call.state)
         }
     }

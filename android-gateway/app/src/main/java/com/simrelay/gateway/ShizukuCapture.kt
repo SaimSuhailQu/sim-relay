@@ -52,7 +52,11 @@ object ShizukuCapture {
 /** Runs in the Shizuku UserService process as shell (uid 2000) or
  *  root (uid 0). No Context APIs here — AudioRecord only. */
 class ShizukuCaptureService : IShizukuCapture.Stub() {
-    companion object { @Volatile var running = false }
+    companion object {
+        @Volatile var running = false
+        @Volatile var startedSource = "none"
+        @Volatile var startedFrames = 0L
+    }
     @Volatile private var callActive = false
     @Volatile private var callback: IShizukuCaptureCallback? = null
     private var worker: Thread? = null
@@ -430,8 +434,13 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     // which sources leave RECORDSTATE_STOPPED + frames/peak. This is
     // the deciding leg that used to need a full relay call per try.
     override fun testCapture(cb: IShizukuCaptureCallback?) {
+        if (running) {
+            // Pre-armed record alive is the idle STARTED proof; never
+            // steal its callback (that would break the pre-arm).
+            try { cb?.onDiag("Capture Test: Shizuku capture already pre-armed/alive source=$startedSource frames=$startedFrames callActive=$callActive — idle creation STARTED, test a relay call for voice") } catch (e: Exception) { }
+            return
+        }
         callback = cb
-        if (running) { diag("Capture Test: capture already running — end the call first"); return }
         running = true
         thread(isDaemon = true, name = "simrelay-shizuku-test") {
             try {
@@ -543,11 +552,13 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     continue
                 }
                 consecutiveStartFailures = 0
-                diag("Shizuku capture started: $name ${rate}Hz uid=${Process.myUid()} callActive=$callActive")
+                startedSource = name; startedFrames = 0
+                diag("Shizuku capture started: $name ${rate}Hz uid=${Process.myUid()} callActive=$callActive ${if (!callActive) "(pre-armed idle — keeping alive through ringing/active)" else ""}")
                 val buf = ByteArray(640 * channels * rate / 16000)
                 val pending = java.io.ByteArrayOutputStream()
                 var lastFrameAt = System.currentTimeMillis()
                 var frames = 0L; var heard = false; var activeSilent = 0L
+                var noFrameDiagDone = false
                 var rotate: String? = null
                 while (running) {
                     val n = try { record.read(buf, 0, buf.size, AudioRecord.READ_NON_BLOCKING) }
@@ -582,7 +593,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                                 if (a > peak) peak = a
                                 i += 2
                             }
-                            frames++
+                            frames++; startedFrames = frames
                             if (peak > 64 && callActive) {
                                 if (!heard) diag("Shizuku $name HEARD SOUND (peak $peak) — locked for this call")
                                 heard = true; activeSilent = 0
@@ -600,8 +611,14 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                         // started record in-call cannot be recreated
                         // (v1.7.6 Cannot create AudioRecord).
                     } else {
-                        val timeout = if (callActive) 900L else 2500L
-                        if (now - lastFrameAt >= timeout) { rotate = "no frames ${now - lastFrameAt}ms"; break }
+                        // Keep-alive: a started record is NEVER
+                        // released for no-frames/silence — recreating
+                        // it in-call is the proven Cannot-create
+                        // failure. Diag once, keep reading.
+                        if (now - lastFrameAt >= 5000 && !noFrameDiagDone) {
+                            noFrameDiagDone = true
+                            diag("Shizuku $name no frames 5s (callActive=$callActive) — keeping pre-armed record open, not rotating")
+                        }
                         Thread.sleep(5)
                     }
                 }
@@ -638,7 +655,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(8)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(9)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
