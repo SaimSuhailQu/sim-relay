@@ -112,10 +112,12 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     // Application.mBase (ContextImpl) mOpPackageName/mPackageName,
     // its LoadedApk (mPackageInfo) name + ApplicationInfo pkg/uid,
     // walking any wrapper chain.
-    private fun trySetField(obj: Any, name: String, value: Any?): Boolean = try {
-        val f = fieldInHierarchy(obj.javaClass, name) ?: return false
-        f.set(obj, value); true
-    } catch (e: Exception) { false }
+    private fun trySetField(obj: Any, name: String, value: Any?): Boolean {
+        return try {
+            val f = fieldInHierarchy(obj.javaClass, name) ?: return false
+            f.set(obj, value); true
+        } catch (e: Exception) { false }
+    }
     private fun mutateContextChain(ctx: Any?) {
         var cur: Any? = ctx; var depth = 0
         while (cur != null && depth < 6) {
