@@ -768,6 +768,9 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     @Volatile private var forceUseSetByUs = false
     @Volatile private var fakeWiredSetByUs = false
     @Volatile private var scoSetByUs = false
+    @Volatile private var ttySaved = -1
+    @Volatile private var nativeIdxSilent = false
+    @Volatile private var paramSilent = false
     @Volatile private var wiredOnSetByUs = false
     @Volatile private var silenceLayers = "layers=none"
     @Volatile private var shellSilenceDetail = "shellSilent=false not-applied"
@@ -923,6 +926,90 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         val after = wiredDevicePresent(am)
         return (if (connect) after else !after) to "$note fakeWiredPresent=$after"
     }
+
+    // v1.7.20: v1.7.19 Doctor proof — route EARPIECE only,
+    // supported=EARPIECE+SPEAKER, every routing layer refused:
+    // devConnRc=1, fu rc=1, masterMute SecurityException missing
+    // MODIFY_AUDIO_ROUTING (ColorOS shell identity does not hold
+    // it). Layers below need only MODIFY_AUDIO_SETTINGS /
+    // WRITE_SECURE_SETTINGS, which shell holds:
+    // 1) TTY mode: telecom forces call audio to wired-headset
+    //    route when tty_mode=full (secure setting + HAL param).
+    // 2) Native stream-volume index 0 via AudioSystem
+    //    setStreamVolumeIndexAS, bypassing AudioService min=1
+    //    clamp, read back with getStreamVolumeIndex.
+    // 3) AudioSystem.setVoiceVolume(0f)/setMasterVolume(0f).
+    // 4) HAL setParameters routing/SetVoiceVolume keys.
+    private fun ttyLayer(am: AudioManager, on: Boolean): String {
+        val notes = mutableListOf<String>()
+        try {
+            val cr = shellContext()?.contentResolver
+            if (cr != null) {
+                if (on && ttySaved < 0) ttySaved =
+                    android.provider.Settings.Secure.getInt(cr, "tty_mode", 0)
+                val v = if (on) 1 else (if (ttySaved >= 0) ttySaved else 0)
+                val ok = android.provider.Settings.Secure.putInt(cr, "tty_mode", v)
+                val back = android.provider.Settings.Secure.getInt(cr, "tty_mode", -9)
+                notes += "ttySetting=$ok/$back"
+                if (!on) ttySaved = -1
+            } else notes += "ttySetting=no-cr"
+        } catch (e: Throwable) { notes += "ttySetting=${causeShort(e)}" }
+        try {
+            am.setParameters(if (on) "tty_mode=full" else "tty_mode=off")
+            notes += "ttyParam=ok"
+        } catch (e: Throwable) { notes += "ttyParam=${causeShort(e)}" }
+        return notes.joinToString(",")
+    }
+    private fun nativeVolumeLayer(am: AudioManager, silence: Boolean): String {
+        val notes = mutableListOf<String>()
+        val cls = try { Class.forName("android.media.AudioSystem") }
+            catch (e: Throwable) { return "nativeVol=${causeShort(e)}" }
+        // DEVICE_OUT_EARPIECE=0x1 SPEAKER=0x2 WIRED_HEADSET=0x4
+        val target = if (silence) 0 else maxOf(minVoiceVol(am),
+            if (shellSavedVoiceVol >= 0) shellSavedVoiceVol else minVoiceVol(am))
+        var idxBack = -9
+        for (dev in intArrayOf(0x1, 0x2, 0x4, 0)) {
+            try {
+                val rc = cls.getMethod("setStreamVolumeIndexAS",
+                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType)
+                    .invoke(null, AudioManager.STREAM_VOICE_CALL, target, dev) as Int
+                val back = cls.getMethod("getStreamVolumeIndex",
+                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                    .invoke(null, AudioManager.STREAM_VOICE_CALL, dev) as Int
+                if (dev == 0x1) idxBack = back
+                notes += "idx$dev:rc=$rc,back=$back"
+            } catch (e: Throwable) { notes += "idx$dev:${causeShort(e)}" }
+        }
+        nativeIdxSilent = silence && idxBack == 0
+        // setVoiceVolume/setMasterVolume float HAL volume.
+        for ((name, v) in listOf("setVoiceVolume" to if (silence) 0f else 1f,
+                                 "setMasterVolume" to if (silence) 0f else 1f)) {
+            try {
+                val rc = cls.getMethod(name, Float::class.javaPrimitiveType)
+                    .invoke(null, v) as Int
+                notes += "$name:rc=$rc"
+                if (silence && rc == 0) paramSilent = true
+            } catch (e: Throwable) { notes += "$name:${causeShort(e)}" }
+        }
+        if (!silence) paramSilent = false
+        return notes.joinToString(",")
+    }
+    private fun paramLayer(am: AudioManager, silence: Boolean): String {
+        val pairs = if (silence) listOf(
+            "routing=4", "SetVoiceVolume=0", "voice_volume=0",
+            "speech_volume=0", "SetSpeechVolume=0")
+        else listOf("routing=1", "SetVoiceVolume=7", "voice_volume=7",
+            "speech_volume=7", "SetSpeechVolume=7")
+        val notes = mutableListOf<String>()
+        for (kv in pairs) {
+            try { am.setParameters(kv); notes += "$kv:ok" }
+            catch (e: Throwable) { notes += "$kv:${causeShort(e)}" }
+        }
+        try { notes += "get=${am.getParameters("routing;tty_mode")?.take(60)}" }
+        catch (e: Throwable) { notes += "get=${causeShort(e)}" }
+        return notes.joinToString(",")
+    }
     /** Apply every silence layer; returns readback detail. */
     private fun applyShellSilence(am: AudioManager): String {
         if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
@@ -930,6 +1017,9 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         val notes = mutableListOf<String>()
         // Layer 1: fake wired headset device (telecom wired route).
         val (fakeOk, fakeNote) = fakeWired(am, true); notes += fakeNote
+        notes += "tty[${ttyLayer(am, true)}]"
+        notes += "native[${nativeVolumeLayer(am, true)}]"
+        notes += "param[${paramLayer(am, true)}]"
         // Layer 2: forceUse both communication usages, with rc.
         var fu = forceUse(0, null).first
         var fuForced = forceUse(8, null).first
@@ -968,7 +1058,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         // Fake-wired alone is NOT proof until telecom route is
         // WIRED_HEADSET — app layer confirms that (telecomSilent).
         shellSilent = vol <= min && !am.isSpeakerphoneOn &&
-            (routeSilent || mm == true)
+            (routeSilent || mm == true || nativeIdxSilent)
         silenceLayers = notes.joinToString(" ")
         return "shellSilent=$shellSilent silent-route voiceVol=$vol/" +
             "${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} minVol=$min " +
@@ -998,6 +1088,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 if (forceUseSetByUs) { forceUse(0, 0); forceUse(8, 0); forceUseSetByUs = false }
                 if (masterMuteSetByUs) { masterMute(am, false); masterMuteSetByUs = false }
                 fakeWired(am, false)
+                ttyLayer(am, false); nativeVolumeLayer(am, false); paramLayer(am, false)
                 if (scoSetByUs) { try { am.isBluetoothScoOn = false; am.stopBluetoothSco() } catch (e: Throwable) { }; scoSetByUs = false }
                 if (shellSavedVoiceVol >= 0)
                     am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, shellSavedVoiceVol, 0)
@@ -1040,7 +1131,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                         // not re-apply layers every 300ms then.
                         val routeSilent = fu == 5 || fu == 3 || fu == 2 ||
                             fuF == 5 || fuF == 3 || fuF == 2 ||
-                            wiredDevicePresent(am) ||
+                            wiredDevicePresent(am) || nativeIdxSilent ||
                             masterMute(am, null).first == true
                         if (vol > minVoiceVol(am) || !routeSilent || am.isSpeakerphoneOn) {
                             silenceRestores++
@@ -1266,7 +1357,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName(BuildConfig.APPLICATION_ID, ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(17)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(18)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

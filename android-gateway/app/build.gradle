@@ -1,6 +1,6 @@
 plugins{id 'com.android.application'; id 'org.jetbrains.kotlin.android'}
 android{namespace 'com.simrelay.gateway'; compileSdk 34
- defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 62; versionName '1.7.19'}
+ defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 63; versionName '1.7.20'}
  signingConfigs{release{
    // Keystore comes from CI secrets (see .github/workflows/build.yml).
    // v1+v2 signing: Android 9 (Galaxy S8) sideload must verify.
@@ -18,7 +18,7 @@ android{namespace 'com.simrelay.gateway'; compileSdk 34
  flavorDimensions 'device'
  productFlavors{
   // Original Oppo app: package/version unchanged.
-  oppo{dimension 'device'; applicationId 'com.simrelay.gateway'; versionCode 62; versionName '1.7.19'
+  oppo{dimension 'device'; applicationId 'com.simrelay.gateway'; versionCode 63; versionName '1.7.20'
    buildConfigField 'boolean','DIGIT','false'; resValue 'string','app_name','SIM Relay Gateway'}
   // Separate Digit Android 8.1 app: installs beside original.
   digit{dimension 'device'; applicationId 'com.simrelay.gateway.digit'; versionCode 4; versionName '1.7.18-digit'
