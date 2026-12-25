@@ -46,9 +46,11 @@ jobs:
           cp "$DIGIT" sim-relay-digit-android81.apk
           ls -l sim-relay-gateway-shizuku.apk sim-relay-digit-android81.apk
       - uses: actions/upload-artifact@v4
-        with: {name: gateway-shizuku-apks, path: |
+        with:
+          name: gateway-shizuku-apks
+          path: |
             sim-relay-gateway-shizuku.apk
-            sim-relay-digit-android81.apk}
+            sim-relay-digit-android81.apk
       - name: Release APK on android-v tag
         if: startsWith(github.ref, 'refs/tags/android-v')
         uses: softprops/action-gh-release@v2
