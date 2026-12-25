@@ -628,6 +628,9 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     @Volatile private var shellSavedVoiceVol = -1
     @Volatile private var shellSilenceDetail = "shellSilent=false not-applied"
     @Volatile private var lastShellSilenceDiag = ""
+    @Volatile private var silenceWatchdogAlive = false
+    @Volatile private var silenceRestores = 0L
+    @Volatile private var silenceForceCount = 0L
     private fun shellAudio(): AudioManager? = try {
         shellContext()?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     } catch (e: Exception) { null }
@@ -683,6 +686,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
                 }
                 shellSilent = false; shellSavedVoiceVol = -1
+                silenceRestores = 0; silenceForceCount = 0
                 shellSilenceDetail = "shellSilent=false restored voiceVol=" +
                     "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)} " +
                     "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} " +
@@ -691,11 +695,53 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         } catch (e: Exception) {
             shellSilenceDetail = "shellSilent=$shellSilent error=${cause(e)}"
         }
+        if (silent) startSilenceWatchdog()
         if (shellSilenceDetail != lastShellSilenceDiag) {
             lastShellSilenceDiag = shellSilenceDetail
             diag("Gateway silence shell: $shellSilenceDetail")
         }
         return shellSilenceDetail
+    }
+
+    // ColorOS restores voiceVol=7/7 under telecom (user diag:
+    // speakerphone=false micMute=true yet voiceVol=7/7). One-shot
+    // mute loses. Shell watchdog forces mute+0+speaker OFF every
+    // 300ms while relay-owner silent; restores counted for Doctor.
+    private fun startSilenceWatchdog() {
+        if (silenceWatchdogAlive) return
+        silenceWatchdogAlive = true
+        thread(isDaemon = true, name = "simrelay-silence-watchdog") {
+            while (shellSilent) {
+                try {
+                    val am = shellAudio()
+                    if (am != null) {
+                        val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                        val muted = am.isStreamMute(AudioManager.STREAM_VOICE_CALL)
+                        if (vol > 0 || !muted || am.isSpeakerphoneOn) {
+                            silenceRestores++
+                            if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+                            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                                AudioManager.ADJUST_MUTE, 0)
+                            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+                            if (silenceRestores % 10L == 1L)
+                                runShellCmd("cmd", "audio", "set-volume", "0", "0")
+                            if (silenceRestores == 1L || silenceRestores % 20L == 0L)
+                                diag("Gateway silence watchdog: system restored voiceVol=$vol streamMute=$muted speakerphone=${am.isSpeakerphoneOn} — forced 0/mute (restores=$silenceRestores)")
+                        }
+                        silenceForceCount++
+                        val v2 = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                        val m2 = am.isStreamMute(AudioManager.STREAM_VOICE_CALL)
+                        shellSilenceDetail = "shellSilent=${v2 == 0 && m2 && !am.isSpeakerphoneOn} " +
+                            "voiceVol=$v2/${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} " +
+                            "streamMute=$m2 speakerphone=${am.isSpeakerphoneOn} " +
+                            "micMute=${am.isMicrophoneMute} silenceRestores=$silenceRestores " +
+                            "silenceForces=$silenceForceCount"
+                    }
+                } catch (e: Exception) { }
+                Thread.sleep(300)
+            }
+            silenceWatchdogAlive = false
+        }
     }
     override fun silenceStatus(): String = shellSilenceDetail
     override fun stopCapture() {
