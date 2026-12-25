@@ -311,7 +311,7 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA"))
             fun label(m: String) = when (m) {
                 "acoustic" -> "Gateway pickup: Speaker pickup — NOT private, people near S8 can hear"
-                "shizuku" -> "Gateway pickup: Shizuku — private, Android 11+ only (${ShizukuCapture.status()})"
+                "shizuku" -> "Gateway pickup: Shizuku — private (${ShizukuCapture.status()})"
                 else -> "Gateway pickup: Normal — private (recommended)" }
             text = label(Prefs.audioMode(this@MainActivity)); setOnClickListener {
             val next = when (Prefs.audioMode(this@MainActivity)) {

@@ -2,7 +2,6 @@ package com.simrelay.gateway
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.AttributionSource
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
@@ -14,30 +13,31 @@ import android.os.Process
 import rikka.shizuku.Shizuku
 import kotlin.concurrent.thread
 
-/** Shizuku (Android 11+) call capture, separate from the S8 path.
+/** Shizuku call capture (Digit Android 8.1+ flavor; Oppo Android 11).
  *
  *  Why: a normal app cannot open VOICE_CALL/VOICE_DOWNLINK on locked
  *  phones (S8 proof: "Cannot create AudioRecord", captured=0). On
- *  Android 11+ the shell identity (uid 2000) holds the capture
+ *  the shell identity (uid 2000) may hold the capture
  *  privilege, and Shizuku runs our UserService as shell — so the
  *  AudioRecord is created in THAT process, not the app process.
  *  Frames (16 kHz mono PCM16, 640 B / 20 ms) stream back over AIDL
  *  into the existing AudioBridge send path. Uplink playback stays in
  *  the app process (it already worked: played=601 on the S8).
  *
- *  Limits, plainly: Android 11+ only (shell capture arrived in 11;
- *  the Android 9 S8 gains nothing), Shizuku must be installed and
- *  started (wireless debugging, restart after every reboot), and the
+ *  Limits, plainly: Digit Android 8.1 is allowed and Capture Test
+ *  decides whether its shell can open call taps (not assumed);
+ *  Shizuku must be installed and started (computer/adb on Android
+ *  8.1, restart after every reboot), and the
  *  user must grant this app Shizuku permission. Any leg missing ->
  *  status() says which, and AudioBridge falls back to Normal sources
  *  instead of going silent. Capture runs only during a relay call
  *  (AudioBridge start/stop), never for ordinary gateway calls. */
 object ShizukuCapture {
     fun status(): String {
-        if (Build.VERSION.SDK_INT < 30)
-            return "needs Android 11+ (this phone is Android ${Build.VERSION.RELEASE}) — use Normal pickup"
+        if (Build.VERSION.SDK_INT < 26)
+            return "needs Android 8+ (this phone is Android ${Build.VERSION.RELEASE}) — use Normal pickup"
         return try {
-            if (!Shizuku.pingBinder()) "Shizuku not running — install Shizuku, start it via wireless debugging, then grant permission"
+            if (!Shizuku.pingBinder()) "Shizuku not running — install Shizuku, start it via computer/adb (Android 8.1) or wireless debugging, then grant permission"
             else if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 "Shizuku running (uid=${Shizuku.getUid()}) but permission not granted — tap Gateway pickup until Shizuku and allow"
             else "ready (uid=${Shizuku.getUid()}, Android ${Build.VERSION.RELEASE})"
@@ -74,11 +74,14 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     // call-capture technique).
     private class ShellContext(base: Context) : ContextWrapper(base) {
         override fun getPackageName() = "com.android.shell"
-        override fun getOpPackageName() = "com.android.shell"
-        override fun getAttributionSource(): AttributionSource =
-            AttributionSource.Builder(Process.myUid())
-                .setPackageName("com.android.shell").build()
+        // getOpPackageName/AttributionSource are API31-era surfaces:
+        // referencing them crashes class loading on Android 8.1.
+        // Package name + in-place ContextImpl mutation below carry
+        // attribution on old Android; setContext is API31-guarded.
     }
+    private fun safeOpPkg(ctx: Context?): String? = try {
+        ctx?.javaClass?.getMethod("getOpPackageName")?.invoke(ctx) as? String
+    } catch (e: Throwable) { ctx?.packageName }
     @Volatile private var shellCtx: Context? = null
     // v1.7.3 diag: "dummy activity skipped: no shell context",
     // captured=0 — the fresh-constructor ActivityThread never produced
@@ -196,8 +199,8 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     val i = all.indexOf(init); if (i >= 0) all[i] = fake
                 }
             } catch (e: Exception) { }
-            diag("Shizuku mInitialApplication replaced with shell Application (was ${init?.javaClass?.simpleName}) opPkg=${fake.opPackageName}")
-            fake.opPackageName == "com.android.shell"
+            diag("Shizuku mInitialApplication replaced with shell Application (was ${init?.javaClass?.simpleName}) opPkg=${safeOpPkg(fake)}")
+            safeOpPkg(fake) == "com.android.shell"
         } catch (e: Exception) {
             diag("Shizuku mInitialApplication replace failed: ${cause(e)}"); false
         }
@@ -280,7 +283,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             after = currentOpPackageName(at)
         }
         attributionVerified = after == "com.android.shell"
-        val appOp = cur?.let { initialApplication(at, it) as? Context }?.opPackageName
+        val appOp = cur?.let { initialApplication(at, it) as? Context }?.let { safeOpPkg(it) }
         diag("Shizuku attribution verify ($reason): currentOpPackageName before=$before after=$after appOpPkg=$appOp boundPkg=${cur?.let { readBoundPackage(at, it) }} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} ${if (attributionVerified) "APPLIED" else "NOT APPLIED"}")
         return attributionVerified
     }
@@ -335,7 +338,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 shellCtx = ShellContext(sys)
                 val opPkg = try { at.getDeclaredMethod("currentOpPackageName")
                     .apply { isAccessible = true }.invoke(null) } catch (e: Exception) { "?" }
-                diag("Shizuku attribution context via $name pkg=${shellCtx?.packageName} opPkg=${shellCtx?.opPackageName} currentOpPackageName=$opPkg uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
+                diag("Shizuku attribution context via $name pkg=${shellCtx?.packageName} opPkg=${safeOpPkg(shellCtx)} currentOpPackageName=$opPkg uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
                 return shellCtx
             } catch (e: Exception) {
                 diag("Shizuku shell context route $name failed: ${cause(e)}")
@@ -381,8 +384,12 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     private fun allowRecordAppOp() {
         if (appOpTried) return
         appOpTried = true
-        val set = shellCmd("cmd", "appops", "set", "--uid", "com.android.shell", "RECORD_AUDIO", "allow")
-        val get = shellCmd("cmd", "appops", "get", "com.android.shell", "RECORD_AUDIO")
+        var set = shellCmd("cmd", "appops", "set", "--uid", "com.android.shell", "RECORD_AUDIO", "allow")
+        if (set.contains("No shell", true) || set.contains("Unknown", true) || set.contains("not found", true))
+            set = shellCmd("appops", "set", "--uid", "com.android.shell", "RECORD_AUDIO", "allow")
+        var get = shellCmd("cmd", "appops", "get", "com.android.shell", "RECORD_AUDIO")
+        if (get.contains("No shell", true) || get.contains("Unknown", true) || get.contains("not found", true))
+            get = shellCmd("appops", "get", "com.android.shell", "RECORD_AUDIO")
         diag("Shizuku app-op RECORD_AUDIO set allow: '${set.ifEmpty { "ok" }}' get: $get")
     }
 
@@ -988,8 +995,8 @@ class ShizukuCaptureClient(
     @Volatile private var service: IShizukuCapture? = null
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
-        ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(14)
+        ComponentName(BuildConfig.APPLICATION_ID, ShizukuCaptureService::class.java.name))
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(15)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

@@ -1,8 +1,8 @@
 name: Build Shizuku gateway APK
-# Separate from main build.yml: Shizuku Android 11+ capture branch.
+# Oppo flavor unchanged + separate Digit Android 8.1 flavor/package.
 # Does not build iOS or touch the iPhone 7 gateway/diag workflows.
 on:
-  push: {branches: ['feat/shizuku-android11'], tags: ['android-v*']}
+  push: {branches: ['feat/shizuku-android11'], tags: ['android-v*', 'digit-v*']}
   workflow_dispatch:
 permissions: {contents: write}
 jobs:
@@ -27,28 +27,45 @@ jobs:
           SIM_RELAY_KEY_ALIAS: ${{ secrets.SIM_RELAY_KEY_ALIAS }}
         run: |
           export SIM_RELAY_KEYSTORE_PATH="$RUNNER_TEMP/sim-relay-release.p12"
-          gradle testReleaseUnitTest --stacktrace
-          gradle assembleRelease --stacktrace
+          gradle testOppoReleaseUnitTest testDigitReleaseUnitTest --stacktrace
+          gradle assembleOppoRelease assembleDigitRelease --stacktrace
       - name: Verify signature + rename + measure
         run: |
-          APK=android-gateway/app/build/outputs/apk/release/app-release.apk
-          test -f "$APK" || { echo "Signed APK missing"; ls -l android-gateway/app/build/outputs/apk/release/; exit 1; }
+          OPPO=android-gateway/app/build/outputs/apk/oppo/release/app-oppo-release.apk
+          DIGIT=android-gateway/app/build/outputs/apk/digit/release/app-digit-release.apk
+          test -f "$OPPO" && test -f "$DIGIT" || { echo "Signed APK missing"; find android-gateway/app/build/outputs/apk -name '*.apk'; exit 1; }
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --verbose --print-certs "$APK"
           AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
-          "$AAPT" dump badging "$APK" | grep -E "package:|application: label"
-          cp "$APK" sim-relay-gateway-shizuku.apk
-          ls -l sim-relay-gateway-shizuku.apk
+          "$APKSIGNER" verify --verbose --print-certs "$OPPO"
+          "$APKSIGNER" verify --verbose --print-certs "$DIGIT"
+          "$AAPT" dump badging "$OPPO" | grep -E "package:|application: label"
+          "$AAPT" dump badging "$DIGIT" | grep -E "package:|application: label"
+          "$AAPT" dump badging "$OPPO" | grep -q "name='com.simrelay.gateway' versionCode='61' versionName='1.7.14'"
+          "$AAPT" dump badging "$DIGIT" | grep -q "name='com.simrelay.gateway.digit' versionCode='1' versionName='1.7.15-digit'"
+          cp "$OPPO" sim-relay-gateway-shizuku.apk
+          cp "$DIGIT" sim-relay-digit-android81.apk
+          ls -l sim-relay-gateway-shizuku.apk sim-relay-digit-android81.apk
       - uses: actions/upload-artifact@v4
-        with: {name: gateway-shizuku-apk, path: sim-relay-gateway-shizuku.apk}
+        with: {name: gateway-shizuku-apks, path: |
+            sim-relay-gateway-shizuku.apk
+            sim-relay-digit-android81.apk}
       - name: Release APK on android-v tag
         if: startsWith(github.ref, 'refs/tags/android-v')
         uses: softprops/action-gh-release@v2
         with:
           files: sim-relay-gateway-shizuku.apk
           body: |
-            SIM Relay Gateway with Shizuku pickup (Android 11+ only).
+            SIM Relay Gateway Oppo flavor (original package/version unchanged).
             Install Shizuku, start it via wireless debugging (restart after every reboot),
             then in SIM Relay Gateway tap "Gateway pickup" until Shizuku and allow permission.
             Normal and Speaker pickup unchanged; Shizuku falls back to Normal if not ready.
             Not device-proven until a test call hears clear voice both ways with gateway silent.
+      - name: Release Digit APK on digit-v tag
+        if: startsWith(github.ref, 'refs/tags/digit-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: sim-relay-digit-android81.apk
+          body: |
+            SIM Relay Digit — separate Android 8.1 package (com.simrelay.gateway.digit), installs beside original Oppo app.
+            Shizuku private pickup allowed on Android 8.1; start Shizuku via computer/adb, grant permission, run Capture Test, then relay call.
+            Not device-proven until Capture Test STARTED and a relay call hears clear voice both ways with Digit silent.

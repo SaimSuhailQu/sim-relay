@@ -32,6 +32,6 @@ class RecordingProvider : ContentProvider() {
     }
     companion object {
         fun uriFor(file: File): Uri =
-            Uri.parse("content://com.simrelay.gateway.recordings/${file.name}")
+            Uri.parse("content://${BuildConfig.APPLICATION_ID}.recordings/${file.name}")
     }
 }
