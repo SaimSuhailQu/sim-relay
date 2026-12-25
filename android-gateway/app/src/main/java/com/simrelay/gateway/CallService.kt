@@ -169,6 +169,30 @@ class CallService : InCallService() {
             "route=${routeName(callAudioState?.route ?: st.route)} (earpiece forced, supported=${supportedRoutes(supported)}, $reason)"
         } catch (e: Exception) { "route apply failed ($reason): ${e.message}" }
     }
+    /** v1.7.19 Oppo silence: shell connects a fake wired headset
+     *  (AudioSystem.setDeviceConnectionState) so telecom offers
+     *  ROUTE_WIRED_HEADSET; pick it (or BLUETOOTH) so call audio
+     *  goes to an absent device and the earpiece gets nothing.
+     *  v1.7.14 proof: forceUse readback NONE, masterMute=null,
+     *  restores=80 — those layers alone never silenced it. */
+    fun applySilentRoute(reason: String): String {
+        return try {
+            val st = callAudioState ?: return "telecomSilent=false route=unknown (no CallAudioState, $reason)"
+            val supported = st.supportedRouteMask
+            val target = when {
+                supported and CallAudioState.ROUTE_WIRED_HEADSET != 0 -> CallAudioState.ROUTE_WIRED_HEADSET
+                supported and CallAudioState.ROUTE_BLUETOOTH != 0 -> CallAudioState.ROUTE_BLUETOOTH
+                else -> 0
+            }
+            if (target == 0)
+                return "telecomSilent=false route=${routeName(st.route)} no wired/BT route offered (supported=${supportedRoutes(supported)}, $reason)"
+            if (st.route != target) setAudioRoute(target)
+            val now = callAudioState?.route ?: st.route
+            val silent = now == CallAudioState.ROUTE_WIRED_HEADSET ||
+                now == CallAudioState.ROUTE_BLUETOOTH
+            "telecomSilent=$silent route=${routeName(now)} (silent route picked, supported=${supportedRoutes(supported)}, $reason)"
+        } catch (e: Exception) { "telecomSilent=false route apply failed ($reason): ${e.message}" }
+    }
     /** Names of routes Android actually offers this call. Bluetooth/
      *  wired appear only when such a device is connected — there is
      *  no silent/virtual route a third-party InCallService can pick

@@ -190,11 +190,14 @@ class GatewayService : Service() {
         // route/mode, which fires this again. Only act on a real
         // non-earpiece route, never re-enter.
         if (applyingPrivacy) return
-        if (route == android.telecom.CallAudioState.ROUTE_EARPIECE) return
-        // Silent-route change during relay-owner Shizuku call is
-        // our own silence leg, not a leak — only SPEAKER re-applies.
+        // v1.7.19: during relay-owner Shizuku call, WIRED/BT is
+        // our silent route (ignore); EARPIECE/SPEAKER is ColorOS
+        // flipping back = audible leak, re-apply silence.
         if (Prefs.audioMode(this) == "shizuku" && callOwnerId != null &&
-            route != android.telecom.CallAudioState.ROUTE_SPEAKER) return
+            (route == android.telecom.CallAudioState.ROUTE_WIRED_HEADSET ||
+             route == android.telecom.CallAudioState.ROUTE_BLUETOOTH)) return
+        if (route == android.telecom.CallAudioState.ROUTE_EARPIECE &&
+            !(Prefs.audioMode(this) == "shizuku" && callOwnerId != null)) return
         if (lastEmittedState == "active" || lastEmittedState == "dialing" || lastEmittedState == "holding") {
             applyingPrivacy = true
             try { applyCallPrivacy("route change to ${CallService.instance?.routeName(route) ?: route}") }
@@ -754,7 +757,7 @@ class GatewayService : Service() {
                 a?.silenceDetail ?: "silence=not-applied",
                 if (a?.silenceSuspended == true)
                     "gateway silence suspended for voice (Digit capture/acoustic uplink leg) — not private until far voice heard + telephony-TX; fix capture/uplink legs first"
-                else "Gateway still audible leg: need voiceVol=minVol + speakerphone=false + shellSilent=true (forceUse WIRED_ACCESSORY/BT_SCO or masterMute=true); min-volume alone failed v1.7.13 — send this Doctor line")
+                else "Gateway still audible leg: need voiceVol=minVol + speakerphone=false + (telecomSilent=true WIRED_HEADSET/BT route, or shellSilent=true forceUse/masterMute); layers[...] in Doctor line names each layer rc/error — send this Doctor line")
         leg(true, "audio-path", "downlink sent on ONE session only: $audioPathName sent=$audioFramesSent (local preferred; duplicate local+relay = broken voice; AGC gain>=1 never attenuates)")
         leg(isDefaultDialer(), "default-dialer", "defaultDialer=${isDefaultDialer()}",
             "set SIM Relay as default phone app — Android silently refuses answer/end/route otherwise")

@@ -174,12 +174,24 @@ class AudioBridge(private val ctx: Context,
             am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
             if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
             silenceApplied = true
+            // v1.7.19: pick telecom WIRED_HEADSET/BLUETOOTH route
+            // (fake wired device from shell) — re-asserted here
+            // every privacy cycle because the fake device appears
+            // after shell apply and ColorOS flips route back.
+            val telecom = if (mode == "shizuku")
+                try { CallService.instance?.applySilentRoute("gateway silence") }
+                    catch (e: Exception) { "telecomSilent=false ${e.message}" }
+                    ?: "telecomSilent=false callService=null"
+                else "telecomSilent=false mode=$mode"
+            if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
             val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
             val muted = am.isStreamMute(AudioManager.STREAM_VOICE_CALL)
             silenceProof = Rules.gatewaySilentProof(vol, minVoiceVol(am),
-                am.isSpeakerphoneOn, shell.contains("shellSilent=true"))
+                am.isSpeakerphoneOn, shell.contains("shellSilent=true") ||
+                    telecom.contains("telecomSilent=true"))
             silenceDetail = "silenceProof=$silenceProof voiceVol=$vol " +
-                "minVol=${minVoiceVol(am)} streamMute=$muted speakerphone=${am.isSpeakerphoneOn} $shell"
+                "minVol=${minVoiceVol(am)} streamMute=$muted speakerphone=${am.isSpeakerphoneOn} $telecom $shell"
         } catch (e: Exception) {
             silenceProof = false
             silenceDetail = "silenceProof=false error=${e.javaClass.simpleName}:${e.message}"

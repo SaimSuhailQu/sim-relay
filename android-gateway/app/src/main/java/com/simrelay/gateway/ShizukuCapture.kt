@@ -766,6 +766,10 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     @Volatile private var shellSavedVoiceVol = -1
     @Volatile private var masterMuteSetByUs = false
     @Volatile private var forceUseSetByUs = false
+    @Volatile private var fakeWiredSetByUs = false
+    @Volatile private var scoSetByUs = false
+    @Volatile private var wiredOnSetByUs = false
+    @Volatile private var silenceLayers = "layers=none"
     @Volatile private var shellSilenceDetail = "shellSilent=false not-applied"
     @Volatile private var lastShellSilenceDiag = ""
     @Volatile private var silenceWatchdogAlive = false
@@ -779,38 +783,85 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             .invoke(am, AudioManager.STREAM_VOICE_CALL) as Int
     } catch (e: Exception) { 0 }
     // AudioSystem forceUse constants (hidden API, stable since API 1):
-    // FOR_COMMUNICATION=0; FORCE_NONE=0, FORCE_HEADPHONES=2,
-    // FORCE_BT_SCO=3, FORCE_WIRED_ACCESSORY=5.
-    private fun forceUse(config: Int?): Int = try {
+    // FOR_COMMUNICATION=0, FOR_COMMUNICATION_FORCED=8; FORCE_NONE=0,
+    // FORCE_HEADPHONES=2, FORCE_BT_SCO=3, FORCE_WIRED_ACCESSORY=5.
+    // v1.7.14 device proof: forceUse readback NONE + masterMute=null
+    // + restores=80/29s — setForceUse was refused/reset and the
+    // IAudioService master-mute path errored silently. v1.7.19 logs
+    // every layer's return code/error and adds layers ColorOS
+    // cannot ignore the same way: fake wired-headset device
+    // connection (telecom then offers ROUTE_WIRED_HEADSET, app
+    // picks it — earpiece gets nothing), setWiredHeadsetOn,
+    // Bluetooth SCO on, master-mute via AudioSystem/AudioManager/
+    // IAudioService, forceUse on BOTH communication usages.
+    private fun causeShort(e: Throwable): String {
+        val c = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
+        return "${c.javaClass.simpleName}:${c.message?.take(60)}"
+    }
+    private fun forceUse(usage: Int, config: Int?): Pair<Int, String> = try {
         val cls = Class.forName("android.media.AudioSystem")
         if (config == null)
-            cls.getMethod("getForceUse", Int::class.javaPrimitiveType)
-                .invoke(null, 0) as Int
-        else cls.getMethod("setForceUse", Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType).invoke(null, 0, config) as Int
-    } catch (e: Exception) { -99 }
+            (cls.getMethod("getForceUse", Int::class.javaPrimitiveType)
+                .invoke(null, usage) as Int) to "ok"
+        else {
+            val rc = cls.getMethod("setForceUse", Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType).invoke(null, usage, config) as Int
+            val back = cls.getMethod("getForceUse", Int::class.javaPrimitiveType)
+                .invoke(null, usage) as Int
+            back to "rc=$rc"
+        }
+    } catch (e: Throwable) { -99 to causeShort(e) }
     private fun forceUseName(v: Int) = when (v) {
         0 -> "NONE"; 1 -> "SPEAKER"; 2 -> "HEADPHONES"; 3 -> "BT_SCO"
         5 -> "WIRED_ACCESSORY"; -99 -> "unavailable"; else -> "force$v" }
-    private fun audioService(): Any? = try {
+    private fun audioService(): Pair<Any?, String> = try {
         val sm = Class.forName("android.os.ServiceManager")
         val binder = sm.getMethod("getService", String::class.java)
             .invoke(null, "audio") as? IBinder
-        if (binder == null) null else
+        if (binder == null) null to "binder=null" else
             Class.forName("android.media.IAudioService\$Stub")
                 .getMethod("asInterface", IBinder::class.java)
-                .invoke(null, binder)
-    } catch (e: Exception) { null }
-    private fun masterMute(mute: Boolean?): Boolean? {
-        val svc = audioService() ?: return null
+                .invoke(null, binder) to "ok"
+    } catch (e: Throwable) { null to causeShort(e) }
+    /** Master mute via every known surface; returns readback+detail. */
+    private fun masterMute(am: AudioManager, mute: Boolean?): Pair<Boolean?, String> {
+        val notes = mutableListOf<String>()
+        // 1) AudioSystem static hidden API.
+        try {
+            val cls = Class.forName("android.media.AudioSystem")
+            if (mute != null) {
+                val rc = cls.getMethod("setMasterMute", Boolean::class.javaPrimitiveType)
+                    .invoke(null, mute) as Int
+                notes += "asRc=$rc"
+            }
+            val v = cls.getMethod("isMasterMute").invoke(null) as Boolean
+            if (mute == null || v == mute) return v to notes.joinToString(",")
+            notes += "asRead=$v"
+        } catch (e: Throwable) { notes += "as=${causeShort(e)}" }
+        // 2) AudioManager hidden API.
+        try {
+            if (mute != null) {
+                try { AudioManager::class.java.getMethod("setMasterMute",
+                    Boolean::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                    .invoke(am, mute, 0); notes += "amSet=ok" }
+                catch (e: NoSuchMethodException) {
+                    AudioManager::class.java.getMethod("setMasterMute",
+                        Boolean::class.javaPrimitiveType).invoke(am, mute)
+                    notes += "amSet1=ok" }
+            }
+            val v = AudioManager::class.java.getMethod("isMasterMute")
+                .invoke(am) as Boolean
+            if (mute == null || v == mute) return v to notes.joinToString(",")
+            notes += "amRead=$v"
+        } catch (e: Throwable) { notes += "am=${causeShort(e)}" }
+        // 3) IAudioService binder.
+        val (svc, svcNote) = audioService()
+        if (svc == null) { notes += "svc=$svcNote"; return null to notes.joinToString(",") }
         return try {
-            if (mute == null)
-                svc.javaClass.getMethod("isMasterMute").invoke(svc) as Boolean
-            else {
-                // Signature varies by release; try known forms.
+            if (mute != null) {
                 val forms: List<Array<Any>> = listOf(
-                    arrayOf(mute, 0, "android"),
                     arrayOf(mute, 0, "android", 0),
+                    arrayOf(mute, 0, "android"),
                     arrayOf(mute, 0))
                 var done = false
                 for (args in forms) {
@@ -823,39 +874,108 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                             .invoke(svc, *args); done = true; break
                     } catch (e: NoSuchMethodException) { }
                 }
-                if (done) masterMute(null) else null
+                notes += "svcSet=$done"
             }
-        } catch (e: Exception) { null }
+            val v = svc.javaClass.getMethod("isMasterMute").invoke(svc) as Boolean
+            v to notes.joinToString(",")
+        } catch (e: Throwable) { notes += "svc=${causeShort(e)}"; null to notes.joinToString(",") }
+    }
+    /** Fake wired headset: AudioSystem.setDeviceConnectionState
+     *  (DEVICE_OUT_WIRED_HEADSET=0x4, AVAILABLE=1). Telecom then
+     *  offers ROUTE_WIRED_HEADSET; app layer picks it. Readback:
+     *  AudioManager.getDevices outputs contains TYPE_WIRED_HEADSET(3)
+     *  or TYPE_WIRED_HEADPHONES(4) that was not there before. */
+    private fun wiredDevicePresent(am: AudioManager): Boolean = try {
+        am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type == 3 || it.type == 4 }
+    } catch (e: Throwable) { false }
+    private fun fakeWired(am: AudioManager, connect: Boolean): Pair<Boolean, String> {
+        val before = wiredDevicePresent(am)
+        if (!connect && !fakeWiredSetByUs) return before to "fakeWired=not-ours present=$before"
+        var note = ""
+        try {
+            val cls = Class.forName("android.media.AudioSystem")
+            val state = if (connect) 1 else 0
+            // Android 11: (int device, int state, String address, String name)
+            // newer: + int encodedFormats. Try both.
+            var rc: Int? = null
+            try {
+                rc = cls.getMethod("setDeviceConnectionState",
+                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    String::class.java, String::class.java)
+                    .invoke(null, 0x4, state, "", "SimRelaySilent") as Int
+            } catch (e: NoSuchMethodException) {
+                rc = cls.getMethod("setDeviceConnectionState",
+                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    String::class.java, String::class.java, Int::class.javaPrimitiveType)
+                    .invoke(null, 0x4, state, "", "SimRelaySilent", 0) as Int
+            }
+            note = "devConnRc=$rc"
+            if (connect && rc == 0) fakeWiredSetByUs = true
+            if (!connect) fakeWiredSetByUs = false
+        } catch (e: Throwable) { note = "devConn=${causeShort(e)}" }
+        // setWiredHeadsetOn hidden AudioManager API as second leg.
+        try {
+            AudioManager::class.java.getMethod("setWiredHeadsetOn",
+                Boolean::class.javaPrimitiveType).invoke(am, connect)
+            if (connect) wiredOnSetByUs = true else wiredOnSetByUs = false
+            note += ",wiredOn=ok"
+        } catch (e: Throwable) { note += ",wiredOn=${causeShort(e)}" }
+        val after = wiredDevicePresent(am)
+        return (if (connect) after else !after) to "$note fakeWiredPresent=$after"
     }
     /** Apply every silence layer; returns readback detail. */
     private fun applyShellSilence(am: AudioManager): String {
         if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
         am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
-        // Silent route first (preserves telephony-TX uplink);
-        // master mute only if forceUse does not stick, since it
-        // may also mute the injected uplink track.
-        var fu = forceUse(null)
+        val notes = mutableListOf<String>()
+        // Layer 1: fake wired headset device (telecom wired route).
+        val (fakeOk, fakeNote) = fakeWired(am, true); notes += fakeNote
+        // Layer 2: forceUse both communication usages, with rc.
+        var fu = forceUse(0, null).first
+        var fuForced = forceUse(8, null).first
         if (fu != 5 && fu != 3 && fu != 2) {
-            forceUse(5); fu = forceUse(null)
-            if (fu != 5) { forceUse(3); fu = forceUse(null) }
-            if (fu == 5 || fu == 3) forceUseSetByUs = true
+            val (back, rc) = forceUse(0, 5); fu = back; notes += "fu0:$rc"
+            if (fu != 5) { val (b2, rc2) = forceUse(0, 3); fu = b2; notes += "fu0bt:$rc2" }
         }
-        var mm = masterMute(null)
-        if (fu != 5 && fu != 3 && fu != 2 && mm != true) {
-            mm = masterMute(true)
+        if (fuForced != 5 && fuForced != 3 && fuForced != 2) {
+            val (back, rc) = forceUse(8, 5); fuForced = back; notes += "fu8:$rc"
+            if (fuForced != 5) { val (b2, rc2) = forceUse(8, 3); fuForced = b2; notes += "fu8bt:$rc2" }
+        }
+        if (fu == 5 || fu == 3 || fu == 2 || fuForced == 5 || fuForced == 3 || fuForced == 2)
+            forceUseSetByUs = true
+        val routeSilent = fu == 5 || fu == 3 || fu == 2 ||
+            fuForced == 5 || fuForced == 3 || fuForced == 2
+        // Layer 3: Bluetooth SCO on (routes comm audio to absent BT).
+        var sco = false
+        try {
+            if (!am.isBluetoothScoOn) { am.startBluetoothSco(); am.isBluetoothScoOn = true; scoSetByUs = true }
+            sco = am.isBluetoothScoOn; notes += "sco=$sco"
+        } catch (e: Throwable) { notes += "sco=${causeShort(e)}" }
+        // Layer 4: master mute only if no route layer stuck (it may
+        // also mute injected uplink). All surfaces, errors logged.
+        var mm: Boolean? = null
+        if (!routeSilent && !fakeOk) {
+            val (v, note) = masterMute(am, true); mm = v; notes += "mm:$note"
             if (mm == true) masterMuteSetByUs = true
+        } else {
+            val (v, note) = masterMute(am, null); mm = v; notes += "mmRead:$note"
         }
         if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
         am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
         val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
         val min = minVoiceVol(am)
+        // shellSilent here = a route/mute layer read back true.
+        // Fake-wired alone is NOT proof until telecom route is
+        // WIRED_HEADSET — app layer confirms that (telecomSilent).
         shellSilent = vol <= min && !am.isSpeakerphoneOn &&
-            (fu == 5 || fu == 3 || fu == 2 || mm == true)
+            (routeSilent || mm == true)
+        silenceLayers = notes.joinToString(" ")
         return "shellSilent=$shellSilent silent-route voiceVol=$vol/" +
             "${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} minVol=$min " +
             "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} " +
             "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute} " +
-            "forceUse=${forceUseName(fu)} masterMute=$mm " +
+            "forceUse=${forceUseName(fu)} forceUseForced=${forceUseName(fuForced)} " +
+            "masterMute=$mm fakeWired=$fakeOk sco=$sco layers[$silenceLayers] " +
             "silenceRestores=$silenceRestores silenceForces=$silenceForceCount"
     }
     @Synchronized override fun setGatewaySilent(silent: Boolean): String {
@@ -875,8 +995,10 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 shellSilenceDetail = applyShellSilence(am)
             } else {
                 silenceWanted = false
-                if (forceUseSetByUs) { forceUse(0); forceUseSetByUs = false }
-                if (masterMuteSetByUs) { masterMute(false); masterMuteSetByUs = false }
+                if (forceUseSetByUs) { forceUse(0, 0); forceUse(8, 0); forceUseSetByUs = false }
+                if (masterMuteSetByUs) { masterMute(am, false); masterMuteSetByUs = false }
+                fakeWired(am, false)
+                if (scoSetByUs) { try { am.isBluetoothScoOn = false; am.stopBluetoothSco() } catch (e: Throwable) { }; scoSetByUs = false }
                 if (shellSavedVoiceVol >= 0)
                     am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, shellSavedVoiceVol, 0)
                 if (am.isMicrophoneMute) am.isMicrophoneMute = false
@@ -885,7 +1007,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 silenceRestores = 0; silenceForceCount = 0
                 shellSilenceDetail = "shellSilent=false restored voiceVol=" +
                     "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)} " +
-                    "forceUse=${forceUseName(forceUse(null))} masterMute=${masterMute(null)} " +
+                    "forceUse=${forceUseName(forceUse(0, null).first)} masterMute=${masterMute(am, null).first} fakeWiredPresent=${wiredDevicePresent(am)} " +
                     "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute}"
             }
         } catch (e: Exception) {
@@ -911,9 +1033,15 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     val am = shellAudio()
                     if (am != null) {
                         val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                        val fu = forceUse(null)
+                        val fu = forceUse(0, null).first
+                        val fuF = forceUse(8, null).first
+                        // Fake wired present = telecom silent route
+                        // leg is up (app picks WIRED_HEADSET); do
+                        // not re-apply layers every 300ms then.
                         val routeSilent = fu == 5 || fu == 3 || fu == 2 ||
-                            masterMute(null) == true
+                            fuF == 5 || fuF == 3 || fuF == 2 ||
+                            wiredDevicePresent(am) ||
+                            masterMute(am, null).first == true
                         if (vol > minVoiceVol(am) || !routeSilent || am.isSpeakerphoneOn) {
                             silenceRestores++
                             shellSilenceDetail = applyShellSilence(am)
@@ -924,7 +1052,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                             shellSilenceDetail = "shellSilent=true silent-route voiceVol=$vol/" +
                                 "${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} minVol=${minVoiceVol(am)} " +
                                 "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute} " +
-                                "forceUse=${forceUseName(fu)} masterMute=${masterMute(null)} " +
+                                "forceUse=${forceUseName(fu)} forceUseForced=${forceUseName(fuF)} masterMute=${masterMute(am, null).first} fakeWiredPresent=${wiredDevicePresent(am)} layers[$silenceLayers] " +
                                 "silenceRestores=$silenceRestores silenceForces=$silenceForceCount"
                         }
                         silenceForceCount++
@@ -1138,7 +1266,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName(BuildConfig.APPLICATION_ID, ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(16)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(17)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

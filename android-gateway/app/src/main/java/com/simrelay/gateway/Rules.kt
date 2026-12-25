@@ -149,9 +149,10 @@ object Rules {
      *  this phone (setStreamVolume(0) clamps to min) and Android
      *  ignores stream-mute for the voice-call stream, so vol=0 +
      *  streamMute can NEVER pass there. Proof is now: volume at
-     *  device minimum + speakerphone off + shell silent-route
-     *  (AudioSystem forceUse to an unplugged wired/BT device, or
-     *  IAudioService master mute) read back applied. */
+     *  device minimum + speakerphone off + a silent route read
+     *  back applied: telecom WIRED_HEADSET/BLUETOOTH route (fake
+     *  wired device, v1.7.19 — forceUse/masterMute alone failed
+     *  on device v1.7.14) or shell forceUse/master-mute. */
     fun gatewaySilentProof(voiceVol: Int, minVoiceVol: Int,
                            speakerphone: Boolean, shellSilent: Boolean): Boolean =
         voiceVol <= minVoiceVol && !speakerphone && shellSilent
