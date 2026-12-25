@@ -648,7 +648,7 @@ class GatewayService : Service() {
         val ownerSessions = allSessions().filter { it.authed && it.deviceId == owner }
         val sess = ownerSessions.firstOrNull { it.transport == "local" } ?: ownerSessions.firstOrNull()
         if (sess == null) { audioPathName = "none"; nonOwnerDownlinkSkipped++; return }
-        audioPathName = if (sess.transport == "local") "local" else "internet-relay"
+        audioPathName = when (sess.transport) { "local" -> "local"; else -> "internet-relay" }
         audioFramesSent++
         synchronized(sess.sendLock) {
             try {

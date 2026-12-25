@@ -514,9 +514,9 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     @Volatile private var uplinkRoute = "none"
     @Volatile private var uplinkPlayed = 0L
     @Volatile private var uplinkErrors = 0L
-    // 20 frames = 400ms jitter buffer (was 8: drops under Wi-Fi
-    // jitter chopped the far side's hearing of the XS mic).
-    private val uplinkQueue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(20)
+    // 10 frames = 200ms jitter buffer (20=400ms added delay;
+    // user: voice lots delayed).
+    private val uplinkQueue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(10)
     // XS mic was "a lot difficult to hear" (v1.7.10): lift it here,
     // envelope AGC capped 6x with soft limiting, reset per call.
     private val uplinkAgc = PcmAgc(target = 14000.0, maxGain = 6.0)
@@ -554,7 +554,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(16000)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(maxOf(minBuf, 12800))
+                .setBufferSizeInBytes(maxOf(minBuf, 6400))
                 .setTransferMode(AudioTrack.MODE_STREAM).build()
         } catch (e: Exception) {
             uplinkRoute = "none track-create-failed ${cause(e)}"; diag("Uplink inject: $uplinkRoute"); return false
