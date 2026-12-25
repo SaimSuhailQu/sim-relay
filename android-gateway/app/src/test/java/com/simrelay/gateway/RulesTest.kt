@@ -162,6 +162,18 @@ class RulesTest {
         assertTrue(PcmAgc.softLimit(-100000.0) > -32768)
         assertEquals(1000, PcmAgc.softLimit(1000.0))
     }
+    @Test fun agcNeverAttenuatesOrMutes() {
+        // v1.7.12 regression guard: user heard nothing after v1.7.11;
+        // AGC must never be the mute — gain stays >=1 and quiet/loud
+        // frames come out at least as loud as they went in.
+        for (peak in listOf(50, 300, 1500, 9213, 20000)) {
+            val agc = PcmAgc(target = 11000.0, maxGain = 3.0)
+            var out = frameOf(peak)
+            repeat(100) { out = agc.process(frameOf(peak)) }
+            assertTrue("peak=$peak gain=${agc.gain}", agc.gain >= 1.0)
+            assertTrue("peak=$peak out=${peakOf(out)}", peakOf(out) >= peak)
+        }
+    }
     @Test fun scheduledDue() {
         assertTrue(Rules.dueScheduled(100, 100, sent = false))
         assertFalse(Rules.dueScheduled(101, 100, sent = false))

@@ -536,7 +536,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.11")) } catch (e: Exception) { }
+                    "gwVersion" to "1.7.12")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -632,6 +632,7 @@ class GatewayService : Service() {
     @Volatile private var audioFramesRecv = 0L
     @Volatile private var nonOwnerDownlinkSkipped = 0L
     @Volatile private var nonOwnerUplinkDropped = 0L
+    @Volatile private var audioPathName = "none" // single session downlink sent on
     private fun broadcastAudio(frame: ByteArray) {
         // Privacy: downlink ONLY to the call-owning device, encrypted
         // with that device's session key. No owner = sent to nobody
@@ -641,23 +642,23 @@ class GatewayService : Service() {
             if (++nonOwnerDownlinkSkipped == 1L) diag("Privacy: downlink frame with no call owner — sent to nobody")
             return
         }
+        // ONE session only (v1.7.12): local preferred over internet
+        // relay. Same frame on both paths duplicates voice on XS
+        // (broken/delayed, then backlog-cap silence in v1.6.25).
+        val ownerSessions = allSessions().filter { it.authed && it.deviceId == owner }
+        val sess = ownerSessions.firstOrNull { it.transport == "local" } ?: ownerSessions.firstOrNull()
+        if (sess == null) { audioPathName = "none"; nonOwnerDownlinkSkipped++; return }
+        audioPathName = if (sess.transport == "local") "local" else "internet-relay"
         audioFramesSent++
-        for (sess in allSessions()) {
-            if (!sess.authed) continue
-            if (sess.deviceId != owner) { nonOwnerDownlinkSkipped++; continue }
-            synchronized(sess.sendLock) {
-                try {
-                    val env = sess.encryptAudio(frame)
-                    if (sess.transport == "local") {
-                        sessionsByConn.entries.firstOrNull { it.value === sess }
-                            ?.key?.send(env)
-                    } else if (relayAuthed) {
-                        relayClient?.send(env)
-                    } else {
-                        // No live path; frame dropped, reconnect resumes.
-                    }
-                } catch (e: Exception) { }
-            }
+        synchronized(sess.sendLock) {
+            try {
+                val env = sess.encryptAudio(frame)
+                if (sess.transport == "local") {
+                    sessionsByConn.entries.firstOrNull { it.value === sess }?.key?.send(env)
+                } else if (relayAuthed) {
+                    relayClient?.send(env)
+                }
+            } catch (e: Exception) { }
         }
     }
     /** Rotate pairing code+secret: every session dies, clients must
@@ -725,6 +726,7 @@ class GatewayService : Service() {
         if (mode == "shizuku")
             leg(ShizukuCapture.ready(), "shizuku", ShizukuCapture.status(),
                 "start Shizuku via wireless debugging and grant permission, then Capture Test")
+        leg(true, "audio-path", "downlink sent on ONE session only: $audioPathName sent=$audioFramesSent (local preferred; duplicate local+relay = broken voice; AGC gain>=1 never attenuates)")
         leg(isDefaultDialer(), "default-dialer", "defaultDialer=${isDefaultDialer()}",
             "set SIM Relay as default phone app — Android silently refuses answer/end/route otherwise")
         leg(hasPerm(Manifest.permission.RECORD_AUDIO), "mic-permission",
@@ -735,7 +737,7 @@ class GatewayService : Service() {
             "--- NO CULPRIT in gateway legs --- if XS still silent, culprit is XS playback/session leg: run Doctor on XS"
         else "--- CULPRITS FOUND (${culprits.size}) ---\n" +
             culprits.mapIndexed { i, c -> "${i + 1}. $c" }.joinToString("\n")
-        return "=== DOCTOR VERDICT (Android gateway v1.7.11) ===\n" +
+        return "=== DOCTOR VERDICT (Android gateway v1.7.12) ===\n" +
             lines.joinToString("\n") + "\n" + verdict
     }
     /** Diagnostics export text (no pairing code/secret inside). */
@@ -745,7 +747,7 @@ class GatewayService : Service() {
         // capture lines out before the user shared the log, so a
         // capture=0 report arrived with no capture evidence at all.
         val log = synchronized(diagLog) { diagLog.take(300) }
-        return "SIM Relay gateway diagnostics v1.7.11\n" +
+        return "SIM Relay gateway diagnostics v1.7.12\n" +
             doctorReport() + "\n\n" +
             callControlSummary() +
             "\n\nDiagnostics (newest first, ${log.size} lines):\n" +
@@ -755,7 +757,7 @@ class GatewayService : Service() {
     }
     fun broadcastStatus() = broadcast(msg("status", "sim" to simInfo(), "relay" to relayAuthed,
         "audioSource" to (audio?.captureSourceUsed ?: "none"), "audioMode" to Prefs.audioMode(this),
-        "audioSent" to audioFramesSent, "audioRecv" to audioFramesRecv,
+        "audioSent" to audioFramesSent, "audioPath" to audioPathName, "audioRecv" to audioFramesRecv,
         "audioPeak" to (audio?.lastPeak ?: 0), "audioSilent" to (audio?.silentFrames ?: 0),
         "audioCaptured" to (audio?.framesCaptured ?: 0), "audioPlayed" to (audio?.framesPlayed ?: 0),
         "audioDroppedUplink" to (audio?.droppedUplink ?: 0), "audioCaptureGaps" to (audio?.captureGaps ?: 0),
@@ -774,7 +776,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.11",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.12",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -975,7 +977,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.11"))
+                    "gwVersion" to "1.7.12"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -1071,7 +1073,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.11"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.12"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }
