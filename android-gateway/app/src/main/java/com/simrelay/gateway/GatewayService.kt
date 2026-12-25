@@ -611,31 +611,23 @@ class GatewayService : Service() {
     @Volatile private var nonOwnerDownlinkSkipped = 0L
     @Volatile private var nonOwnerUplinkDropped = 0L
     private fun broadcastAudio(frame: ByteArray) {
-        // Privacy: downlink ONLY to the call-owning device, encrypted
-        // with that device's session key. No owner = sent to nobody
-        // (previously owner==null broadcast to every client).
         val owner = callOwnerId
         if (owner == null) {
             if (++nonOwnerDownlinkSkipped == 1L) diag("Privacy: downlink frame with no call owner — sent to nobody")
             return
         }
+        // ONE session only: local preferred over internet relay;
+        // duplicate local+relay audio = broken/delayed voice on XS.
+        val ownerSessions = allSessions().filter { it.authed && it.deviceId == owner }
+        val sess = ownerSessions.firstOrNull { it.transport == "local" } ?: ownerSessions.firstOrNull() ?: return
         audioFramesSent++
-        for (sess in allSessions()) {
-            if (!sess.authed) continue
-            if (sess.deviceId != owner) { nonOwnerDownlinkSkipped++; continue }
-            synchronized(sess.sendLock) {
-                try {
-                    val env = sess.encryptAudio(frame)
-                    if (sess.transport == "local") {
-                        sessionsByConn.entries.firstOrNull { it.value === sess }
-                            ?.key?.send(env)
-                    } else if (relayAuthed) {
-                        relayClient?.send(env)
-                    } else {
-                        // No live path; frame dropped, reconnect resumes.
-                    }
-                } catch (e: Exception) { }
-            }
+        synchronized(sess.sendLock) {
+            try {
+                val env = sess.encryptAudio(frame)
+                if (sess.transport == "local") {
+                    sessionsByConn.entries.firstOrNull { it.value === sess }?.key?.send(env)
+                } else if (relayAuthed) relayClient?.send(env)
+            } catch (e: Exception) { }
         }
     }
     /** Rotate pairing code+secret: every session dies, clients must

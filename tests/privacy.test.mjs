@@ -13,7 +13,14 @@ let fails = 0;
 const check = (name, ok) => { console.log((ok ? 'ok' : 'FAIL') + ' ' + name); if (!ok) fails++; };
 
 check('downlink: no owner = sent to nobody', gw.includes('if (owner == null)') && gw.includes('sent to nobody'));
-check('downlink: non-owner skipped', gw.includes('if (sess.deviceId != owner)'));
+check('downlink: owner sessions only, ONE session (local preferred)',
+  gw.includes('filter { it.authed && it.deviceId == owner }') &&
+  gw.includes('firstOrNull { it.transport == "local" }'));
+const appDelegate = read('ios-client/ios-overlay/AppDelegate.swift');
+check('XS playback: play-on-arrival, no prime/stop mute (v1.6.25 regression)',
+  appDelegate.includes('if !player.isPlaying { player.play() }') &&
+  !appDelegate.includes('scheduledFrames >= 3840') &&
+  !appDelegate.includes('player.stop() // re-prime'));
 check('uplink: owner only (both transports)',
   (gw.match(/callOwnerId != null && sess\.deviceId == callOwnerId/g) || []).length >= 2);
 check('uplink: no owner==null broadcast gate left', !gw.includes('callOwnerId == null || sess.deviceId == callOwnerId'));

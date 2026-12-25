@@ -36,7 +36,10 @@ import LocalAuthentication
   private var effectiveSpeaker: Bool { testSpeaker || speakerRoute }
   private var scheduledFrames = 0 // playback backlog, for jitter control
   private var droppedFrames = 0 // jitter-cap drops (quality counter)
-  private var underruns = 0 // jitter buffer starved -> re-prime count
+  private var underruns = 0 // playback backlog drained to 0 (evidence only)
+  private var playGeneration = 0 // stale completion callbacks must not drain new backlog
+  private var lastPlayedCallbackAt = Date.distantPast
+  private var playedFrames = 0
   // Mic envelope AGC (v1.6.25): XS mic was "a lot difficult to hear"
   // at far side. Envelope (not per-frame peak) so gain does not pump;
   // fast down, slow up, cap 4x, soft limit. Android uplink AGC is
@@ -214,7 +217,7 @@ import LocalAuthentication
     let session = AVAudioSession.sharedInstance()
     let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
     let input = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
-    return "route=[\(route)] input=[\(input)] engine=\(engine.isRunning) callAudio=\(callAudioActive) micFrames=\(micFrames) micRaw=\(micRawFrames) tap=\(micTapInstalled) micPerm=\(session.recordPermission.rawValue) category=\(session.category.rawValue) mode=\(session.mode.rawValue) speakerPref=\(speakerRoute) testSpeaker=\(testSpeaker) dropped=\(droppedFrames) micErr=\(micLastError)"
+    return "route=[\(route)] input=[\(input)] engine=\(engine.isRunning) callAudio=\(callAudioActive) micFrames=\(micFrames) micRaw=\(micRawFrames) tap=\(micTapInstalled) micPerm=\(session.recordPermission.rawValue) category=\(session.category.rawValue) mode=\(session.mode.rawValue) speakerPref=\(speakerRoute) testSpeaker=\(testSpeaker) dropped=\(droppedFrames) scheduled=\(scheduledFrames) played=\(playedFrames) underruns=\(underruns) playerPlaying=\(player.isPlaying) micGain=\(String(format: "%.1f", micGain)) micErr=\(micLastError)"
   }
   private func keepaliveStatus() -> String {
     let running = keepaliveEngine?.isRunning ?? false
@@ -256,8 +259,8 @@ import LocalAuthentication
         return "session failed OSStatus=\(first.code) retry=\((error as NSError).code) \(error.localizedDescription)"
       }
     }
-    if engine.isRunning && !force && micTapInstalled && micRawFrames > 0 { return "already running micFrames=\(micFrames) micRaw=\(micRawFrames)" }
-    if engine.isRunning && !force && micTapInstalled && Date().timeIntervalSince(micStartedAt) < 2 { return "already running (mic starting) micRaw=\(micRawFrames)" }
+    if engine.isRunning && !force && micTapInstalled && micRawFrames > 0 { player.play(); return "already running micFrames=\(micFrames) micRaw=\(micRawFrames)" }
+    if engine.isRunning && !force && micTapInstalled && Date().timeIntervalSince(micStartedAt) < 2 { player.play(); return "already running (mic starting) micRaw=\(micRawFrames)" }
     // Engine running >2s with zero tap callbacks = dead mic (micFrames=0
     // device proof): fall through and rebuild instead of trusting tap flag.
     // v1.6.19: engine running but tap removed (keepalive/interruption)
@@ -265,9 +268,9 @@ import LocalAuthentication
     if engine.isRunning {
       // Rebuild at telecom ACTIVE (v1.6.3): drop ringing-era tap/route.
       engine.inputNode.removeTap(onBus: 0); micTapInstalled = false; player.stop(); engine.stop()
-      scheduledFrames = 0
+      scheduledFrames = 0; playGeneration += 1
     }
-    engine = AVAudioEngine(); player = AVAudioPlayerNode(); scheduledFrames = 0
+    engine = AVAudioEngine(); player = AVAudioPlayerNode(); scheduledFrames = 0; playGeneration += 1
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: graphFormat)
     player.volume = 1.0; engine.mainMixerNode.outputVolume = 1.0
@@ -278,7 +281,7 @@ import LocalAuthentication
       return "mic format unavailable (rate=\(inFormat.sampleRate) ch=\(inFormat.channelCount))"
     }
     input.removeTap(onBus: 0); micTapInstalled = false; micFrames = 0; micRawFrames = 0; micLastError = ""
-    micGain = 1.0; micEnvelope = 0.0; underruns = 0
+    micGain = 1.0; micEnvelope = 0.0; underruns = 0; playedFrames = 0; lastPlayedCallbackAt = Date()
     if session.recordPermission == .undetermined { session.requestRecordPermission { _ in } }
     // format:nil = hardware tap format. The pre-start inFormat can change
     // after route/session activation; converting buffers whose format no
@@ -339,9 +342,9 @@ import LocalAuthentication
     // (device diag route=[Speaker]) despite override .none before start.
     // Re-assert after engine start; .none = receiver/earpiece.
     try? session.overrideOutputAudioPort(effectiveSpeaker ? .speaker : .none)
-    // Do NOT player.play() here (v1.6.25 broken-voice fix): starting
-    // playback empty meant every frame played on arrival and any
-    // network gap starved the player. play() primes 240ms first.
+    // Player playing from the start (proven audible path; v1.6.25
+    // prime-then-play regressed to silence, see play()).
+    player.play()
     let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
     return "running in=\(Int(inFormat.sampleRate))Hz route=[\(route)] micPerm=\(session.recordPermission.rawValue) tap=\(micTapInstalled) category=\(session.category.rawValue) mode=\(session.mode.rawValue) dropped=\(droppedFrames) underruns=\(underruns) micGain=\(String(format: "%.1f", micGain))"
   }
@@ -395,7 +398,7 @@ import LocalAuthentication
   private func stopAudio() {
     callAudioActive = false
     engine.inputNode.removeTap(onBus: 0); micTapInstalled = false; player.stop(); engine.stop()
-    scheduledFrames = 0
+    scheduledFrames = 0; playGeneration += 1
     // Hand the session back to keepalive instead of deactivating it:
     // setActive(false) here used to kill background survival after
     // every call, so the next incoming call never arrived.
@@ -573,27 +576,36 @@ import LocalAuthentication
         try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
       }
     }
-    // Jitter buffer v1.6.25 (broken voice on v1.7.10 call): the old
-    // prime never engaged because startAudio called player.play()
-    // on an empty player, so frames played on arrival and every
-    // Wi-Fi gap was audible. Now: prime 240ms before (re)starting,
-    // cap backlog 500ms (drop new beyond, PlayerNode cannot drop
-    // oldest), and on underrun STOP the player so the next frames
-    // re-prime instead of trickling. Completion type .dataPlayedBack
-    // so scheduledFrames means real unplayed backlog.
-    if scheduledFrames > 8000 { droppedFrames += 1; return peak }
+    // Play-on-arrival v1.6.26 (regression fix): v1.6.25 primed 240ms
+    // and STOPPED the player on underrun. Device result: Android and
+    // iPhone-7 configs both went silent on XS, internet relay first
+    // broken/delayed then silent. Downlink frames can arrive slower
+    // than realtime / in bursts, so prime+stop = mostly silence, and
+    // stop() discarding buffers can strand scheduledFrames at the cap
+    // dropping every later frame. Restore the proven v1.6.24 audible
+    // path: player already playing, each frame plays on arrival.
+    // Backlog accounting is generation-guarded and self-heals: if no
+    // completion callback for >1s while backlog is high, reset the
+    // counter instead of dropping voice forever.
+    if scheduledFrames > 12000 {
+      if Date().timeIntervalSince(lastPlayedCallbackAt) > 1 {
+        scheduledFrames = 0; playGeneration += 1; lastPlayedCallbackAt = Date()
+      } else { droppedFrames += 1; return peak }
+    }
     scheduledFrames += Int(frames)
+    let gen = playGeneration
     player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
       DispatchQueue.main.async {
-        guard let self = self else { return }
+        guard let self = self, gen == self.playGeneration else { return }
+        self.lastPlayedCallbackAt = Date()
+        self.playedFrames += Int(frames)
         self.scheduledFrames = max(0, self.scheduledFrames - Int(frames))
-        if self.scheduledFrames == 0 && self.callAudioActive && self.player.isPlaying {
-          self.underruns += 1
-          self.player.stop() // re-prime on next frames
-        }
+        if self.scheduledFrames == 0 && self.callAudioActive { self.underruns += 1 }
+        // Never player.stop() here: an empty playing node plays the
+        // next scheduled frame immediately on arrival.
       }
     }
-    if !player.isPlaying && scheduledFrames >= 3840 { player.play() }
+    if !player.isPlaying { player.play() }
     return peak
   }
 

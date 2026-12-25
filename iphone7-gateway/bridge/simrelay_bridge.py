@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.17"
+GW_VERSION = "0.3.18"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -704,6 +704,7 @@ class Bridge:
         self.audio_started = False
         self.audio_down = 0
         self.audio_up = 0
+        self.audio_path_name = "none"  # single session audio actually sent on
         self.hangup_pending_until = 0
         self.hangup_generation = 0
         self.dial_started_at = 0
@@ -960,6 +961,7 @@ class Bridge:
         leg(not in_call or self.audio_down > 0, "capture-frames",
             "downForwarded=%d" % self.audio_down,
             "no downlink frames from mediaserverd hook - run Doctor in gateway app (unit peaks/gate)")
+        leg(True, "audio-path", "downlink sent on ONE session only: %s (local preferred over internet relay; duplicate local+relay audio = broken/delayed voice)" % self.audio_path_name)
         leg(not in_call or self.audio_up > 0, "uplink",
             "upReceived=%d" % self.audio_up,
             "XS mic frames not reaching bridge - XS session/owner leg")
@@ -1369,6 +1371,17 @@ class Bridge:
                 self.audio.drop(sock)
                 time.sleep(0.5)
 
+    def audio_session_for(self, owner):
+        """ONE session for owner audio: local preferred, else relay.
+        Sending the same frame on both paths duplicates voice on XS
+        (broken/delayed, then backlog-cap silence)."""
+        with self.lock:
+            local = [x for x in self.local_sessions.values() if x.authed and x.device_id == owner]
+            relay = [x for x in self.sessions.values() if x.via_relay and x.authed and x.device_id == owner]
+        if local: return local[-1], "local"
+        if relay: return relay[-1], "internet-relay"
+        return None, "none"
+
     def on_downlink(self, frame):
         with self.lock:
             owner = self.call.get("ownerId")
@@ -1387,14 +1400,17 @@ class Bridge:
                 time.time() - self.dial_started_at if self.dial_started_at else -1, len(frame)))
         self.audio_down += 1
         if self.audio_down % 250 == 0:
-            import struct as _st; _s=_st.unpack("<%dh"%(len(frame)//2),frame); log("audio downlink forwarded=%d uplink=%d peak=%d owner=%s" % (self.audio_down, self.audio_up, max((abs(x) for x in _s),default=0), owner))
-        for sess in self.all_authed():
-            if sess.device_id != owner:
-                continue
-            try:
-                self._wire_send(sess, binary=sess.encrypt_audio(frame))
-            except Exception as e:
-                log("audio send failed: %s" % e)
+            import struct as _st; _s=_st.unpack("<%dh"%(len(frame)//2),frame); log("audio downlink forwarded=%d uplink=%d peak=%d owner=%s path=%s" % (self.audio_down, self.audio_up, max((abs(x) for x in _s),default=0), owner, self.audio_path_name))
+        sess, path = self.audio_session_for(owner)
+        self.audio_path_name = path
+        if sess is None:
+            if self.audio_down % 250 == 1:
+                log("downlink owner %s has no authed session - frame dropped" % owner)
+            return
+        try:
+            self._wire_send(sess, binary=sess.encrypt_audio(frame))
+        except Exception as e:
+            log("audio send failed: %s" % e)
 
     # -- local WebSocket server (port 8765) --------------------------------
     def local_loop(self):
