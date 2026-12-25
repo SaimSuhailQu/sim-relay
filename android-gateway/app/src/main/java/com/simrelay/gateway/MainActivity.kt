@@ -13,6 +13,8 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.graphics.drawable.StateListDrawable
 import android.widget.*
 import android.graphics.drawable.GradientDrawable
 import kotlin.math.sin
@@ -45,6 +47,7 @@ class MainActivity : Activity() {
     private var lastRevokeSig = ""
     private var lastHealthSig = ""
     private lateinit var doctorView: TextView
+    private var digitRoot: View? = null
     private val pollHandler = Handler(Looper.getMainLooper())
     private val pollRunnable = object : Runnable { override fun run() {
         if (!isFinishing) { try { refreshCall() } catch (e: Exception) { }
@@ -66,7 +69,7 @@ class MainActivity : Activity() {
             intArrayOf(Color.argb(107, 0x17, 0x17, 0x1A), Color.argb(107, 0x10, 0x10, 0x12))).apply {
             cornerRadius = 48f; setStroke(2, Color.argb(20, 255, 255, 255)) }
         fun waves(): String {
-            val chars = " .:-=+*#%@"; val cols = 48; val rows = 60
+            val chars = " .:-=+*#%@"; val cols = if (BuildConfig.DIGIT) 24 else 48; val rows = if (BuildConfig.DIGIT) 40 else 60
             val sb = StringBuilder()
             for (r in 0 until rows) {
                 for (c in 0 until cols) {
@@ -78,10 +81,20 @@ class MainActivity : Activity() {
             }
             return sb.toString()
         }
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 64, 48, 300) } // bottom clearance: last row never hides behind floating pill
+        val digit = BuildConfig.DIGIT
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        // Digit (~240x320 keypad): tiny padding, stacked full-width rows,
+        // large text, D-pad focus (applyDigitLayout below). Oppo unchanged.
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
+            if (digit) setPadding(dp(8), dp(10), dp(8), dp(84))
+            else setPadding(48, 64, 48, 300) } // bottom clearance: last row never hides behind floating pill
+        if (digit) digitRoot = root
         fun tv(t: String, size: Float, color: String = "#F5F5F4") = TextView(this).apply {
-            text = t; textSize = size; setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER }
-        root.addView(tv("SIM Relay Gateway", 26f))
+            text = t; textSize = if (digit) DigitUi.textSize(size) else size
+            setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER
+            if (digit) { setLineSpacing(0f, 1.15f); includeFontPadding = true } }
+        root.addView(tv(if (digit) "SIM Relay Digit" else "SIM Relay Gateway", 26f))
         root.addView(tv("v" + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }) + " · encrypted · this phone holds the SIM", 13f, "#8E8E93"))
         root.addView(tv("1 · Check everything is ready", 18f, "#3CDC78"))
         healthView = tv("Checking…", 14f, "#F5F5F4").apply { gravity = Gravity.START }
@@ -96,7 +109,8 @@ class MainActivity : Activity() {
         qrView = ImageView(this).apply {
             contentDescription = "Pairing QR code — scan with the iPhone or web client" }
         refreshQr()
-        root.addView(qrView, LinearLayout.LayoutParams(560, 560).apply { gravity = Gravity.CENTER })
+        val qrPx = if (digit) DigitUi.qrSizePx(resources.displayMetrics.widthPixels, dp(16)) else 560
+        root.addView(qrView, LinearLayout.LayoutParams(qrPx, qrPx).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
         root.addView(tv("3 · Call controls on this phone", 18f, "#3CDC78"))
         callView = tv("Checking…", 14f, "#8E8E93"); root.addView(callView)
@@ -371,7 +385,10 @@ class MainActivity : Activity() {
             textSize = 9f; setLineSpacing(0f, 1.15f)
             setTextColor(Color.argb(46, 0xA0, 0xA0, 0xAF)) },
             FrameLayout.LayoutParams(-1, -1))
-        scrollView = ScrollView(this).apply { addView(root) }
+        scrollView = ScrollView(this).apply { addView(root)
+            if (digit) { isFocusable = false; isFocusableInTouchMode = false
+                isVerticalScrollBarEnabled = true; isSmoothScrollingEnabled = true } }
+        if (digit) applyDigitLayout(root)
         frame.addView(scrollView)
         // Floating status pill, SSmart POS style: capsule, translucent
         // graphite (floatingAlpha 0.50), hairline border, always
@@ -380,9 +397,10 @@ class MainActivity : Activity() {
         // the waves show through. Tap scrolls to status/call section;
         // it never answers/ends a call (control lock stays intact).
         pillView = TextView(this).apply {
-            text = "● Gateway starting…"; textSize = 14f
+            text = "● Gateway starting…"; textSize = if (digit) 14f else 14f
             setTextColor(Color.parseColor("#F5F5F4")); gravity = Gravity.CENTER
-            setPadding(56, 30, 56, 30); maxLines = 1
+            if (digit) { setPadding(dp(10), dp(8), dp(10), dp(8)); maxLines = 2 }
+            else { setPadding(56, 30, 56, 30); maxLines = 1 }
             ellipsize = android.text.TextUtils.TruncateAt.END
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(Color.argb(128, 0x17, 0x17, 0x1A),
@@ -396,10 +414,12 @@ class MainActivity : Activity() {
                 refreshCall()
             }
         }
-        frame.addView(pillView, FrameLayout.LayoutParams(-2, -2).apply {
+        frame.addView(pillView, FrameLayout.LayoutParams(
+            if (digit) -1 else -2, -2).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            setMargins(48, 0, 48, 42) })
+            if (digit) setMargins(dp(6), 0, dp(6), dp(6)) else setMargins(48, 0, 48, 42) })
         setContentView(frame)
+        if (digit) root.post { digitFocusables().firstOrNull()?.requestFocus() }
         // First screen renders before optional startup: a gateway /
         // permission failure must never close the app on open
         // (v1.7.8 report: app closes when opened).
@@ -560,6 +580,22 @@ class MainActivity : Activity() {
     // at OS level; see the Accessibility "Press Power key to end calls"
     // setting, which must be OFF on the S8.
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // Digit: D-pad Up/Down/Left/Right walks every control in order
+        // (wrapping), scrolling it on screen; Center/Enter activates
+        // the focused button via Android's default key handling.
+        if (BuildConfig.DIGIT && (keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                keyCode == KeyEvent.KEYCODE_DPAD_LEFT)) {
+            val items = digitFocusables()
+            if (items.isNotEmpty()) {
+                val forward = keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                    keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                val idx = DigitUi.nextIndex(items.indexOf(currentFocus), items.size, forward)
+                if (idx >= 0) items[idx].requestFocus()
+            }
+            return true
+        }
         if ((keyCode == KeyEvent.KEYCODE_ENDCALL || keyCode == KeyEvent.KEYCODE_CALL) &&
             ControlLock.isLocked(this)) {
             GatewayService.instance?.diag("LOCKED: hardware call key pressed on S8 — ignored")
@@ -625,6 +661,7 @@ class MainActivity : Activity() {
             if (::healthFixRow.isInitialized && healthSig != lastHealthSig) {
                 lastHealthSig = healthSig
                 healthFixRow.removeAllViews()
+                if (BuildConfig.DIGIT) healthFixRow.orientation = LinearLayout.VERTICAL
                 fun fix(label: String, action: () -> Unit) {
                     healthFixRow.addView(Button(this).apply {
                         background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
@@ -639,6 +676,7 @@ class MainActivity : Activity() {
                     try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         Uri.parse("package:$packageName"))) } catch (e: Exception) { } }
                 if (!Prefs.hasPin(this)) fix("Set PIN") { setPinFlow { refreshCall() } }
+                if (BuildConfig.DIGIT) applyDigitLayout(healthFixRow)
             }
         }
         // Answer/End only during a call, labelled by state; idle taps
@@ -709,6 +747,87 @@ class MainActivity : Activity() {
                 }
             })
         }
+        if (BuildConfig.DIGIT) applyDigitLayout(revokeBox)
+    }
+
+    // ---- Digit keypad UI (240x320-ish, D-pad) — Digit flavor only ----
+    private fun digitFocusBg(): StateListDrawable {
+        fun bg(alpha: Int, stroke: Int, strokeColor: Int) = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.argb(alpha, 0x2A, 0x2A, 0x2E), Color.argb(alpha, 0x17, 0x17, 0x1A))).apply {
+            cornerRadius = 24f; setStroke(stroke, strokeColor) }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused),
+                bg(255, 6, Color.parseColor("#3CDC78")))
+            addState(intArrayOf(android.R.attr.state_pressed),
+                bg(255, 4, Color.parseColor("#2DD4BF")))
+            addState(intArrayOf(), bg(200, 2, Color.argb(60, 255, 255, 255)))
+        }
+    }
+    /** Stack every row vertically, stretch controls full width, large
+     *  text, tall D-pad targets with a visible green focus ring.
+     *  Nothing can overflow 240px: no fixed widths except the QR,
+     *  which is sized to the screen in onCreate. */
+    private fun applyDigitLayout(view: View) {
+        if (!BuildConfig.DIGIT) return
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        if (view is LinearLayout && view.orientation == LinearLayout.HORIZONTAL)
+            view.orientation = LinearLayout.VERTICAL
+        val lp = view.layoutParams
+        if (lp is LinearLayout.LayoutParams && view !is ImageView) {
+            lp.width = LinearLayout.LayoutParams.MATCH_PARENT
+            lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
+            lp.setMargins(0, dp(4), 0, dp(4)); view.layoutParams = lp
+        }
+        when (view) {
+            is Button -> {
+                view.isFocusable = true; view.isFocusableInTouchMode = false
+                view.textSize = 16f; view.isAllCaps = false
+                view.minWidth = 0; view.minimumWidth = 0
+                view.minHeight = dp(52); view.minimumHeight = dp(52)
+                view.setPadding(dp(10), dp(8), dp(10), dp(8))
+                view.maxLines = 4; view.ellipsize = null
+                view.background = digitFocusBg()
+                view.setOnFocusChangeListener { v, has ->
+                    if (has) v.post { v.requestRectangleOnScreen(
+                        Rect(0, 0, v.width, v.height), false) } }
+            }
+            is EditText -> {
+                view.isFocusable = true; view.isFocusableInTouchMode = true
+                view.textSize = 16f; view.minHeight = dp(52)
+                view.setPadding(dp(10), dp(8), dp(10), dp(8))
+                view.setSingleLine(false); view.maxLines = 3
+                view.background = digitFocusBg()
+            }
+            is Switch -> {
+                view.isFocusable = true; view.isFocusableInTouchMode = false
+                view.textSize = 16f; view.minHeight = dp(52)
+                view.setPadding(dp(10), dp(8), dp(10), dp(8))
+                view.background = digitFocusBg()
+                view.setOnFocusChangeListener { v, has ->
+                    if (has) v.post { v.requestRectangleOnScreen(
+                        Rect(0, 0, v.width, v.height), false) } }
+            }
+            is TextView -> {
+                if (view.textSize / resources.displayMetrics.scaledDensity < 15f)
+                    view.textSize = 15f
+                view.maxLines = Int.MAX_VALUE; view.ellipsize = null
+                view.setLineSpacing(0f, 1.15f)
+            }
+        }
+        if (view is ViewGroup) for (i in 0 until view.childCount)
+            applyDigitLayout(view.getChildAt(i))
+    }
+    private fun digitFocusables(): List<View> {
+        val out = mutableListOf<View>()
+        fun walk(v: View) {
+            if (v.visibility != View.VISIBLE) return
+            if ((v is Button || v is EditText || v is Switch) && v.isEnabled) out.add(v)
+            if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+        digitRoot?.let { walk(it) }
+        return out
     }
     private fun requestDefaultDialer() {
         val tm = getSystemService(TelecomManager::class.java)
