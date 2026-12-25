@@ -307,7 +307,7 @@ class AudioBridge(private val ctx: Context,
                     lastPrivacySig = privacySig
                 } else diag("Privacy route ($reason): Normal/private, S8 speaker stays OFF (${amState()})")
             }
-        } catch (e: Exception) { diag("Privacy route ($reason) failed: ${e.message}") }
+        } catch (e: Throwable) { diag("Privacy route ($reason) failed: ${e.javaClass.simpleName} ${e.message}") }
     }
 
     fun start(mode: String, preArm: Boolean = false) {
@@ -522,7 +522,7 @@ class AudioBridge(private val ctx: Context,
                 runCaptureCycle()
                 synchronized(lock) { restartRequested = false }
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             diag("Audio supervisor died: ${e.javaClass.simpleName} ${e.message}")
             synchronized(lock) { supervisorAlive = false }
             releaseRecord("supervisor died")

@@ -39,6 +39,10 @@ class DigitAudioTest {
         assertEquals(2, down.size)
         assertEquals(0, (down[0].toInt() and 0xFF) or (down[1].toInt() shl 8))
     }
+    @Test fun safeStartNoAutoPrearmDigit() {
+        assertFalse(DigitAudio.autoPrearmOnGatewayStart(true))
+        assertTrue(DigitAudio.autoPrearmOnGatewayStart(false))
+    }
     @Test fun uplinkKindOnlyTelephonyPrivate() {
         assertEquals("telephony", DigitAudio.uplinkKind("telephony id=11"))
         assertEquals("earpiece-acoustic", DigitAudio.uplinkKind("acoustic-speaker-shell"))

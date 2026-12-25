@@ -50,7 +50,7 @@ class MainActivity : Activity() {
     private var digitRoot: View? = null
     private val pollHandler = Handler(Looper.getMainLooper())
     private val pollRunnable = object : Runnable { override fun run() {
-        if (!isFinishing) { try { refreshCall() } catch (e: Exception) { }
+        if (!isFinishing) { try { refreshCall() } catch (e: Throwable) { }
             pollHandler.postDelayed(this, 2000) } } }
     private var updatingSwitch = false
     private val permsList = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
@@ -59,6 +59,29 @@ class MainActivity : Activity() {
         Manifest.permission.RECEIVE_MMS, Manifest.permission.READ_PHONE_NUMBERS)
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        // Digit v1.7.17 opens-and-closes: any Error (not just
+        // Exception) during UI/gateway startup must show a plain
+        // recovery screen, never close silently.
+        try { buildUi() } catch (e: Throwable) { showStartupError(e) }
+    }
+    private fun showStartupError(e: Throwable) {
+        try { Prefs.audit(this, "Startup error shown: ${e.javaClass.simpleName} ${e.message}") } catch (_: Throwable) { }
+        val tv = TextView(this).apply {
+            text = "SIM Relay Digit could not start fully.\n\n" +
+                "${e.javaClass.simpleName}: ${e.message}\n\n" +
+                "Tap Retry. If it repeats, share this screen."
+            textSize = 18f; setTextColor(Color.parseColor("#F5F5F4"))
+            setPadding(24, 24, 24, 24)
+        }
+        val retry = Button(this).apply { text = "Retry"; textSize = 18f
+            setOnClickListener { recreate() } }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#070708"))
+            addView(tv); addView(retry)
+        })
+    }
+    private fun buildUi() {
         val code = Prefs.pairingCode(this)
         val ip = localIp()
         // Noir Graphite + ASCII waves, same values as SSmart POS:
@@ -423,12 +446,12 @@ class MainActivity : Activity() {
         // First screen renders before optional startup: a gateway /
         // permission failure must never close the app on open
         // (v1.7.8 report: app closes when opened).
-        try { requestPermissions(permsList, 1) } catch (e: Exception) { }
+        try { requestPermissions(permsList, 1) } catch (e: Throwable) { }
         pollHandler.postDelayed({
-            try { startGateway() } catch (e: Exception) {
+            try { startGateway() } catch (e: Throwable) {
                 Toast.makeText(this, "Gateway start failed: ${e.message} — tap Doctor / share diagnostics", Toast.LENGTH_LONG).show()
             }
-            try { maybeOnboard() } catch (e: Exception) { }
+            try { maybeOnboard() } catch (e: Throwable) { }
         }, 400)
     }
 
@@ -475,7 +498,7 @@ class MainActivity : Activity() {
                 status.text = if (GatewayService.instance != null) "Gateway running" else "Gateway starting…"
             if (::devicesView.isInitialized) refreshDevices()
             refreshCall()
-        } catch (e: Exception) { }
+        } catch (e: Throwable) { }
         // ONE poll loop, removed on pause. v1.7.8 added a new 1s
         // handler on every resume and rebuilt health buttons every
         // tick — handler/button pile-up until the app closed.
@@ -617,7 +640,7 @@ class MainActivity : Activity() {
             "&s=${Prefs.pairingSecret(this)}"
         if (payload != lastQrPayload) {
             lastQrPayload = payload
-            qrView.setImageBitmap(qrBitmap(payload, 560))
+            qrView.setImageBitmap(qrBitmap(payload, if (BuildConfig.DIGIT) 256 else 560))
         }
     }
     private fun refreshCall() {

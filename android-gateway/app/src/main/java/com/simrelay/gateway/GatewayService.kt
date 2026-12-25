@@ -473,9 +473,12 @@ class GatewayService : Service() {
         val notif = Notification.Builder(this, "gw").setContentTitle("SIM Relay Gateway running")
             .setContentText("Tap to open — pairing code is on the gateway screen")
             .setSmallIcon(android.R.drawable.stat_sys_phone_call).build()
-        startForeground(1, notif)
-        val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "simrelay:gw").apply { acquire() }
+        try { startForeground(1, notif) } catch (e: Throwable) {
+            diag("startForeground failed (app stays open): ${e.javaClass.simpleName} ${e.message}") }
+        try {
+            val pm = getSystemService(PowerManager::class.java)
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "simrelay:gw").apply { acquire() }
+        } catch (e: Throwable) { diag("WakeLock failed: ${e.javaClass.simpleName} ${e.message}") }
         // Push health updates when battery % / charging changes.
         var lastBattery = -2; var lastCharging = false
         registerReceiver(object : BroadcastReceiver() {
@@ -486,14 +489,19 @@ class GatewayService : Service() {
                 }
             }
         }, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        try { startLocalServer() } catch (e: Exception) { diag("Local server start failed: ${e.message}") }
-        try { connectRelay() } catch (e: Exception) { diag("Relay connect failed: ${e.message}") }
-        try { listenCalls() } catch (e: Exception) { diag("Call listener failed: ${e.message}") }
+        try { startLocalServer() } catch (e: Throwable) { diag("Local server start failed: ${e.message}") }
+        try { connectRelay() } catch (e: Throwable) { diag("Relay connect failed: ${e.message}") }
+        try { listenCalls() } catch (e: Throwable) { diag("Call listener failed: ${e.message}") }
         Handler(Looper.getMainLooper()).postDelayed({
             checkScheduledSms(); checkMms(); checkAlerts() }, 8000)
         startWatchdog()
         diag("Gateway started · defaultDialer=${isDefaultDialer()} readPhoneState=${hasPerm(Manifest.permission.READ_PHONE_STATE)} answer=${hasPerm(Manifest.permission.ANSWER_PHONE_CALLS)}")
-        Handler(Looper.getMainLooper()).postDelayed({ preArmShizuku("gateway start, idle") }, 2000)
+        // Digit v1.7.17 opens-and-closes: do not bind Shizuku
+        // UserService merely on app/gateway open. Pre-arm still
+        // runs on ringing/dialing/manual Relay Audio ON.
+        if (DigitAudio.autoPrearmOnGatewayStart(BuildConfig.DIGIT))
+            Handler(Looper.getMainLooper()).postDelayed({ preArmShizuku("gateway start, idle") }, 2000)
+        else diag("Digit safe-start: Shizuku pre-arm deferred until ringing/dialing/manual (app-open crash guard)")
         pendingPhoneState?.let { pendingPhoneState = null; onPhoneStateBroadcast(it.first, it.second) }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
@@ -1593,7 +1601,7 @@ class GatewayService : Service() {
             diag("Shizuku pre-arm ($reason): creating AudioRecord before call active/ringing")
             audio?.callActive = false
             audio?.start("shizuku", preArm = true)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             diag("Shizuku pre-arm failed (call unaffected): ${e.javaClass.simpleName} ${e.message}")
         }
     }
@@ -1626,7 +1634,7 @@ class GatewayService : Service() {
             if (recorder?.recording == true) wireRecorderTaps()
             audio?.start(mode, preArm = mode == "shizuku" && lastEmittedState != "active")
             audio?.callActive = lastEmittedState == "active"
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             diag("Audio start failed (call unaffected): ${e.javaClass.simpleName} ${e.message}")
         }
         broadcastStatus()

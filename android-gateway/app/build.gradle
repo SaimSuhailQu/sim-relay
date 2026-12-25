@@ -21,7 +21,7 @@ android{namespace 'com.simrelay.gateway'; compileSdk 34
   oppo{dimension 'device'; applicationId 'com.simrelay.gateway'; versionCode 61; versionName '1.7.14'
    buildConfigField 'boolean','DIGIT','false'; resValue 'string','app_name','SIM Relay Gateway'}
   // Separate Digit Android 8.1 app: installs beside original.
-  digit{dimension 'device'; applicationId 'com.simrelay.gateway.digit'; versionCode 3; versionName '1.7.17-digit'
+  digit{dimension 'device'; applicationId 'com.simrelay.gateway.digit'; versionCode 4; versionName '1.7.18-digit'
    minSdk 26; targetSdk 27
    buildConfigField 'boolean','DIGIT','true'; resValue 'string','app_name','SIM Relay Digit'}
  }

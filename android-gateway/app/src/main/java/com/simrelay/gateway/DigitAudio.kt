@@ -79,6 +79,13 @@ object DigitAudio {
 
     /** Uplink route classification for Doctor/mic-mute decisions.
      *  Only telephony-TX allows gateway mic mute (private). */
+    /** Digit safe-start (v1.7.17 opens-and-closes): never auto
+     *  pre-arm Shizuku just because the app/gateway opened. The
+     *  UserService bind/capture starts only on ringing/dialing/
+     *  manual Relay Audio ON, so a shell/HAL failure cannot close
+     *  the app on open. Oppo keeps proven idle pre-arm. */
+    fun autoPrearmOnGatewayStart(digit: Boolean): Boolean = !digit
+
     fun uplinkKind(route: String): String = when {
         route.startsWith("telephony") -> "telephony"
         route.startsWith("acoustic") || route.startsWith("incall") -> "earpiece-acoustic"

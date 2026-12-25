@@ -41,11 +41,11 @@ object ShizukuCapture {
             else if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED)
                 "Shizuku running (uid=${Shizuku.getUid()}) but permission not granted — tap Gateway pickup until Shizuku and allow"
             else "ready (uid=${Shizuku.getUid()}, Android ${Build.VERSION.RELEASE})"
-        } catch (e: Exception) { "unavailable: ${e.javaClass.simpleName} ${e.message}" }
+        } catch (e: Throwable) { "unavailable: ${e.javaClass.simpleName} ${e.message}" }
     }
     fun ready(): Boolean = status().startsWith("ready")
     fun requestPermission(code: Int) {
-        try { if (Shizuku.pingBinder()) Shizuku.requestPermission(code) } catch (e: Exception) { }
+        try { if (Shizuku.pingBinder()) Shizuku.requestPermission(code) } catch (e: Throwable) { }
     }
 }
 
@@ -123,7 +123,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         return try {
             val f = fieldInHierarchy(obj.javaClass, name) ?: return false
             f.set(obj, value); true
-        } catch (e: Exception) { false }
+        } catch (e: Throwable) { false }
     }
     private fun mutateContextChain(ctx: Any?) {
         var cur: Any? = ctx; var depth = 0
@@ -594,7 +594,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         } catch (e: Exception) {
             uplinkRoute = "none track-create-failed ${cause(e)}"; diag("Uplink inject: $uplinkRoute"); return false
         }
-        val accepted = try { track.setPreferredDevice(telephony) } catch (e: Exception) { false }
+        val accepted = try { track.setPreferredDevice(telephony) } catch (e: Throwable) { false }
         if (!accepted) {
             try { track.release() } catch (e: Exception) { }
             if (BuildConfig.DIGIT) return ensureDigitAcousticUplink(am, outputs)
@@ -686,7 +686,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             return false
         }
         val accepted = if (device != null)
-            try { track.setPreferredDevice(device) } catch (e: Exception) { false } else false
+            try { track.setPreferredDevice(device) } catch (e: Throwable) { false } else false
         try { track.setVolume(1.0f); track.play() } catch (e: Exception) { }
         uplinkStereo = false
         uplinkTrack = track
@@ -1145,7 +1145,7 @@ class ShizukuCaptureClient(
             bound = true
             diag("Shizuku UserService connected — starting ${if (testOnly) "Capture Test" else "capture"}")
             try { if (testOnly) service?.testCapture(callback) else service?.startCapture(callback) }
-            catch (e: Exception) { diag("Shizuku startCapture failed: ${e.message}") }
+            catch (e: Throwable) { diag("Shizuku startCapture failed: ${e.javaClass.simpleName} ${e.message}") }
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             bound = false; service = null
@@ -1153,19 +1153,19 @@ class ShizukuCaptureClient(
         }
     }
     private val callback = object : IShizukuCaptureCallback.Stub() {
-        override fun onFrame(frame: ByteArray?) { if (frame != null) this@ShizukuCaptureClient.onFrame(frame) }
-        override fun onDiag(line: String?) { if (line != null) this@ShizukuCaptureClient.diag(line) }
+        override fun onFrame(frame: ByteArray?) { try { if (frame != null) this@ShizukuCaptureClient.onFrame(frame) } catch (e: Throwable) { } }
+        override fun onDiag(line: String?) { try { if (line != null) this@ShizukuCaptureClient.diag(line) } catch (e: Throwable) { } }
     }
     fun start(): Boolean {
         if (!ShizukuCapture.ready()) { diag("Shizuku capture not ready: ${ShizukuCapture.status()}"); return false }
         return try { Shizuku.bindUserService(args, conn); true }
-        catch (e: Exception) { diag("Shizuku bindUserService failed: ${e.javaClass.simpleName} ${e.message}"); false }
+        catch (e: Throwable) { diag("Shizuku bindUserService failed: ${e.javaClass.simpleName} ${e.message}"); false }
     }
-    fun setCallActive(active: Boolean) { try { service?.setCallActive(active) } catch (e: Exception) { } }
+    fun setCallActive(active: Boolean) { try { service?.setCallActive(active) } catch (e: Throwable) { } }
     /** True only when shell telephony-TX injection accepted the
      *  frame; false -> caller uses earpiece acoustic fallback. */
-    fun playUplink(frame: ByteArray): Boolean = try { service?.playUplink(frame) ?: false } catch (e: Exception) { false }
-    fun uplinkStatus(): String = try { service?.uplinkStatus() ?: "route=none service=null" } catch (e: Exception) { "route=none error=${e.message}" }
+    fun playUplink(frame: ByteArray): Boolean = try { service?.playUplink(frame) ?: false } catch (e: Throwable) { false }
+    fun uplinkStatus(): String = try { service?.uplinkStatus() ?: "route=none service=null" } catch (e: Throwable) { "route=none error=${e.javaClass.simpleName} ${e.message}" }
     fun setGatewaySilent(silent: Boolean): String = try {
         service?.setGatewaySilent(silent) ?: "shellSilent=false service=null"
     } catch (e: Exception) { "shellSilent=false error=${e.message}" }
@@ -1173,8 +1173,8 @@ class ShizukuCaptureClient(
         service?.silenceStatus() ?: "shellSilent=false service=null"
     } catch (e: Exception) { "shellSilent=false error=${e.message}" }
     fun stop() {
-        try { service?.stopCapture() } catch (e: Exception) { }
-        try { Shizuku.unbindUserService(args, conn, true) } catch (e: Exception) { }
+        try { service?.stopCapture() } catch (e: Throwable) { }
+        try { Shizuku.unbindUserService(args, conn, true) } catch (e: Throwable) { }
         bound = false; service = null
     }
 }
