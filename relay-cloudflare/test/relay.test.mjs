@@ -23,9 +23,9 @@ async function waitReady() {
   }
   return false;
 }
-function connect(role, rm = room) {
+function connect(role, rm = room, dev = '') {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${base}/?room=${rm}&role=${role}`);
+    const ws = new WebSocket(`${base}/?room=${rm}&role=${role}${dev ? '&d=' + dev : ''}`);
     ws.binaryType = 'arraybuffer';
     ws.msgs = [];
     ws.waiters = [];
@@ -91,6 +91,39 @@ try {
   c1.send(JSON.stringify({ type: 'hangup' }));
   ok('clients keep working with new gateway',
     !!(await waitMsg(gw2, m => typeof m === 'string' && m.includes('hangup'))));
+
+  // Targeted routing: addressed frames reach only that device.
+  const t1 = await connect('client', 'ROOM2345', 'dev-xs');
+  const t2 = await connect('client', 'ROOM2345', 'dev-15pro');
+  const gwA = await connect('gateway', 'ROOM2345');
+  const gwB = await connect('gateway', 'ROOM6789');
+  const cB = await connect('client', 'ROOM6789', 'dev-xs');
+  gwA.send(JSON.stringify({ type: 'enc', d: 'dev-xs', c: 'for-xs' }));
+  ok('enc frame routed to addressed client only',
+    !!(await waitMsg(t1, m => typeof m === 'string' && m.includes('for-xs'))));
+  await sleep(400);
+  ok('other client in room gets no addressed frame',
+    !t2.msgs.some(m => typeof m === 'string' && m.includes('for-xs')));
+  const dev = Buffer.from('dev-15pro');
+  const audio = Buffer.concat([Buffer.from('SR2A'), Buffer.from([dev.length]), dev,
+    Buffer.alloc(28, 7)]);
+  gwA.send(audio);
+  ok('SR2A audio routed to addressed client only',
+    !!(await waitMsg(t2, m => m instanceof ArrayBuffer)));
+  await sleep(400);
+  ok('other client gets no addressed audio',
+    !t1.msgs.some(m => m instanceof ArrayBuffer));
+  gwA.send(JSON.stringify({ type: 'enc', d: 'dev-xs', c: 'room-a-only' }));
+  await sleep(500);
+  ok('second gateway room isolated (same device id, other room)',
+    !cB.msgs.some(m => typeof m === 'string' && m.includes('room-a-only')));
+  gwB.send(JSON.stringify({ type: 'enc', d: 'dev-xs', c: 'room-b-only' }));
+  ok('second gateway reaches its own room client',
+    !!(await waitMsg(cB, m => typeof m === 'string' && m.includes('room-b-only'))));
+  await sleep(400);
+  ok('first gateway room gets nothing from second gateway',
+    !t1.msgs.some(m => typeof m === 'string' && m.includes('room-b-only')));
+  t1.close(); t2.close(); gwA.close(); gwB.close(); cB.close();
 
   // Bad room rejected.
   let rejected = false;

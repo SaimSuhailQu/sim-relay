@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.26';
+const appVersion = '1.6.27';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -315,7 +315,9 @@ class Relay {
     final mode = active?.mode ?? p.getString('mode') ?? 'auto';
     deviceId = p.getString('deviceId') ?? '';
     if (deviceId.isEmpty) {
-      deviceId = 'dev-${DateTime.now().millisecondsSinceEpoch}-${DateTime.now().microsecond}';
+      final rnd = math.Random.secure();
+      deviceId = 'dev-${DateTime.now().millisecondsSinceEpoch}-'
+          '${List.generate(8, (_) => rnd.nextInt(16).toRadixString(16)).join()}';
       await p.setString('deviceId', deviceId);
     }
     deviceName = (p.getString('deviceName') ?? 'iPhone').trim();
@@ -351,7 +353,7 @@ class Relay {
     final path = paths[idx];
     final label = path == 'local' ? 'Same Wi-Fi' : 'Internet relay';
     final url = path == 'internet'
-        ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client'
+        ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client&d=${Uri.encodeComponent(deviceId)}'
         : 'ws://$host:8765';
     try { ch?.sink.close(); } catch (_) {}
     connected = false; authed = false; activePath = ''; _session = null;
@@ -660,6 +662,7 @@ class Relay {
         // Adopt a live call from status too: if the call_state ringing
         // broadcast was lost, the 5s status still makes the iPhone ring.
         if (['ringing', 'active', 'dialing', 'holding'].contains(gwState) &&
+            (gwState == 'ringing' || isCallOwner) &&
             !['ringing', 'active', 'dialing', 'holding'].contains(callState)) {
           diag('Status adopt: gateway callState=$gwState, showing call screen');
           callState = gwState;
@@ -776,9 +779,10 @@ class Relay {
         // format; rebuild once at ACTIVE for answered incoming calls.
         if ((callState == 'active' || callState == 'holding' || callState == 'dialing') && isCallOwner)
           startAudio(force: wasAnswering && callState == 'active');
-        if (callState == 'active' && !isCallOwner) {
-          callState = 'answered_elsewhere'; stopAudio();
-          diag('Call answered on $callOwnerName');
+        if (['active', 'dialing', 'holding'].contains(callState) &&
+            callOwnerId.isNotEmpty && !isCallOwner) {
+          callState = 'answered_elsewhere'; stopAudio(); answering = false;
+          diag('Call is on the other paired phone (owner=$callOwnerName)');
         }
         if (callState == 'answered_elsewhere') stopAudio();
         if (callState == 'ended' || callState == 'missed') {

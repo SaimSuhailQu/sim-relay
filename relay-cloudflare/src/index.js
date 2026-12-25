@@ -1,9 +1,12 @@
 // SIM Relay internet relay on Cloudflare Workers + Durable Objects.
 // Wire-compatible with relay/server.js (Node) and the v1.2.0 apps:
 //   wss://<host>/?room=<8-char pairing code>&role=gateway|client
-// One gateway + MANY clients per room. Gateway messages broadcast to every
-// client; client messages go to the gateway. JSON text and binary audio
-// frames forwarded verbatim. Nothing stored or logged.
+// One gateway + MANY clients per room. Gateway messages are routed only
+// to the addressed device when the frame names one (enc JSON "d" / SR2A
+// audio device id) and the client connected with &d=<deviceId>; legacy
+// untagged clients still receive (they filter by device id + per-device
+// encryption). Unaddressed gateway messages broadcast. Client messages
+// go to the gateway. Nothing stored or logged.
 // Uses the WebSocket Hibernation API so idle rooms cost nothing on the
 // free plan; the Durable Object wakes only when a message arrives.
 
@@ -35,7 +38,11 @@ export class RelayRoom {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     // Tag with the role so hibernated sockets can be told apart on wake.
-    this.state.acceptWebSocket(server, [role]);
+    // Clients may also tag their device id for targeted routing.
+    const dev = url.searchParams.get('d') || '';
+    const tags = [role];
+    if (role === 'client' && /^[A-Za-z0-9_-]{1,64}$/.test(dev)) tags.push('dev:' + dev);
+    this.state.acceptWebSocket(server, tags);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -44,11 +51,33 @@ export class RelayRoom {
     return tags.includes('gateway') ? 'gateway' : 'client';
   }
 
+  targetDevice(message) {
+    try {
+      if (typeof message === 'string') {
+        const o = JSON.parse(message);
+        return typeof o.d === 'string' && o.d ? o.d : null;
+      }
+      const b = new Uint8Array(message);
+      if (b.length > 5 && b[0] === 0x53 && b[1] === 0x52 && b[2] === 0x32 && b[3] === 0x41) {
+        const len = b[4];
+        if (len > 0 && b.length >= 5 + len) {
+          return new TextDecoder().decode(b.slice(5, 5 + len));
+        }
+      }
+    } catch (e) { /* unaddressed: broadcast */ }
+    return null;
+  }
+
   async webSocketMessage(ws, message) {
     // message is a string (JSON control) or ArrayBuffer (audio frame);
-    // forwarded exactly as received.
+    // forwarded exactly as received, only to the addressed device.
     if (this.roleOf(ws) === 'gateway') {
+      const target = this.targetDevice(message);
       for (const c of this.state.getWebSockets('client')) {
+        if (target) {
+          const devTag = this.state.getTags(c).find(t => t.startsWith('dev:'));
+          if (devTag && devTag !== 'dev:' + target) continue; // other phone's frame
+        }
         try { c.send(message); } catch (e) { /* client vanished */ }
       }
     } else {

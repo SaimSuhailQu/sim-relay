@@ -298,6 +298,34 @@ while time.time() < deadline and lb_frames < 100:
 ok("loopback echoes 100 frames", lb_frames == 100)
 ok("loopback loud (peak>=10000)", lb_peak >= 10000)
 
+# --- 3. multi-client isolation: non-owner cannot control owner's call ---
+sent_ctrl = []
+bridge.ctrl.send_json = lambda o: sent_ctrl.append(o) or True
+other = m.Session("dev-other", "Other iPhone", "internet", keys, "nonce", True)
+other.authed = True
+owner_sess = m.Session(device_id, "Owner iPhone", "internet", keys, "nonce", True)
+owner_sess.authed = True
+bridge.call.update(state="active", number="+923001234567", ownerId=device_id)
+for cmd in ({"type": "hangup"}, {"type": "reject"},
+            {"type": "dial", "number": "+923009999999"},
+            {"type": "dtmf", "digit": "5"}):
+    bridge.handle_command(other, cmd)
+ok("non-owner hangup/reject/dial/dtmf refused", sent_ctrl == [] and
+   bridge.call["ownerId"] == device_id and bridge.call["state"] == "active")
+bridge.call.update(state="ringing", ownerId=device_id)
+bridge.handle_command(other, {"type": "answer"})
+ok("second answer does not steal owner", bridge.call["ownerId"] == device_id
+   and sent_ctrl == [])
+bridge.call.update(state="active", ownerId=device_id)
+bridge.handle_command(owner_sess, {"type": "dtmf", "digit": "5"})
+ok("owner dtmf allowed", sent_ctrl == [{"cmd": "dtmf", "digit": "5"}])
+# downlink session selection is owner-only, one path
+bridge.sessions.clear(); bridge.local_sessions.clear()
+bridge.sessions["dev-other"] = other
+bridge.sessions[device_id] = owner_sess
+sess_sel, path_sel = bridge.audio_session_for(device_id)
+ok("downlink routed to owner session only", sess_sel is owner_sess)
+
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
 sys.exit(0 if fails == 0 else 1)

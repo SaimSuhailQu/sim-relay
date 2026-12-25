@@ -427,7 +427,7 @@ function attempt(paths, idx, s) {
   const path = paths[idx];
   const label = path === 'local' ? 'Same Wi-Fi' : 'Internet relay';
   const url = path === 'internet'
-    ? s.relay.replace(/\/$/, '') + '/?room=' + encodeURIComponent(s.code) + '&role=client'
+    ? s.relay.replace(/\/$/, '') + '/?room=' + encodeURIComponent(s.code) + '&role=client&d=' + encodeURIComponent(deviceId)
     : 'ws://' + s.host + ':8765';
   try { if (S.ws) S.ws.close(); } catch (e) {}
   S.connected = false; S.authed = false; S.path = ''; S.session = null;

@@ -1,5 +1,8 @@
 // SIM Relay internet relay: one gateway + MANY clients per room (pairing code).
-// Gateway messages broadcast to every client; client messages go to the gateway.
+// Gateway messages routed only to the addressed device (enc JSON "d" /
+// SR2A audio id) when the client connected with &d=<deviceId>; legacy
+// untagged clients still receive and filter client-side. Client messages
+// go to the gateway.
 // JSON text and binary audio frames forwarded verbatim. No audio stored or logged.
 // Run behind TLS (wss) in production: put behind Caddy/nginx or use a host with HTTPS.
 const { WebSocketServer } = require('ws');
@@ -19,13 +22,26 @@ wss.on('connection', (ws, req) => {
     if (r.gateway) try { r.gateway.close(1012, 'replaced'); } catch (e) {}
     r.gateway = ws;
   } else {
+    const dev = u.searchParams.get('d') || '';
+    ws.deviceId = /^[A-Za-z0-9_-]{1,64}$/.test(dev) ? dev : null;
     r.clients.add(ws); // additional devices join without unpairing existing ones
   }
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
   ws.on('message', (data, isBinary) => {
     if (role === 'gateway') {
-      r.clients.forEach(c => { if (c.readyState === 1) c.send(data, { binary: isBinary }); });
+      let target = null;
+      try {
+        if (!isBinary) { const o = JSON.parse(data.toString()); if (typeof o.d === 'string' && o.d) target = o.d; }
+        else if (data.length > 5 && data.toString('ascii', 0, 4) === 'SR2A') {
+          const len = data[4];
+          if (len > 0 && data.length >= 5 + len) target = data.toString('utf8', 5, 5 + len);
+        }
+      } catch (e) { /* unaddressed: broadcast */ }
+      r.clients.forEach(c => {
+        if (target && c.deviceId && c.deviceId !== target) return; // other phone's frame
+        if (c.readyState === 1) c.send(data, { binary: isBinary });
+      });
     } else if (r.gateway && r.gateway.readyState === 1) {
       r.gateway.send(data, { binary: isBinary });
     }

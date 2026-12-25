@@ -1009,6 +1009,16 @@ class Bridge:
             number = (o.get("number") or "").strip()
             if not number:
                 return
+            with self.lock:
+                _st, _owner = self.call.get("state"), self.call.get("ownerId")
+            if _owner and _owner != sess.device_id and _st in ("dialing", "ringing", "active", "holding"):
+                log("Privacy: dial from non-owner %s refused (owner=%s state=%s)"
+                    % (sess.device_name, _owner, _st))
+                self._send_sess(sess, {"type": "call_state",
+                                       "state": "answered_elsewhere",
+                                       "number": self.call.get("number", ""),
+                                       "name": "", "ownerId": _owner})
+                return
             # New dial cancels any hangup retry from the previous call:
             # a stale retry must never cut this call (device 2026-12-23).
             self.hangup_generation += 1
@@ -1037,10 +1047,25 @@ class Bridge:
                     self._send_sess(sess, {"type": "error",
                                            "message": "No incoming call to answer."})
                     return
+                _owner = self.call.get("ownerId")
+                if _owner and _owner != sess.device_id:
+                    self._send_sess(sess, {"type": "call_state",
+                                           "state": "answered_elsewhere",
+                                           "number": self.call.get("number", ""),
+                                           "name": "", "ownerId": _owner})
+                    return
                 self.call["ownerId"] = sess.device_id
             if not self.ctrl.send_json({"cmd": "answer"}):
                 self._send_sess(sess, {"type": "error", "message": "iPhone 7 call service is not ready yet - tap Repair in SIM Relay GW."})
         elif t in ("hangup", "reject"):
+            with self.lock:
+                _owner = self.call.get("ownerId")
+            if _owner and _owner != sess.device_id:
+                log("Privacy: %s from non-owner %s refused (owner=%s)"
+                    % (t, sess.device_name, _owner))
+                self._send_sess(sess, {"type": "error",
+                                       "message": "Call is on the other paired phone."})
+                return
             # v0.3.10: do not declare ended until hook confirms; keep
             # re-sending hangup while tweak still reports a live call
             # (XS hangup did not cut iPhone 7, device-proven).
@@ -1066,12 +1091,21 @@ class Bridge:
             threading.Thread(target=_retry, daemon=True).start()
         elif t == "dtmf":
             d = (o.get("digit") or "")[:1]
+            _owner = self.call.get("ownerId")
+            if d and _owner and _owner != sess.device_id:
+                log("Privacy: dtmf from non-owner %s refused" % sess.device_name)
+                return
             if d:
                 self.ctrl.send_json({"cmd": "dtmf", "digit": d})
         elif t == "test_tone":
             log("test tone requested by %s (%s)" % (sess.device_name, sess.transport))
             self.send_test_tone(sess)
         elif t == "test_loopback":
+            _owner = self.call.get("ownerId")
+            if _owner and _owner != sess.device_id and self.call.get("state") in ("dialing", "ringing", "active", "holding"):
+                self._send_sess(sess, {"type": "error",
+                                       "message": "Voice test unavailable while the other phone is on a call."})
+                return
             self._loopback_until = time.time() + 6
             self._loopback_dev = sess.device_id
             self._lb_carry = b""
@@ -1320,7 +1354,10 @@ class Bridge:
                 # actually listening on always gets it.
                 targets = [x for x in pool if x.device_id == sess.device_id] or [sess]
             else:
-                targets = pool
+                _owner = self.call.get("ownerId")
+                targets = ([x for x in pool if x.device_id == _owner]
+                           if _owner and self.call.get("state") in ("dialing", "ringing", "active", "holding")
+                           else pool)
             for x in targets:
                 self._send_sess(x, {"type": "test_tone"})
             time.sleep(0.3)

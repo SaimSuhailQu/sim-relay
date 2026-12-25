@@ -1005,9 +1005,9 @@ class GatewayService : Service() {
             "send_sms" -> sendSms(o.optString("to"), o.optString("body"), o.optString("id"))
             "dial" -> dial(o.optString("number"), deviceId, deviceName, reply)
             "answer" -> answer(deviceId, deviceName, reply)
-            "reject" -> reject(deviceId)
+            "reject" -> reject(deviceId, reply)
             "hangup" -> hangup(deviceId, reply)
-            "dtmf" -> dtmf(o.optString("digit"))
+            "dtmf" -> dtmf(o.optString("digit"), deviceId)
             "audio_start" -> startAudio()
             "audio_stop" -> { audio?.stop(); broadcastStatus() }
             "set_audio_mode" -> { Prefs.setAudioMode(this, o.optString("mode", "voicecall")); broadcastStatus() }
@@ -1229,11 +1229,13 @@ class GatewayService : Service() {
     }
     private fun dial(number: String, deviceId: String, deviceName: String, reply: (String) -> Unit) {
         if (number.isBlank()) return
-        if (lastCallState != TelephonyManager.CALL_STATE_IDLE && !claimCall(deviceId, deviceName)) {
+        if (!claimCall(deviceId, deviceName)) {
+            // Another handset owns the call (even if telephony still
+            // reads IDLE while dialing): never dial over it or steal
+            // its audio by leaving owner pointing at the other phone.
             reply(msg("call_state", "state" to "answered_elsewhere", "number" to ringingNumber,
                 "ownerId" to (callOwnerId ?: ""), "ownerName" to callOwnerName)); return
         }
-        claimCall(deviceId, deviceName)
         if (!hasPerm(Manifest.permission.CALL_PHONE)) {
             diag("Dial $number FAILED: CALL_PHONE permission not granted on S8")
             broadcast(msg("error", "message" to "Dial failed: phone permission not granted on S8 gateway")); return
@@ -1391,9 +1393,12 @@ class GatewayService : Service() {
             broadcast(msg("error", "message" to "Answer failed: ${e.message}. Set gateway as default phone app on the S8."))
         }
     }
-    private fun reject(deviceId: String) {
+    private fun reject(deviceId: String, reply: (String) -> Unit) {
         if (testCallActive) { endTestCall("rejected"); return }
-        // Any ringing client may reject; first tap wins.
+        if (callOwnerId != null && deviceId.isNotBlank() && callOwnerId != deviceId) {
+            reply(msg("error", "message" to "Call is on $callOwnerName")); return
+        }
+        // Any ringing client may reject an unowned incoming call; first tap wins.
         audit("Reject tapped (state=${callStateName()})")
         diag("Reject requested (state=${callStateName()})")
         if (CallService.instance?.reject() == true) diag("Reject sent via InCallService")
@@ -1444,7 +1449,10 @@ class GatewayService : Service() {
             broadcast(msg("error", "message" to "End call failed: ${e.message}"))
         }
     }
-    private fun dtmf(digit: String) {
+    private fun dtmf(digit: String, deviceId: String) {
+        if (callOwnerId != null && deviceId.isNotBlank() && callOwnerId != deviceId) {
+            diag("Privacy: dtmf from non-owner refused"); return
+        }
         if (CallService.instance?.dtmf(digit) == true) { diag("DTMF $digit via InCallService"); return }
         diag("DTMF $digit via tone generator (no InCallService call — may not reach the other side)")
         val tones = mapOf("0" to ToneGenerator.TONE_DTMF_0, "1" to ToneGenerator.TONE_DTMF_1, "2" to ToneGenerator.TONE_DTMF_2,
