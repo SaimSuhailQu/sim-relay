@@ -371,8 +371,19 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         // fails "package=android does not belong to uid=2000" (v1.7.4
         // diag) because ContextImpl carries its own package. We ARE
         // shell (uid 2000), am start needs no context.
-        val r = shellCmd("am", "start", "-n", "com.android.shell/.HeapDumpActivity")
+        var r = shellCmd("am", "start", "-n", "com.android.shell/.HeapDumpActivity")
         diag("Shizuku dummy HeapDumpActivity via am start ($reason): $r")
+        if (BuildConfig.DIGIT && (r.contains("Error", true) || r.contains("Exception", true) ||
+                r.contains("does not exist", true) || r.contains("not found", true))) {
+            // Android 8.1 shell may lack HeapDumpActivity: try the
+            // other shell-owned activities that foreground uid 2000.
+            for (act in listOf("com.android.shell/.BugreportWarningActivity",
+                               "com.android.shell/.ShellWarningActivity")) {
+                r = shellCmd("am", "start", "-n", act)
+                diag("Shizuku dummy $act via am start ($reason): $r")
+                if (!r.contains("Error", true) && !r.contains("Exception", true)) break
+            }
+        }
         Thread.sleep(800)
     }
 
@@ -391,6 +402,16 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         if (get.contains("No shell", true) || get.contains("Unknown", true) || get.contains("not found", true))
             get = shellCmd("appops", "get", "com.android.shell", "RECORD_AUDIO")
         diag("Shizuku app-op RECORD_AUDIO set allow: '${set.ifEmpty { "ok" }}' get: $get")
+        if (BuildConfig.DIGIT) {
+            // VOICE_DOWNLINK/CALL taps also gate on CAPTURE_AUDIO_OUTPUT
+            // on some 8.1 builds; shell may or may not hold it — diag
+            // names it instead of guessing.
+            var cs = shellCmd("cmd", "appops", "set", "--uid", "com.android.shell", "CAPTURE_AUDIO_OUTPUT", "allow")
+            if (cs.contains("No shell", true) || cs.contains("Unknown", true) || cs.contains("not found", true))
+                cs = shellCmd("appops", "set", "--uid", "com.android.shell", "CAPTURE_AUDIO_OUTPUT", "allow")
+            val perm = shellCmd("dumpsys", "package", "com.android.shell")
+            diag("Shizuku app-op CAPTURE_AUDIO_OUTPUT set allow: '${cs.ifEmpty { "ok" }}' shellHoldsCaptureAudioOutput=${perm.contains("CAPTURE_AUDIO_OUTPUT")} uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -458,16 +479,21 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             try {
                 diag("Capture Test starting uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} (no call: silent frames OK, recordingState is the verdict)")
                 allowRecordAppOp(); startDummyActivity("capture test")
-                val sources = listOf(
-                    MediaRecorder.AudioSource.VOICE_DOWNLINK to "VOICE_DOWNLINK",
-                    MediaRecorder.AudioSource.VOICE_CALL to "VOICE_CALL",
-                    8 to "REMOTE_SUBMIX",
-                    MediaRecorder.AudioSource.MIC to "MIC")
+                val specs = if (BuildConfig.DIGIT)
+                    DigitAudio.specsForCycle(1, true) + DigitAudio.specsForCycle(2, true) +
+                        DigitAudio.Spec(MediaRecorder.AudioSource.MIC, "MIC", 16000)
+                else listOf(
+                    DigitAudio.Spec(MediaRecorder.AudioSource.VOICE_DOWNLINK, "VOICE_DOWNLINK", 16000),
+                    DigitAudio.Spec(MediaRecorder.AudioSource.VOICE_CALL, "VOICE_CALL", 16000),
+                    DigitAudio.Spec(8, "REMOTE_SUBMIX", 16000),
+                    DigitAudio.Spec(MediaRecorder.AudioSource.MIC, "MIC", 16000))
+                val sources = specs.map { it.src to "${it.name}@${it.rate}Hz/${it.channels}ch" }
                 var anyStarted = false
                 for ((src, name) in sources) {
                     var record: AudioRecord? = null
                     try {
-                        record = buildRecord(src, 1, 16000)
+                        val spec = specs.first { "${it.name}@${it.rate}Hz/${it.channels}ch" == name }
+                        record = buildRecord(src, spec.channels, spec.rate)
                         record.startRecording()
                         var waited = 0
                         while (record.recordingState != AudioRecord.RECORDSTATE_RECORDING && waited < 1500) {
@@ -528,6 +554,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     // envelope AGC capped 6x with soft limiting, reset per call.
     private val uplinkAgc = PcmAgc(target = 14000.0, maxGain = 6.0)
     @Volatile private var uplinkWriterAlive = false
+    @Volatile private var uplinkStereo = true
 
     private fun setIncallMusic(on: Boolean): String {
         return try {
@@ -547,6 +574,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         diag("Uplink inject: outputs=" + outputs.joinToString(",") { "${it.type}:${it.productName}" })
         val telephony = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
         if (telephony == null) {
+            if (BuildConfig.DIGIT) return ensureDigitAcousticUplink(am, outputs)
             uplinkRoute = "none no-TYPE_TELEPHONY-output"
             diag("Uplink inject: $uplinkRoute — earpiece acoustic fallback, gateway mic must stay LIVE")
             return false
@@ -568,11 +596,13 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         }
         val accepted = try { track.setPreferredDevice(telephony) } catch (e: Exception) { false }
         if (!accepted) {
+            try { track.release() } catch (e: Exception) { }
+            if (BuildConfig.DIGIT) return ensureDigitAcousticUplink(am, outputs)
             uplinkRoute = "none preferred-TELEPHONY-rejected"
             diag("Uplink inject: $uplinkRoute — earpiece acoustic fallback, gateway mic must stay LIVE")
-            try { track.release() } catch (e: Exception) { }
             return false
         }
+        uplinkStereo = true
         try { track.setVolume(1.0f); track.play() } catch (e: Exception) { }
         diag("Uplink inject: " + setIncallMusic(true))
         uplinkTrack = track
@@ -585,16 +615,19 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     val frame = try { uplinkQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: Exception) { null }
                     if (frame == null) { if (uplinkTrack == null) { uplinkWriterAlive = false; break } else continue }
                     val boosted = uplinkAgc.process(frame)
-                    // mono 640B -> stereo duplicate (incall_music
-                    // mix port is stereo-constrained on Qualcomm)
-                    val stereo = ByteArray(boosted.size * 2)
-                    var i = 0
-                    while (i + 1 < boosted.size) {
-                        stereo[i * 2] = boosted[i]; stereo[i * 2 + 1] = boosted[i + 1]
-                        stereo[i * 2 + 2] = boosted[i]; stereo[i * 2 + 3] = boosted[i + 1]
-                        i += 2
-                    }
-                    val w = try { uplinkTrack?.write(stereo, 0, stereo.size) ?: -1 } catch (e: Exception) { -1 }
+                    // Telephony incall_music is stereo; Digit
+                    // acoustic fallback track is mono.
+                    val outBytes = if (uplinkStereo) {
+                        val stereo = ByteArray(boosted.size * 2)
+                        var i = 0
+                        while (i + 1 < boosted.size) {
+                            stereo[i * 2] = boosted[i]; stereo[i * 2 + 1] = boosted[i + 1]
+                            stereo[i * 2 + 2] = boosted[i]; stereo[i * 2 + 3] = boosted[i + 1]
+                            i += 2
+                        }
+                        stereo
+                    } else boosted
+                    val w = try { uplinkTrack?.write(outBytes, 0, outBytes.size) ?: -1 } catch (e: Exception) { -1 }
                     if (w > 0) uplinkPlayed++ else {
                         uplinkErrors++
                         if (uplinkErrors == 1L || uplinkErrors % 100 == 0L)
@@ -604,6 +637,92 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
             }
         }
         return true
+    }
+    /** Digit Android 8.1: no TYPE_TELEPHONY output (Doctor
+     *  uplink-inject culprit). Alternatives, in order: incall-music
+     *  parameter + shell voice-communication track routed to the
+     *  built-in speaker/earpiece so the live gateway mic picks XS
+     *  voice up acoustically. NOT private — mic stays LIVE and
+     *  gateway silence is suspended app-side while this route is
+     *  in use; Doctor names it acoustic, never telephony. */
+    @Synchronized private fun ensureDigitAcousticUplink(
+        am: AudioManager, outputs: Array<AudioDeviceInfo>): Boolean {
+        diag("Uplink inject Digit: no TYPE_TELEPHONY (outputs=" +
+            outputs.joinToString(",") { "${it.type}:${it.productName}" } +
+            ") — trying incall-music + shell acoustic track")
+        diag("Uplink inject Digit: " + setIncallMusic(true))
+        val speaker = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        val earpiece = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+        val device = speaker ?: earpiece
+        val minBuf = AudioTrack.getMinBufferSize(16000,
+            AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        var track: AudioTrack? = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(16000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(maxOf(minBuf, 6400))
+                .setTransferMode(AudioTrack.MODE_STREAM).build()
+        } catch (e: Exception) {
+            diag("Uplink inject Digit: Builder track failed ${cause(e)} — legacy STREAM_VOICE_CALL")
+            null
+        }
+        if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
+            try { track?.release() } catch (e: Exception) { }
+            track = try {
+                @Suppress("DEPRECATION")
+                AudioTrack(AudioManager.STREAM_VOICE_CALL, 16000,
+                    AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuf, 6400), AudioTrack.MODE_STREAM)
+            } catch (e: Exception) { null }
+        }
+        if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
+            uplinkRoute = "none digit-acoustic-track-failed"
+            diag("Uplink inject Digit: $uplinkRoute — app earpiece fallback, mic LIVE")
+            try { track?.release() } catch (e: Exception) { }
+            return false
+        }
+        val accepted = if (device != null)
+            try { track.setPreferredDevice(device) } catch (e: Exception) { false } else false
+        try { track.setVolume(1.0f); track.play() } catch (e: Exception) { }
+        uplinkStereo = false
+        uplinkTrack = track
+        uplinkRoute = "acoustic-${if (speaker != null) "speaker" else "earpiece"}-shell" +
+            " preferredAccepted=$accepted routedType=${try { track.routedDevice?.type } catch (e: Exception) { -1 }}" +
+            " incallMusic=true"
+        diag("Uplink inject Digit: route=$uplinkRoute state=${track.state} playState=${track.playState} — NOT private, gateway mic must stay LIVE, silence suspended")
+        startUplinkWriter()
+        return true
+    }
+    private fun startUplinkWriter() {
+        if (uplinkWriterAlive) return
+        uplinkWriterAlive = true
+        thread(isDaemon = true, name = "simrelay-shizuku-uplink") {
+            while (true) {
+                val frame = try { uplinkQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: Exception) { null }
+                if (frame == null) { if (uplinkTrack == null) { uplinkWriterAlive = false; break } else continue }
+                val boosted = uplinkAgc.process(frame)
+                val outBytes = if (uplinkStereo) {
+                    val stereo = ByteArray(boosted.size * 2)
+                    var i = 0
+                    while (i + 1 < boosted.size) {
+                        stereo[i * 2] = boosted[i]; stereo[i * 2 + 1] = boosted[i + 1]
+                        stereo[i * 2 + 2] = boosted[i]; stereo[i * 2 + 3] = boosted[i + 1]
+                        i += 2
+                    }
+                    stereo
+                } else boosted
+                val w = try { uplinkTrack?.write(outBytes, 0, outBytes.size) ?: -1 } catch (e: Exception) { -1 }
+                if (w > 0) uplinkPlayed++ else {
+                    uplinkErrors++
+                    if (uplinkErrors == 1L || uplinkErrors % 100 == 0L)
+                        diag("Uplink inject write=$w errors=$uplinkErrors route=$uplinkRoute")
+                }
+            }
+        }
     }
     override fun playUplink(frame: ByteArray?): Boolean {
         if (frame == null || !callActive) return false
@@ -838,23 +957,28 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         // in-call creation. Loudest real source wins during ACTIVE,
         // same wrong-unit escape as the iPhone 7 gateway fix.
         data class Tap(val src: Int, val name: String, val record: AudioRecord,
+                       val rate: Int = 16000, val channels: Int = 1,
                        val pending: java.io.ByteArrayOutputStream = java.io.ByteArrayOutputStream(),
                        var frames: Long = 0, var peak: Int = 0, var recent: Int = 0,
+                       var readErrors: Long = 0,
                        var lastFrameAt: Long = System.currentTimeMillis())
-        val specs = listOf(
-            MediaRecorder.AudioSource.VOICE_DOWNLINK to "VOICE_DOWNLINK",
-            MediaRecorder.AudioSource.VOICE_CALL to "VOICE_CALL",
-            8 to "REMOTE_SUBMIX")
         allowRecordAppOp()
         startDummyActivity("capture start")
-        var cycle = 0
+        var cycle = -1
+        var rebuildsThisCall = 0
+        var lastRebuildAt = 0L
         while (running) {
             cycle++
+            // Digit cycles tap sets (proven 16k -> 8k native ->
+            // wide/stereo); Oppo always the proven set.
+            val specs = DigitAudio.specsForCycle(cycle, BuildConfig.DIGIT)
             val taps = mutableListOf<Tap>()
-            for ((src, name) in specs) {
+            for (spec in specs) {
+                val src = spec.src
+                val name = "${spec.name}@${spec.rate}Hz/${spec.channels}ch"
                 var record: AudioRecord? = null
                 try {
-                    record = buildRecord(src, 1, 16000)
+                    record = buildRecord(src, spec.channels, spec.rate)
                     if (record.state != AudioRecord.STATE_INITIALIZED) {
                         diag("Shizuku pre-arm $name not initialised state=${record.state} uid=${Process.myUid()}")
                         record.release(); continue
@@ -868,7 +992,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                         diag("Shizuku pre-arm $name recordingState=${record.recordingState} after ${waited}ms — tap unavailable")
                         record.release(); continue
                     }
-                    taps.add(Tap(src, name, record))
+                    taps.add(Tap(src, name, record, spec.rate, spec.channels))
                     diag("Shizuku pre-arm $name STARTED idle=${!callActive} uid=${Process.myUid()}")
                 } catch (e: Exception) {
                     diag("Shizuku pre-arm $name failed: ${e.javaClass.simpleName} ${e.message}")
@@ -876,7 +1000,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                 }
             }
             if (taps.isEmpty()) {
-                diag("DOCTOR culprit: no Shizuku tap could start (cycle $cycle callActive=$callActive) — Shizuku/foreground/app-op leg")
+                diag("DOCTOR culprit: no Shizuku tap could start (cycle $cycle specs=${specs.joinToString(",") { it.name + "@" + it.rate }} callActive=$callActive sdk=${Build.VERSION.SDK_INT}) — Shizuku/foreground/app-op leg, next cycle tries another tap set")
                 startDummyActivity("no tap started cycle $cycle", force = true)
                 allowRecordAppOpForce()
                 Thread.sleep(3000)
@@ -899,6 +1023,7 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     val now = System.currentTimeMillis()
                     if (callActive && !wasActive) {
                         wasActive = true; activeSince = now; heard = false
+                        rebuildsThisCall = 0; lastRebuildAt = now
                         taps.forEach { it.recent = 0; it.peak = 0 }
                         diag("DOCTOR: call ACTIVE, selected=${selected.name} taps=${taps.joinToString(",") { it.name }} — watching every tap for far voice")
                     }
@@ -912,10 +1037,12 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                     for (tap in taps) {
                         val n = try { tap.record.read(buf, 0, buf.size, AudioRecord.READ_NON_BLOCKING) }
                                 catch (e: Exception) { -99 }
+                        if (n < 0) tap.readErrors++
                         if (n <= 0) continue
                         anyRead = true
                         tap.lastFrameAt = now
-                        tap.pending.write(buf, 0, n)
+                        val mono = DigitAudio.to16kMono(buf, n, tap.rate, tap.channels)
+                        tap.pending.write(mono, 0, mono.size)
                         while (tap.pending.size() >= 640) {
                             val all = tap.pending.toByteArray()
                             val frame = all.copyOfRange(0, 640)
@@ -963,12 +1090,27 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
                             val verdict = when {
                                 heard -> "far voice captured on ${selected.name}"
                                 taps.all { it.frames == 0L } -> "CULPRIT capture: no tap delivering frames"
-                                taps.all { it.recent <= 64 } -> "CULPRIT capture: every tap silent ${activeSecs}s into ACTIVE (far side not speaking, or ColorOS muted all taps)"
+                                taps.all { it.recent <= 64 } -> "CULPRIT capture: every tap silent ${activeSecs}s into ACTIVE (far side not speaking, or HAL muted all taps${if (BuildConfig.DIGIT) "; Digit recovery rebuilds taps in-call cycle=$cycle rebuilds=$rebuildsThisCall" else ""})"
                                 else -> "voice on a non-selected tap — switch pending"
                             }
                             diag("DOCTOR Shizuku active=${activeSecs}s selected=${selected.name} gain=${"%.1f".format(agc.gain)} env=${agc.envelope.toInt()} " +
-                                taps.joinToString(" ") { "${it.name}:f=${it.frames},peak=${it.peak},recent=${it.recent}" } +
+                                taps.joinToString(" ") { "${it.name}:f=${it.frames},peak=${it.peak},recent=${it.recent},err=${it.readErrors}" } +
                                 " verdict: $verdict")
+                        }
+                        // Digit recovery: pre-armed taps delivering
+                        // no frames / all silent in ACTIVE never
+                        // recovered in v1.7.16 (inner loop ran the
+                        // whole call). Rebuild in-call with the next
+                        // tap set (8k native, then wide/stereo).
+                        if (DigitAudio.shouldRebuild(BuildConfig.DIGIT, callActive, heard,
+                                now - activeSince, now - lastRebuildAt, rebuildsThisCall)) {
+                            rebuildsThisCall++; lastRebuildAt = now
+                            diag("DOCTOR Digit recovery: rebuild taps in-call #$rebuildsThisCall cycle=$cycle->${cycle + 1} heard=$heard " +
+                                taps.joinToString(" ") { "${it.name}:f=${it.frames},peak=${it.peak},err=${it.readErrors}" } +
+                                " — releasing taps, next set ${DigitAudio.specsForCycle(cycle + 1, true).joinToString(",") { it.name + "@" + it.rate }}")
+                            startDummyActivity("digit tap rebuild $rebuildsThisCall", force = true)
+                            allowRecordAppOpForce()
+                            break
                         }
                     }
                     if (!anyRead) Thread.sleep(5)
@@ -996,7 +1138,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName(BuildConfig.APPLICATION_ID, ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(15)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(16)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

@@ -41,7 +41,7 @@ jobs:
           "$AAPT" dump badging "$OPPO" | grep -E "package:|application: label"
           "$AAPT" dump badging "$DIGIT" | grep -E "package:|application: label"
           "$AAPT" dump badging "$OPPO" | grep -q "name='com.simrelay.gateway' versionCode='61' versionName='1.7.14'"
-          "$AAPT" dump badging "$DIGIT" | grep -q "name='com.simrelay.gateway.digit' versionCode='2' versionName='1.7.16-digit'"
+          "$AAPT" dump badging "$DIGIT" | grep -q "name='com.simrelay.gateway.digit' versionCode='3' versionName='1.7.17-digit'"
           cp "$OPPO" sim-relay-gateway-shizuku.apk
           cp "$DIGIT" sim-relay-digit-android81.apk
           ls -l sim-relay-gateway-shizuku.apk sim-relay-digit-android81.apk
@@ -69,5 +69,5 @@ jobs:
           files: sim-relay-digit-android81.apk
           body: |
             SIM Relay Digit — separate Android 8.1 package (com.simrelay.gateway.digit), installs beside original Oppo app.
-            Small-screen UI optimized for Digit keypad (~240x320): stacked full-width rows, large text, QR fits screen, D-pad navigation with visible focus. Shizuku private pickup allowed on Android 8.1; start Shizuku via computer/adb, grant permission, run Capture Test, then relay call.
+            Android 8.1 capture/uplink recovery: tap sets cycle proven 16k -> 8k native -> wide/stereo, taps rebuild in-call while no far voice heard, silent-route suspends until voice/telephony proven, shell acoustic uplink fallback when no TYPE_TELEPHONY (not private, mic live). Small-screen UI/D-pad unchanged. Start Shizuku via computer/adb, grant permission, run Capture Test, then relay call.
             Not device-proven until Capture Test STARTED and a relay call hears clear voice both ways with Digit silent.

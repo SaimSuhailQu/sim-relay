@@ -727,21 +727,26 @@ class GatewayService : Service() {
             "no capture frames in ACTIVE — capture leg dead (Shizuku taps / source creation), see DOCTOR Shizuku lines")
         leg(lastEmittedState != "active" || heard, "capture-voice",
             "heard=$heard peakRecent=${a?.downPeakRecent ?: 0} silent=${a?.silentFrames ?: 0}",
-            "frames flow but all silent — wrong/muted tap; v1.7.9 multi-tap selection should switch, check per-tap peaks")
+            "frames flow but all silent — wrong/muted tap; multi-tap selection should switch" +
+            if (BuildConfig.DIGIT) ", Digit recovery rebuilds taps in-call (8k/wide sets) and suspends silent-route — check DOCTOR Digit recovery lines" else ", check per-tap peaks")
         leg(lastEmittedState != "active" || (a?.framesPlayed ?: 0) > 0, "uplink",
             "played=${a?.framesPlayed ?: 0} recv=$audioFramesRecv sent=$audioFramesSent route=${a?.uplinkRoute ?: "none"}",
             "XS mic frames not played on gateway — uplink leg (owner/track), not capture")
         if (mode == "shizuku" && lastEmittedState == "active")
-            leg((a?.uplinkRoute ?: "").startsWith("telephony"), "uplink-inject",
-                "route=${a?.uplinkRoute ?: "none"}",
-                "no telephony-TX injection on this phone — XS mic uses earpiece acoustic fallback, gateway mic stays LIVE (not private) and far side may hear it weakly; send Doctor diag")
+            leg((a?.uplinkRoute ?: "none") != "none", "uplink-inject",
+                "route=${a?.uplinkRoute ?: "none"}" +
+                    if ((a?.uplinkRoute ?: "") == "earpiece-acoustic")
+                        " (acoustic fallback, NOT private, mic LIVE)" else "",
+                "no telephony-TX and no acoustic uplink route on this phone — XS mic cannot reach far side; send Doctor diag (outputs list)")
         if (mode == "shizuku")
             leg(ShizukuCapture.ready(), "shizuku", ShizukuCapture.status(),
                 "start Shizuku via computer/adb on Android 8.1 (wireless debugging on newer) and grant permission, then Capture Test")
         if (mode == "shizuku" && lastEmittedState == "active")
             leg(a?.silenceProof == true, "gateway-silence",
                 a?.silenceDetail ?: "silence=not-applied",
-                "Gateway still audible leg: need voiceVol=minVol + speakerphone=false + shellSilent=true (forceUse WIRED_ACCESSORY/BT_SCO or masterMute=true); min-volume alone failed v1.7.13 — send this Doctor line")
+                if (a?.silenceSuspended == true)
+                    "gateway silence suspended for voice (Digit capture/acoustic uplink leg) — not private until far voice heard + telephony-TX; fix capture/uplink legs first"
+                else "Gateway still audible leg: need voiceVol=minVol + speakerphone=false + shellSilent=true (forceUse WIRED_ACCESSORY/BT_SCO or masterMute=true); min-volume alone failed v1.7.13 — send this Doctor line")
         leg(true, "audio-path", "downlink sent on ONE session only: $audioPathName sent=$audioFramesSent (local preferred; duplicate local+relay = broken voice; AGC gain>=1 never attenuates)")
         leg(isDefaultDialer(), "default-dialer", "defaultDialer=${isDefaultDialer()}",
             "set SIM Relay as default phone app — Android silently refuses answer/end/route otherwise")

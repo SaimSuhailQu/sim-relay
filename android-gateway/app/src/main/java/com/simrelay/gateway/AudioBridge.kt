@@ -131,6 +131,14 @@ class AudioBridge(private val ctx: Context,
             .invoke(am, AudioManager.STREAM_VOICE_CALL) as Int
     } catch (e: Exception) { 0 }
     @Volatile private var silenceApplied = false
+    // Digit v1.7.16: silent-route applied while capture delivered
+    // no frames / all silent and no telephony-TX existed. On the
+    // Digit HAL the wired-accessory forceUse can starve the taps
+    // and kills the acoustic uplink. Voice outranks silence:
+    // suspend silent-route until far voice is heard / telephony-TX
+    // exists, Doctor names the suspension (not private meanwhile).
+    @Volatile var silenceSuspended = false; private set
+    @Volatile private var silenceSuspendReason = ""
     @Volatile private var lastPrivacySig = ""
     private fun silenceGateway(am: AudioManager) {
         // v1.7.14: Oppo min voice-call index is 1 and stream-mute
@@ -142,6 +150,12 @@ class AudioBridge(private val ctx: Context,
         if (!callActive || !relayOwner) {
             silenceProof = false
             silenceDetail = "silence=off callActive=$callActive relayOwner=$relayOwner"
+            return
+        }
+        if (silenceSuspended) {
+            silenceProof = false
+            silenceDetail = "silenceProof=false silenceSuspended=true reason=$silenceSuspendReason " +
+                "voiceVol=${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)} speakerphone=${am.isSpeakerphoneOn} shellSilent=false"
             return
         }
         try {
@@ -241,8 +255,37 @@ class AudioBridge(private val ctx: Context,
                     val status = shizukuClient?.uplinkStatus() ?: "route=none"
                     uplinkRoute = when {
                         status.contains("route=telephony") -> "telephony"
+                        status.contains("route=acoustic") || status.contains("route=incall") -> "earpiece-acoustic"
                         framesPlayed > 0 -> "earpiece-acoustic"
                         else -> "none"
+                    }
+                    if (BuildConfig.DIGIT && callActive && relayOwner) {
+                        val activeMs = if (activeSinceMs > 0)
+                            System.currentTimeMillis() - activeSinceMs else 0
+                        val wantSuspend = when {
+                            uplinkRoute == "earpiece-acoustic" ->
+                                "acoustic-uplink-no-telephony-TX"
+                            !heardSoundEver && activeMs >= 3000 ->
+                                "capture-no-voice-${activeMs / 1000}s"
+                            else -> ""
+                        }
+                        if (wantSuspend.isNotEmpty() && !silenceSuspended) {
+                            silenceSuspended = true; silenceSuspendReason = wantSuspend
+                            diag("Gateway silence SUSPENDED (Digit): $wantSuspend captured=$framesCaptured heard=$heardSoundEver uplinkRoute=$uplinkRoute — releasing silent-route so taps/acoustic uplink can work, NOT private until voice+telephony proven")
+                            restoreVoiceVol(am)
+                            // Acoustic uplink needs audible volume for
+                            // the live mic to pick XS voice up.
+                            if (uplinkRoute == "earpiece-acoustic") {
+                                val target = maxOf(am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL) / 2, 1)
+                                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, target, 0)
+                                diag("Gateway silence suspended: voiceVol raised to $target for acoustic uplink pickup")
+                            }
+                        } else if (wantSuspend.isEmpty() && silenceSuspended &&
+                            heardSoundEver && uplinkRoute == "telephony") {
+                            silenceSuspended = false; silenceSuspendReason = ""
+                            diag("Gateway silence resumed (Digit): far voice heard + telephony-TX — silent-route re-applied")
+                            silenceGateway(am)
+                        }
                     }
                     val privacySig: String
                     if (framesCaptured > 0 && uplinkRoute == "telephony") {
@@ -302,6 +345,7 @@ class AudioBridge(private val ctx: Context,
      *  the old recorder is always released before the new one. */
     fun onCallActive() {
         callActive = true
+        silenceSuspended = false; silenceSuspendReason = ""
         activeSinceMs = System.currentTimeMillis()
         downPeakRecent = 0
         preArmDiagDone = false
@@ -321,6 +365,7 @@ class AudioBridge(private val ctx: Context,
         if (mode != "shizuku" || !running) { stop(); return }
         diag("Audio call ended: captured=$framesCaptured played=$framesPlayed heard=$heardSoundEver — keeping Shizuku AudioRecord pre-armed idle for next call")
         callActive = false; relayOwner = false; activeSinceMs = 0
+        silenceSuspended = false; silenceSuspendReason = ""
         preArmed = true; preArmFrames = 0; preArmDiagDone = false
         framesCaptured = 0; framesPlayed = 0; silentFrames = 0
         lastPeak = 0; heardSoundEver = false; droppedUplink = 0; captureGaps = 0
@@ -405,7 +450,10 @@ class AudioBridge(private val ctx: Context,
         // mic can mute). False = no such route on this phone ->
         // earpiece track below + mic stays live (acoustic).
         if (mode == "shizuku" && callActive && shizukuClient?.playUplink(frame) == true) {
-            if (uplinkRoute != "telephony") { uplinkRoute = "telephony"; diag("Uplink route=telephony-TX injection (shell) — mic mute allowed") }
+            // Route kind is proven by uplinkStatus in enforcePrivacy
+            // (telephony vs Digit acoustic); never claim telephony
+            // from a successful write alone.
+            if (uplinkRoute == "none") uplinkRoute = "earpiece-acoustic"
             framesPlayed++
             return
         }
