@@ -85,10 +85,16 @@ class MainActivity : Activity() {
         val code = Prefs.pairingCode(this)
         val ip = localIp()
         // Clean dark surface (#070708) with solid elevated cards (#151518)
+        // Noir Graphite (SSmart POS language): graphite gradient cards,
+        // hairline border, green = ready/good, red = culprit/danger.
         fun cardBg(): GradientDrawable = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.parseColor("#18181C"), Color.parseColor("#121215"))).apply {
-            cornerRadius = 28f; setStroke(2, Color.argb(28, 255, 255, 255)) }
+            intArrayOf(Color.parseColor("#1B1B20"), Color.parseColor("#101013"))).apply {
+            cornerRadius = 56f; setStroke(2, Color.argb(36, 255, 255, 255)) }
+        fun panelBg(): GradientDrawable = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.parseColor("#16161A"), Color.parseColor("#0E0E11"))).apply {
+            cornerRadius = 48f; setStroke(2, Color.argb(28, 255, 255, 255)) }
         val digit = BuildConfig.DIGIT
         val density = resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -96,32 +102,64 @@ class MainActivity : Activity() {
         // large text, D-pad focus (applyDigitLayout below). Oppo unchanged.
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             if (digit) setPadding(dp(8), dp(10), dp(8), dp(84))
-            else setPadding(48, 64, 48, 300) } // bottom clearance: last row never hides behind floating pill
+            else setPadding(dp(18), dp(28), dp(18), dp(120)) } // bottom clearance: last row never hides behind floating pill
         if (digit) digitRoot = root
         fun tv(t: String, size: Float, color: String = "#F5F5F4") = TextView(this).apply {
             text = t; textSize = if (digit) DigitUi.textSize(size) else size
             setTextColor(Color.parseColor(color)); gravity = Gravity.CENTER
-            if (digit) { setLineSpacing(0f, 1.15f); includeFontPadding = true } }
+            if (digit) { setLineSpacing(0f, 1.15f); includeFontPadding = true }
+            else {
+                setLineSpacing(0f, 1.25f); includeFontPadding = true
+                when {
+                    size >= 26f -> { typeface = android.graphics.Typeface.DEFAULT_BOLD
+                        letterSpacing = 0.02f; setPadding(0, dp(6), 0, dp(2)) }
+                    // Section heading (green 18sp): graphite chip, left aligned
+                    size == 18f && color == "#3CDC78" -> {
+                        typeface = android.graphics.Typeface.DEFAULT_BOLD
+                        letterSpacing = 0.04f; gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                        background = panelBg(); setPadding(dp(18), dp(14), dp(18), dp(14)) }
+                    size == 16f -> { typeface = android.graphics.Typeface.DEFAULT_BOLD
+                        gravity = Gravity.START; setPadding(dp(4), dp(10), dp(4), dp(2)) }
+                    else -> setPadding(dp(6), dp(4), dp(6), dp(4))
+                }
+            } }
         root.addView(tv(if (digit) "SIM Relay Digit" else "SIM Relay Gateway", 26f))
         root.addView(tv("v" + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }) + " · encrypted · this phone holds the SIM", 13f, "#8E8E93"))
+        if (!digit) root.addView(tv(
+            "  /\\_/\\_/\\_/\\_/\\_/\\_/\\_/\\_  \n" +
+            "   \\_/\\_/\\_/\\_/\\_/\\_/\\_/\\  \n" +
+            "  .  :  .  :  .  :  .  :  .  :  .",
+            11f, "#2E7D52").apply {
+            typeface = android.graphics.Typeface.MONOSPACE; setLineSpacing(0f, 1.1f) })
         root.addView(tv("1 · Check everything is ready", 18f, "#3CDC78"))
-        healthView = tv("Checking…", 14f, "#F5F5F4").apply { gravity = Gravity.START }
+        healthView = tv("Checking…", 14f, "#F5F5F4").apply { gravity = Gravity.START
+            if (!digit) { background = panelBg(); setPadding(dp(18), dp(16), dp(18), dp(16)) } }
         root.addView(healthView)
         healthFixRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         root.addView(healthFixRow)
         root.addView(tv("2 · Pair your iPhone", 18f, "#3CDC78"))
         root.addView(tv("Scan this QR with the iPhone (Settings → Scan to pair). Anyone who can see this QR can pair — treat it like a password.", 13f, "#8E8E93"))
         root.addView(tv("Pairing code — type this on the iPhone only if you can't scan (weaker than QR)", 14f, "#8E8E93"))
-        codeView = tv(code, 40f); root.addView(codeView)
+        codeView = tv(code, 40f).apply {
+            if (!digit) { typeface = android.graphics.Typeface.MONOSPACE
+                letterSpacing = 0.18f; background = panelBg()
+                setPadding(dp(18), dp(18), dp(18), dp(18)) } }
+        root.addView(codeView)
         ipView = tv("Same-Wi-Fi address: $ip:${GatewayService.PORT} (only needed for manual pairing)", 14f, "#8E8E93"); root.addView(ipView)
         qrView = ImageView(this).apply {
-            contentDescription = "Pairing QR code — scan with the iPhone or web client" }
+            contentDescription = "Pairing QR code — scan with the iPhone or web client"
+            if (!digit) { background = GradientDrawable().apply {
+                    setColor(Color.WHITE); cornerRadius = 56f }
+                setPadding(dp(18), dp(18), dp(18), dp(18)) } }
         refreshQr()
         val qrPx = if (digit) DigitUi.qrSizePx(resources.displayMetrics.widthPixels, dp(16)) else 560
         root.addView(qrView, LinearLayout.LayoutParams(qrPx, qrPx).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
         root.addView(tv("3 · Call controls on this phone", 18f, "#3CDC78"))
-        callView = tv("Checking…", 14f, "#8E8E93"); root.addView(callView)
+        callView = tv("Checking…", 15f, "#F5F5F4").apply {
+            if (!digit) { background = panelBg(); setPadding(dp(18), dp(16), dp(18), dp(16))
+                typeface = android.graphics.Typeface.DEFAULT_BOLD } }
+        root.addView(callView)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
             text = "Set as default phone app (needed for answer/end)"
             setOnClickListener { requestDefaultDialer() } })
@@ -374,7 +412,9 @@ class MainActivity : Activity() {
                 "shizuku" -> "Shizuku pickup: ${ShizukuCapture.status()}. Applies from next call"
                 else -> "Normal private pickup. Applies from next call" }, Toast.LENGTH_LONG).show() } })
         root.addView(tv("Doctor — find the culprit leg (same on Android, iPhone 7, XS)", 18f, "#3CDC78"))
-        doctorView = tv("Tap Run Doctor. During a silent call it names the dead leg: link, owner, capture, uplink, Shizuku, route.", 13f, "#8E8E93").apply { gravity = Gravity.START }
+        doctorView = tv("Tap Run Doctor. During a silent call it names the dead leg: link, owner, capture, uplink, Shizuku, route.", 13f, "#8E8E93").apply { gravity = Gravity.START
+            if (!digit) { background = panelBg(); setPadding(dp(18), dp(16), dp(18), dp(16))
+                typeface = android.graphics.Typeface.MONOSPACE } }
         root.addView(doctorView)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
             text = "Run Doctor (Find Culprit)"
@@ -416,7 +456,54 @@ class MainActivity : Activity() {
                 Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
         val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#070708"))
+            background = if (digit) null else GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#0B0B0E"), Color.parseColor("#070708"),
+                    Color.parseColor("#0A0F0C")))
+            if (digit) setBackgroundColor(Color.parseColor("#070708"))
+        }
+        // Professional pass (Oppo only): every control full-width with
+        // consistent height/spacing, rows share width evenly. Visual
+        // only — no listener, id or function changes; Digit untouched.
+        if (!digit) {
+            fun styleTree(v: android.view.View) {
+                when (v) {
+                    is Button -> {
+                        v.isAllCaps = false; v.textSize = 15f
+                        v.minHeight = dp(56); v.setPadding(dp(18), dp(14), dp(18), dp(14))
+                        v.elevation = dp(2).toFloat()
+                        val lp = v.layoutParams as? LinearLayout.LayoutParams
+                        if (lp != null) { lp.topMargin = dp(5); lp.bottomMargin = dp(5)
+                            if ((v.parent as? LinearLayout)?.orientation == LinearLayout.HORIZONTAL) {
+                                lp.width = 0; lp.weight = 1f
+                                lp.leftMargin = dp(4); lp.rightMargin = dp(4)
+                            } else lp.width = LinearLayout.LayoutParams.MATCH_PARENT }
+                    }
+                    is EditText -> {
+                        v.textSize = 15f; v.minHeight = dp(56)
+                        v.setPadding(dp(18), dp(14), dp(18), dp(14))
+                        (v.layoutParams as? LinearLayout.LayoutParams)?.let {
+                            it.width = LinearLayout.LayoutParams.MATCH_PARENT
+                            it.topMargin = dp(5); it.bottomMargin = dp(5) }
+                    }
+                    is Switch -> {
+                        v.minHeight = dp(56); v.setPadding(dp(18), dp(12), dp(18), dp(12))
+                        v.background = panelBg()
+                        (v.layoutParams as? LinearLayout.LayoutParams)?.let {
+                            it.width = LinearLayout.LayoutParams.MATCH_PARENT
+                            it.topMargin = dp(5); it.bottomMargin = dp(5) }
+                    }
+                    is TextView -> {
+                        (v.layoutParams as? LinearLayout.LayoutParams)?.let {
+                            if (it.width != LinearLayout.LayoutParams.WRAP_CONTENT ||
+                                v.background != null)
+                                it.width = LinearLayout.LayoutParams.MATCH_PARENT
+                            it.topMargin = dp(5); it.bottomMargin = dp(5) }
+                    }
+                }
+                if (v is LinearLayout) for (i in 0 until v.childCount) styleTree(v.getChildAt(i))
+            }
+            styleTree(root)
         }
         scrollView = ScrollView(this).apply { addView(root)
             if (digit) { isFocusable = false; isFocusableInTouchMode = false
@@ -428,11 +515,14 @@ class MainActivity : Activity() {
             text = "● Gateway starting…"; textSize = if (digit) 13f else 13f
             setTextColor(Color.parseColor("#F5F5F4")); gravity = Gravity.CENTER
             if (digit) { setPadding(dp(10), dp(10), dp(10), dp(10)); maxLines = 2 }
-            else { setPadding(36, 26, 36, 26); maxLines = 1 }
+            else { setPadding(dp(20), dp(14), dp(20), dp(14)); maxLines = 1
+                typeface = android.graphics.Typeface.DEFAULT_BOLD; elevation = dp(8).toFloat() }
             ellipsize = android.text.TextUtils.TruncateAt.END
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#141418"))
-                setStroke(1, Color.argb(32, 255, 255, 255))
+                if (digit) { setColor(Color.parseColor("#141418"))
+                    setStroke(1, Color.argb(32, 255, 255, 255)) }
+                else { setColor(Color.argb(235, 20, 20, 24)); cornerRadius = 999f
+                    setStroke(2, Color.argb(48, 60, 220, 120)) }
             }
             setOnClickListener {
                 val svc = GatewayService.instance
@@ -442,7 +532,8 @@ class MainActivity : Activity() {
                 refreshCall()
             }
         }
-        shell.addView(pillView, LinearLayout.LayoutParams(-1, -2))
+        shell.addView(pillView, LinearLayout.LayoutParams(-1, -2).apply {
+            if (!digit) setMargins(dp(18), dp(8), dp(18), dp(16)) })
         setContentView(shell)
         if (digit) root.post { digitFocusables().firstOrNull()?.requestFocus() }
         // First screen renders before optional startup: a gateway /
