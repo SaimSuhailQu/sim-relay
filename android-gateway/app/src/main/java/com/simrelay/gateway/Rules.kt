@@ -144,6 +144,13 @@ object Rules {
                else Triple(false, streak, alerted)
     }
 
+    /** Gateway-silence proof: volume index 0 alone was NOT enough
+     *  on Oppo v1.7.12 (still audible). Require stream-mute flag +
+     *  speakerphone off + shell layer applied too. */
+    fun gatewaySilentProof(voiceVol: Int, streamMuted: Boolean,
+                           speakerphone: Boolean, shellSilent: Boolean): Boolean =
+        voiceVol == 0 && streamMuted && !speakerphone && shellSilent
+
     // ---- shop mode call-back queue ----
     data class ShopEntry(val id: String, val number: String, val name: String,
                          val date: Long, val count: Int, val done: Boolean)

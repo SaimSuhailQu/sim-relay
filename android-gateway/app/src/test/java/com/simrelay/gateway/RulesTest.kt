@@ -179,4 +179,12 @@ class RulesTest {
         assertFalse(Rules.dueScheduled(101, 100, sent = false))
         assertFalse(Rules.dueScheduled(100, 200, sent = true))
     }
+
+    @Test fun gatewaySilenceNeedsMuteFlagAndShell() {
+        assertTrue(Rules.gatewaySilentProof(0, true, false, true))
+        assertFalse(Rules.gatewaySilentProof(0, false, false, true)) // v1.7.12 volume-only
+        assertFalse(Rules.gatewaySilentProof(0, true, true, true))
+        assertFalse(Rules.gatewaySilentProof(0, true, false, false))
+        assertFalse(Rules.gatewaySilentProof(3, true, false, true))
+    }
 }

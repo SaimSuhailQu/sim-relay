@@ -51,6 +51,10 @@ class AudioBridge(private val ctx: Context,
     @Volatile var lastPeak = 0; private set
     @Volatile var heardSoundEver = false; private set
     @Volatile var callActive = false
+    // Silence ONLY relay-owner calls; normal Oppo call untouched.
+    @Volatile var relayOwner = false
+    @Volatile var silenceDetail = "silence=not-applied"; private set
+    @Volatile var silenceProof = false; private set
     @Volatile var recordDown: ((ByteArray) -> Unit)? = null
     @Volatile var recordUp: ((ByteArray) -> Unit)? = null
     @Volatile var uplinkMuted = false
@@ -69,7 +73,7 @@ class AudioBridge(private val ctx: Context,
         return "mode=$mode running=$running preArmed=$preArmed callActive=$callActive activeSecs=$activeSecs " +
             "source=$captureSourceUsed captured=$framesCaptured silent=$silentFrames peakRecent=$downPeakRecent " +
             "heard=$heardSoundEver played=$framesPlayed playErrors=$playWriteErrors droppedUplink=$droppedUplink uplinkRoute=$uplinkRoute " +
-            "lastFrameAgeSecs=$frameAge ${amState()}"
+            "lastFrameAgeSecs=$frameAge relayOwner=$relayOwner $silenceDetail ${amState()}"
     }
 
     private val lock = Object()
@@ -113,27 +117,69 @@ class AudioBridge(private val ctx: Context,
     }
     private fun amState(): String = try {
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        "amMode=${am.mode} speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute} voiceVol=${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)}"
+        "amMode=${am.mode} speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute} voiceVol=${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)}"
     } catch (e: Exception) { "amState=unavailable" }
 
     /** Privacy + capture route: MODE_IN_CALL always (capture needs it),
      *  speakerphone only for explicit Speaker pickup. */
     @Volatile private var savedVoiceVol = -1
+    @Volatile private var silenceApplied = false
+    @Volatile private var lastPrivacySig = ""
     private fun silenceGateway(am: AudioManager) {
-        // Oppo silence: speaker OFF still leaves earpiece audible +
-        // acoustic echo loop (voice doubled on XS). Voice-call
-        // stream volume 0 during relay-owner call only; restored
-        // on call end/stop so normal calls are untouched.
+        // v1.7.13: v1.7.12 volume-0 alone left Oppo audible
+        // (ColorOS ignores/restores index for telecom downlink).
+        // Layered: app ADJUST_MUTE flag + volume 0 + speaker OFF,
+        // Shizuku shell same + cmd audio policy, re-assert ~600ms.
+        // Relay-owner only; restored end/stop, normal untouched.
+        if (!callActive || !relayOwner) {
+            silenceProof = false
+            silenceDetail = "silence=off callActive=$callActive relayOwner=$relayOwner"
+            return
+        }
         try {
             val cur = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-            if (cur > 0) { if (savedVoiceVol < 0) savedVoiceVol = cur
-                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0) }
-        } catch (e: Exception) { }
+            if (!silenceApplied && cur > 0) savedVoiceVol = cur
+            if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                AudioManager.ADJUST_MUTE, 0)
+            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+            val shell = if (mode == "shizuku")
+                shizukuClient?.setGatewaySilent(true) ?: "shellSilent=false client=null"
+            else "shellSilent=false mode=$mode"
+            // Shell/cmd path can flip flags; app layer last.
+            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                AudioManager.ADJUST_MUTE, 0)
+            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+            if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+            silenceApplied = true
+            val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            val muted = am.isStreamMute(AudioManager.STREAM_VOICE_CALL)
+            silenceProof = Rules.gatewaySilentProof(vol, muted,
+                am.isSpeakerphoneOn, shell.contains("shellSilent=true"))
+            silenceDetail = "silenceProof=$silenceProof voiceVol=$vol " +
+                "streamMute=$muted speakerphone=${am.isSpeakerphoneOn} $shell"
+        } catch (e: Exception) {
+            silenceProof = false
+            silenceDetail = "silenceProof=false error=${e.javaClass.simpleName}:${e.message}"
+        }
     }
     private fun restoreVoiceVol(am: AudioManager) {
-        try { if (savedVoiceVol >= 0) {
-            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, savedVoiceVol, 0)
-            savedVoiceVol = -1 } } catch (e: Exception) { }
+        try {
+            val shell = if (mode == "shizuku")
+                shizukuClient?.setGatewaySilent(false) ?: "shellSilent=false client=null"
+            else "shellSilent=false mode=$mode"
+            if (silenceApplied || savedVoiceVol >= 0) {
+                am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.ADJUST_UNMUTE, 0)
+                if (savedVoiceVol >= 0)
+                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, savedVoiceVol, 0)
+            }
+            silenceApplied = false; savedVoiceVol = -1; silenceProof = false
+            silenceDetail = "silence=restored voiceVol=" +
+                "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)} " +
+                "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} $shell"
+            diag("Gateway silence restored: $silenceDetail")
+        } catch (e: Exception) { }
     }
     fun enforcePrivacy(reason: String) {
         // Pre-armed idle: do NOT switch to MODE_IN_CALL / focus /
@@ -166,7 +212,7 @@ class AudioBridge(private val ctx: Context,
                 diag("Privacy route ($reason): Speaker pickup — NOT private, people near S8 can hear (${amState()})")
             } else {
                 if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
-                if (callActive) silenceGateway(am)
+                silenceGateway(am)
                 if (mode == "shizuku") {
                     // Oppo proof 2026-12-24: XS mic worked but Oppo
                     // speaker+mic stayed live. Mute the gateway mic
@@ -190,16 +236,24 @@ class AudioBridge(private val ctx: Context,
                         framesPlayed > 0 -> "earpiece-acoustic"
                         else -> "none"
                     }
+                    val privacySig: String
                     if (framesCaptured > 0 && uplinkRoute == "telephony") {
                         if (!am.isMicrophoneMute) am.isMicrophoneMute = true
-                        diag("Privacy route ($reason): Shizuku/private, speaker OFF + mic MUTED, uplink=telephony-TX ($status) (${amState()})")
+                        privacySig = "telephony-muted $silenceDetail"
+                        if (privacySig != lastPrivacySig)
+                            diag("Privacy route ($reason): Shizuku/private, speaker OFF + mic MUTED, uplink=telephony-TX ($status) $silenceDetail (${amState()})")
                     } else if (framesCaptured > 0) {
                         if (am.isMicrophoneMute) am.isMicrophoneMute = false
-                        diag("Privacy route ($reason): Shizuku speaker OFF, mic LIVE for earpiece acoustic uplink — NOT private, no telephony-TX ($status) (${amState()})")
+                        privacySig = "acoustic-live $silenceDetail"
+                        if (privacySig != lastPrivacySig)
+                            diag("Privacy route ($reason): Shizuku speaker OFF, mic LIVE for earpiece acoustic uplink — NOT private, no telephony-TX ($status) $silenceDetail (${amState()})")
                     } else {
                         if (am.isMicrophoneMute) am.isMicrophoneMute = false
-                        diag("Privacy route ($reason): Shizuku/private, speaker OFF, mic mute deferred until capture frames flow (${amState()})")
+                        privacySig = "deferred $silenceDetail"
+                        if (privacySig != lastPrivacySig)
+                            diag("Privacy route ($reason): Shizuku/private, speaker OFF, mic mute deferred until capture frames flow $silenceDetail (${amState()})")
                     }
+                    lastPrivacySig = privacySig
                 } else diag("Privacy route ($reason): Normal/private, S8 speaker stays OFF (${amState()})")
             }
         } catch (e: Exception) { diag("Privacy route ($reason) failed: ${e.message}") }
@@ -258,7 +312,7 @@ class AudioBridge(private val ctx: Context,
     fun onCallEndedKeepPrearm() {
         if (mode != "shizuku" || !running) { stop(); return }
         diag("Audio call ended: captured=$framesCaptured played=$framesPlayed heard=$heardSoundEver — keeping Shizuku AudioRecord pre-armed idle for next call")
-        callActive = false; activeSinceMs = 0
+        callActive = false; relayOwner = false; activeSinceMs = 0
         preArmed = true; preArmFrames = 0; preArmDiagDone = false
         framesCaptured = 0; framesPlayed = 0; silentFrames = 0
         lastPeak = 0; heardSoundEver = false; droppedUplink = 0; captureGaps = 0
@@ -286,7 +340,7 @@ class AudioBridge(private val ctx: Context,
             restartRequested = false
         }
         if (wasRunning) diag("Audio stopped: captured=$framesCaptured played=$framesPlayed silent=$silentFrames source=$captureSourceUsed heard=$heardSoundEver droppedUplink=$droppedUplink captureGaps=$captureGaps")
-        callActive = false
+        callActive = false; relayOwner = false
         playGeneration++
         playQueue.clear()
         synchronized(lock) {
@@ -460,7 +514,7 @@ class AudioBridge(private val ctx: Context,
         var privacyTicks = 0
         while (running) {
             Thread.sleep(200)
-            if (++privacyTicks % 10 == 0) enforcePrivacy("shizuku re-assert")
+            if (++privacyTicks % 3 == 0) enforcePrivacy("shizuku re-assert")
         }
         client.stop()
         if (shizukuClient === client) shizukuClient = null

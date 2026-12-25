@@ -171,6 +171,7 @@ class GatewayService : Service() {
             diag("Privacy ($reason): Speaker pickup selected — NOT private, people near S8 can hear")
             audio?.enforcePrivacy(reason); return
         }
+        audio?.relayOwner = callOwnerId != null
         val route = try { CallService.instance?.applyEarpieceRoute(reason) } catch (e: Exception) { "route apply failed: ${e.message}" }
         diag("Privacy ($reason): Normal/private owner=${callOwnerName.ifBlank { "none" }} ${route ?: "route=unknown (gateway not default phone app?)"}")
         audio?.enforcePrivacy(reason)
@@ -536,7 +537,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.12")) } catch (e: Exception) { }
+                    "gwVersion" to "1.7.13")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -726,6 +727,10 @@ class GatewayService : Service() {
         if (mode == "shizuku")
             leg(ShizukuCapture.ready(), "shizuku", ShizukuCapture.status(),
                 "start Shizuku via wireless debugging and grant permission, then Capture Test")
+        if (mode == "shizuku" && lastEmittedState == "active")
+            leg(a?.silenceProof == true, "gateway-silence",
+                a?.silenceDetail ?: "silence=not-applied",
+                "Oppo still audible leg: need voiceVol=0 + streamMute=true + speakerphone=false + shellSilent=true; volume-0 alone failed v1.7.12 — send this Doctor line")
         leg(true, "audio-path", "downlink sent on ONE session only: $audioPathName sent=$audioFramesSent (local preferred; duplicate local+relay = broken voice; AGC gain>=1 never attenuates)")
         leg(isDefaultDialer(), "default-dialer", "defaultDialer=${isDefaultDialer()}",
             "set SIM Relay as default phone app — Android silently refuses answer/end/route otherwise")
@@ -737,7 +742,7 @@ class GatewayService : Service() {
             "--- NO CULPRIT in gateway legs --- if XS still silent, culprit is XS playback/session leg: run Doctor on XS"
         else "--- CULPRITS FOUND (${culprits.size}) ---\n" +
             culprits.mapIndexed { i, c -> "${i + 1}. $c" }.joinToString("\n")
-        return "=== DOCTOR VERDICT (Android gateway v1.7.12) ===\n" +
+        return "=== DOCTOR VERDICT (Android gateway v1.7.13) ===\n" +
             lines.joinToString("\n") + "\n" + verdict
     }
     /** Diagnostics export text (no pairing code/secret inside). */
@@ -747,7 +752,7 @@ class GatewayService : Service() {
         // capture lines out before the user shared the log, so a
         // capture=0 report arrived with no capture evidence at all.
         val log = synchronized(diagLog) { diagLog.take(300) }
-        return "SIM Relay gateway diagnostics v1.7.12\n" +
+        return "SIM Relay gateway diagnostics v1.7.13\n" +
             doctorReport() + "\n\n" +
             callControlSummary() +
             "\n\nDiagnostics (newest first, ${log.size} lines):\n" +
@@ -776,7 +781,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.12",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.13",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -977,7 +982,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.12"))
+                    "gwVersion" to "1.7.13"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -1073,7 +1078,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.12"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.13"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }
@@ -1308,7 +1313,9 @@ class GatewayService : Service() {
     }
     private fun claimCall(deviceId: String, deviceName: String): Boolean {
         if (callOwnerId == null || callOwnerId == deviceId || deviceId.isBlank()) {
-            if (deviceId.isNotBlank()) { callOwnerId = deviceId; callOwnerName = deviceName.ifBlank { "iPhone" } }
+            if (deviceId.isNotBlank()) { callOwnerId = deviceId; callOwnerName = deviceName.ifBlank { "iPhone" }
+                audio?.relayOwner = true
+                if (lastEmittedState == "active") applyCallPrivacy("owner claimed") }
             return true
         }
         return false

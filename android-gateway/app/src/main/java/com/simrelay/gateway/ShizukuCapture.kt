@@ -616,7 +616,90 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         }
         uplinkRoute = "none"; uplinkPlayed = 0; uplinkErrors = 0; uplinkAgc.reset()
     }
+
+    // ---- v1.7.13 gateway silence (shell layer) ----
+    // v1.7.12 app-process setStreamVolume(VOICE_CALL,0) left Oppo
+    // audible: ColorOS restores/ignores volume index for telecom
+    // downlink. Shell layer: ADJUST_MUTE stream-mute flag + volume 0
+    // + speakerphone OFF + mic mute from shell AudioManager, plus
+    // `cmd audio` shell policy as second path. Readback is proof;
+    // Doctor names each leg. Restored on call end/stop.
+    @Volatile private var shellSilent = false
+    @Volatile private var shellSavedVoiceVol = -1
+    @Volatile private var shellSilenceDetail = "shellSilent=false not-applied"
+    @Volatile private var lastShellSilenceDiag = ""
+    private fun shellAudio(): AudioManager? = try {
+        shellContext()?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    } catch (e: Exception) { null }
+    private fun runShellCmd(vararg args: String): String = try {
+        val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
+        val out = proc.inputStream.bufferedReader().readText().trim().take(120)
+        if (!proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) { proc.destroy(); "timeout" }
+        else "exit=${proc.exitValue()}${if (out.isBlank()) "" else " $out"}"
+    } catch (e: Exception) { "failed ${cause(e)}" }
+    @Synchronized override fun setGatewaySilent(silent: Boolean): String {
+        val am = shellAudio()
+        if (am == null) {
+            shellSilenceDetail = "shellSilent=false no-shell-audio"
+            return shellSilenceDetail
+        }
+        try {
+            if (silent) {
+                val cur = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                if (!shellSilent && cur > 0) shellSavedVoiceVol = cur
+                if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+                am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.ADJUST_MUTE, 0)
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+                // Mic mute NOT here: app layer mutes only when
+                // telephony-TX accepted (else acoustic uplink dies).
+                var cmd = ""
+                if (!shellSilent || am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0 ||
+                    !am.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
+                    cmd = " cmdAudioMute=" + runShellCmd("cmd", "audio", "set-mute", "0", "true") +
+                        " cmdAudioVol=" + runShellCmd("cmd", "audio", "set-volume", "0", "0")
+                    // Re-assert after cmd path (it may unmute).
+                    am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                        AudioManager.ADJUST_MUTE, 0)
+                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+                }
+                shellSilent = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) == 0 &&
+                    am.isStreamMute(AudioManager.STREAM_VOICE_CALL) && !am.isSpeakerphoneOn
+                shellSilenceDetail = "shellSilent=$shellSilent voiceVol=" +
+                    "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/" +
+                    "${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} " +
+                    "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} " +
+                    "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute}$cmd"
+            } else {
+                if (shellSilent || shellSavedVoiceVol >= 0) {
+                    am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                        AudioManager.ADJUST_UNMUTE, 0)
+                    if (shellSavedVoiceVol >= 0)
+                        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, shellSavedVoiceVol, 0)
+                    runShellCmd("cmd", "audio", "set-mute", "0", "false")
+                    if (shellSavedVoiceVol >= 0)
+                        runShellCmd("cmd", "audio", "set-volume", "0", shellSavedVoiceVol.toString())
+                    if (am.isMicrophoneMute) am.isMicrophoneMute = false
+                    if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+                }
+                shellSilent = false; shellSavedVoiceVol = -1
+                shellSilenceDetail = "shellSilent=false restored voiceVol=" +
+                    "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)} " +
+                    "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} " +
+                    "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute}"
+            }
+        } catch (e: Exception) {
+            shellSilenceDetail = "shellSilent=$shellSilent error=${cause(e)}"
+        }
+        if (shellSilenceDetail != lastShellSilenceDiag) {
+            lastShellSilenceDiag = shellSilenceDetail
+            diag("Gateway silence shell: $shellSilenceDetail")
+        }
+        return shellSilenceDetail
+    }
+    override fun silenceStatus(): String = shellSilenceDetail
     override fun stopCapture() {
+        try { setGatewaySilent(false) } catch (e: Exception) { }
         stopUplink()
         running = false
         worker?.interrupt(); worker = null
@@ -794,7 +877,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(12)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(13)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)
@@ -822,6 +905,12 @@ class ShizukuCaptureClient(
      *  frame; false -> caller uses earpiece acoustic fallback. */
     fun playUplink(frame: ByteArray): Boolean = try { service?.playUplink(frame) ?: false } catch (e: Exception) { false }
     fun uplinkStatus(): String = try { service?.uplinkStatus() ?: "route=none service=null" } catch (e: Exception) { "route=none error=${e.message}" }
+    fun setGatewaySilent(silent: Boolean): String = try {
+        service?.setGatewaySilent(silent) ?: "shellSilent=false service=null"
+    } catch (e: Exception) { "shellSilent=false error=${e.message}" }
+    fun silenceStatus(): String = try {
+        service?.silenceStatus() ?: "shellSilent=false service=null"
+    } catch (e: Exception) { "shellSilent=false error=${e.message}" }
     fun stop() {
         try { service?.stopCapture() } catch (e: Exception) { }
         try { Shizuku.unbindUserService(args, conn, true) } catch (e: Exception) { }
