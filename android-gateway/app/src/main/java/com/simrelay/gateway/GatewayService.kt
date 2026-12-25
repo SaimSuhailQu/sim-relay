@@ -91,6 +91,12 @@ class GatewayService : Service() {
         "Smart rules: silent hours ${if (Prefs.ruleBool(this, "silentEnabled")) "ON${if (silentNow()) " (active now)" else ""}" else "off"} · VIP ${Prefs.ruleList(this, "vip").size} · auto-reply busy=${Prefs.ruleBool(this, "autoReplyBusy")} silent=${Prefs.ruleBool(this, "autoReplySilent")} · spam keywords ${Prefs.ruleList(this, "spamKeywords").size}\n" +
         "Shop call-backs open: ${Prefs.shopQueue(this).count { !it.done }} · scheduled SMS pending: ${(0 until Prefs.scheduledSms(this).length()).count { !Prefs.scheduledSms(this).getJSONObject(it).optBoolean("sent") }}\n" +
         "Call recording: ${if (Prefs.recordingEnabled(this)) "ON (records to this phone)" else "off"} · SIM slots: ${simSlotsJson().length()} · selected subId ${Prefs.selectedSubId(this)}"
+    fun dashboardStats(): Map<String, Any> = mapOf(
+        "online" to devices.values.count { it.online },
+        "paired" to devices.size, "battery" to batteryPercent(),
+        "charging" to isCharging(), "signal" to signalLevel(),
+        "relay" to relayAuthed, "state" to callStateName(),
+        "audioMode" to Prefs.audioMode(this))
     fun callStateName(): String = when {
         CallService.currentCall != null -> CallService.stateName(CallService.currentCall!!.state)
         lastCallState == TelephonyManager.CALL_STATE_RINGING -> "ringing"
