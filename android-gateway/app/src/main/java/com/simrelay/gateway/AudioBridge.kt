@@ -123,14 +123,22 @@ class AudioBridge(private val ctx: Context,
     /** Privacy + capture route: MODE_IN_CALL always (capture needs it),
      *  speakerphone only for explicit Speaker pickup. */
     @Volatile private var savedVoiceVol = -1
+    /** STREAM_VOICE_CALL minimum index (1 on Oppo — 0 clamps to 1,
+     *  v1.7.13 diag voiceVol=1/7). Reflection: API 28+ method,
+     *  minSdk 26. */
+    private fun minVoiceVol(am: AudioManager): Int = try {
+        AudioManager::class.java.getMethod("getStreamMinVolume", Int::class.javaPrimitiveType)
+            .invoke(am, AudioManager.STREAM_VOICE_CALL) as Int
+    } catch (e: Exception) { 0 }
     @Volatile private var silenceApplied = false
     @Volatile private var lastPrivacySig = ""
     private fun silenceGateway(am: AudioManager) {
-        // v1.7.13: v1.7.12 volume-0 alone left Oppo audible
-        // (ColorOS ignores/restores index for telecom downlink).
-        // Layered: app ADJUST_MUTE flag + volume 0 + speaker OFF,
-        // Shizuku shell same + cmd audio policy, re-assert ~600ms.
-        // Relay-owner only; restored end/stop, normal untouched.
+        // v1.7.14: Oppo min voice-call index is 1 and stream-mute
+        // is ignored for STREAM_VOICE_CALL (v1.7.13 diag
+        // voiceVol=1/7 streamMute=false, cmd audio unimplemented
+        // on ColorOS). App layer: volume to device minimum +
+        // speaker OFF; real silence is the shell silent-route
+        // (forceUse/master-mute). Relay-owner only.
         if (!callActive || !relayOwner) {
             silenceProof = false
             silenceDetail = "silence=off callActive=$callActive relayOwner=$relayOwner"
@@ -142,22 +150,22 @@ class AudioBridge(private val ctx: Context,
             if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
             am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
                 AudioManager.ADJUST_MUTE, 0)
-            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
             val shell = if (mode == "shizuku")
                 shizukuClient?.setGatewaySilent(true) ?: "shellSilent=false client=null"
             else "shellSilent=false mode=$mode"
             // Shell/cmd path can flip flags; app layer last.
             am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
                 AudioManager.ADJUST_MUTE, 0)
-            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
             if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
             silenceApplied = true
             val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
             val muted = am.isStreamMute(AudioManager.STREAM_VOICE_CALL)
-            silenceProof = Rules.gatewaySilentProof(vol, muted,
+            silenceProof = Rules.gatewaySilentProof(vol, minVoiceVol(am),
                 am.isSpeakerphoneOn, shell.contains("shellSilent=true"))
             silenceDetail = "silenceProof=$silenceProof voiceVol=$vol " +
-                "streamMute=$muted speakerphone=${am.isSpeakerphoneOn} $shell"
+                "minVol=${minVoiceVol(am)} streamMute=$muted speakerphone=${am.isSpeakerphoneOn} $shell"
         } catch (e: Exception) {
             silenceProof = false
             silenceDetail = "silenceProof=false error=${e.javaClass.simpleName}:${e.message}"

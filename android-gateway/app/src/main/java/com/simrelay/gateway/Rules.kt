@@ -144,12 +144,17 @@ object Rules {
                else Triple(false, streak, alerted)
     }
 
-    /** Gateway-silence proof: volume index 0 alone was NOT enough
-     *  on Oppo v1.7.12 (still audible). Require stream-mute flag +
-     *  speakerphone off + shell layer applied too. */
-    fun gatewaySilentProof(voiceVol: Int, streamMuted: Boolean,
+    /** Gateway-silence proof. Oppo v1.7.13 diag: voiceVol=1/7
+     *  streamMute=false — STREAM_VOICE_CALL minimum index is 1 on
+     *  this phone (setStreamVolume(0) clamps to min) and Android
+     *  ignores stream-mute for the voice-call stream, so vol=0 +
+     *  streamMute can NEVER pass there. Proof is now: volume at
+     *  device minimum + speakerphone off + shell silent-route
+     *  (AudioSystem forceUse to an unplugged wired/BT device, or
+     *  IAudioService master mute) read back applied. */
+    fun gatewaySilentProof(voiceVol: Int, minVoiceVol: Int,
                            speakerphone: Boolean, shellSilent: Boolean): Boolean =
-        voiceVol == 0 && streamMuted && !speakerphone && shellSilent
+        voiceVol <= minVoiceVol && !speakerphone && shellSilent
 
     // ---- shop mode call-back queue ----
     data class ShopEntry(val id: String, val number: String, val name: String,

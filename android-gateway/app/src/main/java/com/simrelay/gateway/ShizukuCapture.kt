@@ -617,15 +617,29 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         uplinkRoute = "none"; uplinkPlayed = 0; uplinkErrors = 0; uplinkAgc.reset()
     }
 
-    // ---- v1.7.13 gateway silence (shell layer) ----
-    // v1.7.12 app-process setStreamVolume(VOICE_CALL,0) left Oppo
-    // audible: ColorOS restores/ignores volume index for telecom
-    // downlink. Shell layer: ADJUST_MUTE stream-mute flag + volume 0
-    // + speakerphone OFF + mic mute from shell AudioManager, plus
-    // `cmd audio` shell policy as second path. Readback is proof;
-    // Doctor names each leg. Restored on call end/stop.
+    // ---- v1.7.14 gateway silence (shell silent-route) ----
+    // v1.7.13 device proof (Oppo Doctor): voiceVol=1/7
+    // streamMute=false shellSilent=false, "cmd audio: No shell
+    // command implementation". Root cause: STREAM_VOICE_CALL
+    // minimum index is 1 on this phone (setStreamVolume(0) clamps
+    // to min) and Android ignores stream-mute for the voice-call
+    // stream, so volume/mute legs can never silence the earpiece.
+    // Real silence = route communication audio to a device that
+    // is not plugged in: AudioSystem.setForceUse(FOR_COMMUNICATION,
+    // FORCE_WIRED_ACCESSORY/BT_SCO) via reflection from the shell
+    // process (uid 2000 holds MODIFY_AUDIO_ROUTING), read back
+    // with getForceUse. Fallback if forceUse is refused/ignored:
+    // IAudioService.setMasterMute via ServiceManager binder.
+    // Volume still pinned to device minimum + speaker OFF.
+    // Relay-owner only (app gate); restored on call end/stop so a
+    // normal Oppo call is untouched. Watchdog runs while silence
+    // is WANTED (v1.7.13 watchdog keyed on proof and exited
+    // immediately when proof failed — never re-asserted).
+    @Volatile private var silenceWanted = false
     @Volatile private var shellSilent = false
     @Volatile private var shellSavedVoiceVol = -1
+    @Volatile private var masterMuteSetByUs = false
+    @Volatile private var forceUseSetByUs = false
     @Volatile private var shellSilenceDetail = "shellSilent=false not-applied"
     @Volatile private var lastShellSilenceDiag = ""
     @Volatile private var silenceWatchdogAlive = false
@@ -634,12 +648,90 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     private fun shellAudio(): AudioManager? = try {
         shellContext()?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     } catch (e: Exception) { null }
-    private fun runShellCmd(vararg args: String): String = try {
-        val proc = ProcessBuilder(*args).redirectErrorStream(true).start()
-        val out = proc.inputStream.bufferedReader().readText().trim().take(120)
-        if (!proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) { proc.destroy(); "timeout" }
-        else "exit=${proc.exitValue()}${if (out.isBlank()) "" else " $out"}"
-    } catch (e: Exception) { "failed ${cause(e)}" }
+    private fun minVoiceVol(am: AudioManager): Int = try {
+        AudioManager::class.java.getMethod("getStreamMinVolume", Int::class.javaPrimitiveType)
+            .invoke(am, AudioManager.STREAM_VOICE_CALL) as Int
+    } catch (e: Exception) { 0 }
+    // AudioSystem forceUse constants (hidden API, stable since API 1):
+    // FOR_COMMUNICATION=0; FORCE_NONE=0, FORCE_HEADPHONES=2,
+    // FORCE_BT_SCO=3, FORCE_WIRED_ACCESSORY=5.
+    private fun forceUse(config: Int?): Int = try {
+        val cls = Class.forName("android.media.AudioSystem")
+        if (config == null)
+            cls.getMethod("getForceUse", Int::class.javaPrimitiveType)
+                .invoke(null, 0) as Int
+        else cls.getMethod("setForceUse", Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType).invoke(null, 0, config) as Int
+    } catch (e: Exception) { -99 }
+    private fun forceUseName(v: Int) = when (v) {
+        0 -> "NONE"; 1 -> "SPEAKER"; 2 -> "HEADPHONES"; 3 -> "BT_SCO"
+        5 -> "WIRED_ACCESSORY"; -99 -> "unavailable"; else -> "force$v" }
+    private fun audioService(): Any? = try {
+        val sm = Class.forName("android.os.ServiceManager")
+        val binder = sm.getMethod("getService", String::class.java)
+            .invoke(null, "audio") as? IBinder
+        if (binder == null) null else
+            Class.forName("android.media.IAudioService\$Stub")
+                .getMethod("asInterface", IBinder::class.java)
+                .invoke(null, binder)
+    } catch (e: Exception) { null }
+    private fun masterMute(mute: Boolean?): Boolean? {
+        val svc = audioService() ?: return null
+        return try {
+            if (mute == null)
+                svc.javaClass.getMethod("isMasterMute").invoke(svc) as Boolean
+            else {
+                // Signature varies by release; try known forms.
+                val forms: List<Array<Any>> = listOf(
+                    arrayOf(mute, 0, "android"),
+                    arrayOf(mute, 0, "android", 0),
+                    arrayOf(mute, 0))
+                var done = false
+                for (args in forms) {
+                    try {
+                        val types = args.map {
+                            when (it) { is Boolean -> Boolean::class.javaPrimitiveType
+                                is Int -> Int::class.javaPrimitiveType
+                                else -> String::class.java } }.toTypedArray()
+                        svc.javaClass.getMethod("setMasterMute", *types)
+                            .invoke(svc, *args); done = true; break
+                    } catch (e: NoSuchMethodException) { }
+                }
+                if (done) masterMute(null) else null
+            }
+        } catch (e: Exception) { null }
+    }
+    /** Apply every silence layer; returns readback detail. */
+    private fun applyShellSilence(am: AudioManager): String {
+        if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
+        // Silent route first (preserves telephony-TX uplink);
+        // master mute only if forceUse does not stick, since it
+        // may also mute the injected uplink track.
+        var fu = forceUse(null)
+        if (fu != 5 && fu != 3 && fu != 2) {
+            forceUse(5); fu = forceUse(null)
+            if (fu != 5) { forceUse(3); fu = forceUse(null) }
+            if (fu == 5 || fu == 3) forceUseSetByUs = true
+        }
+        var mm = masterMute(null)
+        if (fu != 5 && fu != 3 && fu != 2 && mm != true) {
+            mm = masterMute(true)
+            if (mm == true) masterMuteSetByUs = true
+        }
+        if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVoiceVol(am), 0)
+        val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+        val min = minVoiceVol(am)
+        shellSilent = vol <= min && !am.isSpeakerphoneOn &&
+            (fu == 5 || fu == 3 || fu == 2 || mm == true)
+        return "shellSilent=$shellSilent silent-route voiceVol=$vol/" +
+            "${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} minVol=$min " +
+            "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} " +
+            "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute} " +
+            "forceUse=${forceUseName(fu)} masterMute=$mm " +
+            "silenceRestores=$silenceRestores silenceForces=$silenceForceCount"
+    }
     @Synchronized override fun setGatewaySilent(silent: Boolean): String {
         val am = shellAudio()
         if (am == null) {
@@ -648,48 +740,26 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         }
         try {
             if (silent) {
+                silenceWanted = true
                 val cur = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                if (!shellSilent && cur > 0) shellSavedVoiceVol = cur
-                if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
-                am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
-                    AudioManager.ADJUST_MUTE, 0)
-                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+                if (shellSavedVoiceVol < 0 && cur > minVoiceVol(am))
+                    shellSavedVoiceVol = cur
                 // Mic mute NOT here: app layer mutes only when
                 // telephony-TX accepted (else acoustic uplink dies).
-                var cmd = ""
-                if (!shellSilent || am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0 ||
-                    !am.isStreamMute(AudioManager.STREAM_VOICE_CALL)) {
-                    cmd = " cmdAudioMute=" + runShellCmd("cmd", "audio", "set-mute", "0", "true") +
-                        " cmdAudioVol=" + runShellCmd("cmd", "audio", "set-volume", "0", "0")
-                    // Re-assert after cmd path (it may unmute).
-                    am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
-                        AudioManager.ADJUST_MUTE, 0)
-                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
-                }
-                shellSilent = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) == 0 &&
-                    am.isStreamMute(AudioManager.STREAM_VOICE_CALL) && !am.isSpeakerphoneOn
-                shellSilenceDetail = "shellSilent=$shellSilent voiceVol=" +
-                    "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)}/" +
-                    "${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} " +
-                    "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} " +
-                    "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute}$cmd"
+                shellSilenceDetail = applyShellSilence(am)
             } else {
-                if (shellSilent || shellSavedVoiceVol >= 0) {
-                    am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
-                        AudioManager.ADJUST_UNMUTE, 0)
-                    if (shellSavedVoiceVol >= 0)
-                        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, shellSavedVoiceVol, 0)
-                    runShellCmd("cmd", "audio", "set-mute", "0", "false")
-                    if (shellSavedVoiceVol >= 0)
-                        runShellCmd("cmd", "audio", "set-volume", "0", shellSavedVoiceVol.toString())
-                    if (am.isMicrophoneMute) am.isMicrophoneMute = false
-                    if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
-                }
+                silenceWanted = false
+                if (forceUseSetByUs) { forceUse(0); forceUseSetByUs = false }
+                if (masterMuteSetByUs) { masterMute(false); masterMuteSetByUs = false }
+                if (shellSavedVoiceVol >= 0)
+                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, shellSavedVoiceVol, 0)
+                if (am.isMicrophoneMute) am.isMicrophoneMute = false
+                if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
                 shellSilent = false; shellSavedVoiceVol = -1
                 silenceRestores = 0; silenceForceCount = 0
                 shellSilenceDetail = "shellSilent=false restored voiceVol=" +
                     "${am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)} " +
-                    "streamMute=${am.isStreamMute(AudioManager.STREAM_VOICE_CALL)} " +
+                    "forceUse=${forceUseName(forceUse(null))} masterMute=${masterMute(null)} " +
                     "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute}"
             }
         } catch (e: Exception) {
@@ -703,39 +773,35 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
         return shellSilenceDetail
     }
 
-    // ColorOS restores voiceVol=7/7 under telecom (user diag:
-    // speakerphone=false micMute=true yet voiceVol=7/7). One-shot
-    // mute loses. Shell watchdog forces mute+0+speaker OFF every
-    // 300ms while relay-owner silent; restores counted for Doctor.
+    // ColorOS/telecom can restore route+volume mid-call. Watchdog
+    // forces silent-route + min volume + speaker OFF every 300ms
+    // while silence is wanted; restores counted for Doctor.
     private fun startSilenceWatchdog() {
         if (silenceWatchdogAlive) return
         silenceWatchdogAlive = true
         thread(isDaemon = true, name = "simrelay-silence-watchdog") {
-            while (shellSilent) {
+            while (silenceWanted) {
                 try {
                     val am = shellAudio()
                     if (am != null) {
                         val vol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                        val muted = am.isStreamMute(AudioManager.STREAM_VOICE_CALL)
-                        if (vol > 0 || !muted || am.isSpeakerphoneOn) {
+                        val fu = forceUse(null)
+                        val routeSilent = fu == 5 || fu == 3 || fu == 2 ||
+                            masterMute(null) == true
+                        if (vol > minVoiceVol(am) || !routeSilent || am.isSpeakerphoneOn) {
                             silenceRestores++
-                            if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
-                            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
-                                AudioManager.ADJUST_MUTE, 0)
-                            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
-                            if (silenceRestores % 10L == 1L)
-                                runShellCmd("cmd", "audio", "set-volume", "0", "0")
+                            shellSilenceDetail = applyShellSilence(am)
                             if (silenceRestores == 1L || silenceRestores % 20L == 0L)
-                                diag("Gateway silence watchdog: system restored voiceVol=$vol streamMute=$muted speakerphone=${am.isSpeakerphoneOn} — forced 0/mute (restores=$silenceRestores)")
+                                diag("Gateway silence watchdog: system restored voiceVol=$vol forceUse=${forceUseName(fu)} speakerphone=${am.isSpeakerphoneOn} — forced silent-route (restores=$silenceRestores)")
+                        } else {
+                            shellSilent = true
+                            shellSilenceDetail = "shellSilent=true silent-route voiceVol=$vol/" +
+                                "${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} minVol=${minVoiceVol(am)} " +
+                                "speakerphone=${am.isSpeakerphoneOn} micMute=${am.isMicrophoneMute} " +
+                                "forceUse=${forceUseName(fu)} masterMute=${masterMute(null)} " +
+                                "silenceRestores=$silenceRestores silenceForces=$silenceForceCount"
                         }
                         silenceForceCount++
-                        val v2 = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                        val m2 = am.isStreamMute(AudioManager.STREAM_VOICE_CALL)
-                        shellSilenceDetail = "shellSilent=${v2 == 0 && m2 && !am.isSpeakerphoneOn} " +
-                            "voiceVol=$v2/${am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)} " +
-                            "streamMute=$m2 speakerphone=${am.isSpeakerphoneOn} " +
-                            "micMute=${am.isMicrophoneMute} silenceRestores=$silenceRestores " +
-                            "silenceForces=$silenceForceCount"
                     }
                 } catch (e: Exception) { }
                 Thread.sleep(300)
@@ -923,7 +989,7 @@ class ShizukuCaptureClient(
     @Volatile var bound = false; private set
     private val args = Shizuku.UserServiceArgs(
         ComponentName("com.simrelay.gateway", ShizukuCaptureService::class.java.name))
-        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(13)
+        .daemon(false).processNameSuffix("shizuku_capture").debuggable(false).version(14)
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             service = IShizukuCapture.Stub.asInterface(binder)

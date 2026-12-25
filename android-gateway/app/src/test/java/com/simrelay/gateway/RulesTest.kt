@@ -180,11 +180,13 @@ class RulesTest {
         assertFalse(Rules.dueScheduled(100, 200, sent = true))
     }
 
-    @Test fun gatewaySilenceNeedsMuteFlagAndShell() {
-        assertTrue(Rules.gatewaySilentProof(0, true, false, true))
-        assertFalse(Rules.gatewaySilentProof(0, false, false, true)) // v1.7.12 volume-only
-        assertFalse(Rules.gatewaySilentProof(0, true, true, true))
-        assertFalse(Rules.gatewaySilentProof(0, true, false, false))
-        assertFalse(Rules.gatewaySilentProof(3, true, false, true))
+    @Test fun gatewaySilenceNeedsMinVolumeAndSilentRoute() {
+        // Oppo: min voice-call index is 1, stream-mute ignored.
+        assertTrue(Rules.gatewaySilentProof(1, 1, false, true))
+        assertTrue(Rules.gatewaySilentProof(0, 0, false, true))
+        assertFalse(Rules.gatewaySilentProof(1, 1, false, false)) // v1.7.13: min vol alone audible
+        assertFalse(Rules.gatewaySilentProof(1, 1, true, true))
+        assertFalse(Rules.gatewaySilentProof(3, 1, false, true))
+        assertFalse(Rules.gatewaySilentProof(7, 1, false, true))
     }
 }

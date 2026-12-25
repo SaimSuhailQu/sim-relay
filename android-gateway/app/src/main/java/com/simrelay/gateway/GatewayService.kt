@@ -172,7 +172,14 @@ class GatewayService : Service() {
             audio?.enforcePrivacy(reason); return
         }
         audio?.relayOwner = callOwnerId != null
-        val route = try { CallService.instance?.applyEarpieceRoute(reason) } catch (e: Exception) { "route apply failed: ${e.message}" }
+        // v1.7.14: during a relay-owner Shizuku call the shell
+        // silent-route (forceUse wired/BT) IS the privacy route —
+        // forcing earpiece here would undo gateway silence (Oppo
+        // min voice volume 1/7 is still audible). Normal call
+        // (no owner) keeps earpiece forcing.
+        val route = if (mode == "shizuku" && callOwnerId != null)
+            "route=silent-route kept (relay owner, earpiece NOT forced)"
+        else try { CallService.instance?.applyEarpieceRoute(reason) } catch (e: Exception) { "route apply failed: ${e.message}" }
         diag("Privacy ($reason): Normal/private owner=${callOwnerName.ifBlank { "none" }} ${route ?: "route=unknown (gateway not default phone app?)"}")
         audio?.enforcePrivacy(reason)
     }
@@ -184,6 +191,10 @@ class GatewayService : Service() {
         // non-earpiece route, never re-enter.
         if (applyingPrivacy) return
         if (route == android.telecom.CallAudioState.ROUTE_EARPIECE) return
+        // Silent-route change during relay-owner Shizuku call is
+        // our own silence leg, not a leak — only SPEAKER re-applies.
+        if (Prefs.audioMode(this) == "shizuku" && callOwnerId != null &&
+            route != android.telecom.CallAudioState.ROUTE_SPEAKER) return
         if (lastEmittedState == "active" || lastEmittedState == "dialing" || lastEmittedState == "holding") {
             applyingPrivacy = true
             try { applyCallPrivacy("route change to ${CallService.instance?.routeName(route) ?: route}") }
@@ -537,7 +548,7 @@ class GatewayService : Service() {
                 pendingLocal[conn] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 try { conn.send(msg("hello2", "v" to SimCrypto.PROTO,
                     "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.13")) } catch (e: Exception) { }
+                    "gwVersion" to "1.7.14")) } catch (e: Exception) { }
                 // Old (v1.3) client never answers hello2: tell it plainly
                 // in a message type it already displays, never silently.
                 Handler(Looper.getMainLooper()).postDelayed({
@@ -730,7 +741,7 @@ class GatewayService : Service() {
         if (mode == "shizuku" && lastEmittedState == "active")
             leg(a?.silenceProof == true, "gateway-silence",
                 a?.silenceDetail ?: "silence=not-applied",
-                "Oppo still audible leg: need voiceVol=0 + streamMute=true + speakerphone=false + shellSilent=true; volume-0 alone failed v1.7.12 — send this Doctor line")
+                "Oppo still audible leg: need voiceVol=minVol + speakerphone=false + shellSilent=true (forceUse WIRED_ACCESSORY/BT_SCO or masterMute=true); min-volume alone failed v1.7.13 — send this Doctor line")
         leg(true, "audio-path", "downlink sent on ONE session only: $audioPathName sent=$audioFramesSent (local preferred; duplicate local+relay = broken voice; AGC gain>=1 never attenuates)")
         leg(isDefaultDialer(), "default-dialer", "defaultDialer=${isDefaultDialer()}",
             "set SIM Relay as default phone app — Android silently refuses answer/end/route otherwise")
@@ -742,7 +753,7 @@ class GatewayService : Service() {
             "--- NO CULPRIT in gateway legs --- if XS still silent, culprit is XS playback/session leg: run Doctor on XS"
         else "--- CULPRITS FOUND (${culprits.size}) ---\n" +
             culprits.mapIndexed { i, c -> "${i + 1}. $c" }.joinToString("\n")
-        return "=== DOCTOR VERDICT (Android gateway v1.7.13) ===\n" +
+        return "=== DOCTOR VERDICT (Android gateway v1.7.14) ===\n" +
             lines.joinToString("\n") + "\n" + verdict
     }
     /** Diagnostics export text (no pairing code/secret inside). */
@@ -752,7 +763,7 @@ class GatewayService : Service() {
         // capture lines out before the user shared the log, so a
         // capture=0 report arrived with no capture evidence at all.
         val log = synchronized(diagLog) { diagLog.take(300) }
-        return "SIM Relay gateway diagnostics v1.7.13\n" +
+        return "SIM Relay gateway diagnostics v1.7.14\n" +
             doctorReport() + "\n\n" +
             callControlSummary() +
             "\n\nDiagnostics (newest first, ${log.size} lines):\n" +
@@ -781,7 +792,7 @@ class GatewayService : Service() {
         "blocked" to JSONArray(Prefs.blockedNumbers(this)),
         "callState" to lastEmittedState, "callNumber" to ringingNumber,
         // v1.4.0 health checklist + security state for the iPhone.
-        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.13",
+        "proto" to SimCrypto.PROTO, "gwVersion" to "1.7.14",
         "batteryExempt" to batteryExempt(),
         "permSms" to hasPerm(Manifest.permission.RECEIVE_SMS),
         "permContacts" to hasPerm(Manifest.permission.READ_CONTACTS),
@@ -982,7 +993,7 @@ class GatewayService : Service() {
                 pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
-                    "gwVersion" to "1.7.13"))
+                    "gwVersion" to "1.7.14"))
             }
             // Local handshake step 2: client salt + device id, then the
             // first encrypted message (auth2) proves code+secret.
@@ -1078,7 +1089,7 @@ class GatewayService : Service() {
             audit("Paired/connected ${sess.deviceName} (${sess.transport}, " +
                 if (sess.strongPairing) "QR-secret encryption)" else "CODE-ONLY pairing — scan QR for strong encryption)")
             reply(msg("auth_ok", "proto" to SimCrypto.PROTO,
-                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.13"))
+                "strongPairing" to sess.strongPairing, "gwVersion" to "1.7.14"))
             broadcastStatus(); sendCallSnapshot(reply)
             return
         }
