@@ -626,7 +626,7 @@ class GatewayService : Service() {
                 val env = sess.encryptAudio(frame)
                 if (sess.transport == "local") {
                     sessionsByConn.entries.firstOrNull { it.value === sess }?.key?.send(env)
-                } else if (relayAuthed) relayClient?.send(env)
+                } else if (relayAuthed) { relayClient?.send(env) }
             } catch (e: Exception) { }
         }
     }

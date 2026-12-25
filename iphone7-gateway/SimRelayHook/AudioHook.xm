@@ -797,7 +797,11 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
     for(uint32_t i=0;i<got;i++){ float v=tmp[i]; if(v>1)v=1; if(v<-1)v=-1; v*=srGain; if(v>1)v=1; if(v<-1)v=-1; pcm[i]=(int16_t)lrintf(v*32767.0f); }
     if(got) sr_down_write(pcm,got);
   }
-  if(io && !sr_diag() && sr_uplink_fresh() && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<2000))
+  // Privacy mute (relay owner only; bypass never reaches here):
+  // zero local output whenever capture is loud/recent, regardless
+  // of XS mic freshness — gateway speaker must stay silent even
+  // while XS user is not speaking.
+  if(io && !sr_diag() && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<5000))
     sr_zero_buffers(io);
   return feederLoud?0:1;
 }
@@ -851,8 +855,8 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
           // Final output unit: zero post-render once capture elsewhere
           // is proven loud -> voice only on XS, silent on iPhone 7.
           // (Never zero inner units: that caused peak=0 before.)
-          if(isFinal && bus==0 && !sr_diag() && sr_uplink_fresh() &&
-             sr_now_ms()-atomic_load(&gLastLoudMs)<2000) sr_zero_buffers(ioData);
+          if(isFinal && bus==0 && !sr_diag() &&
+             sr_now_ms()-atomic_load(&gLastLoudMs)<5000) sr_zero_buffers(ioData);
           return st;
         }
         sr_capture_forward(unit,bus,src,count,rate,peak,ioData);
@@ -865,7 +869,8 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
           return st;
         }
         if(sr_diag()) return st; // diag: no inject, local mic untouched
-        if(!sr_uplink_fresh())return st; // no fresh XS mic frames: local mic untouched
+        // Relay owner only (bypass returned above): local mic NEVER
+        // leaks. No fresh XS mic = silence, not gateway mic.
         // Inject only into selected call unit (same vpio/rioc), never all bus-1.
         uint32_t styp=unit_subtype(unit); if(gSelectedUnit && gSelectedUnit!=(void*)unit && styp!='vpio' && styp!='rioc'){
           float pk=0; float tmp2[64]; buffer_to_mono(ioData,frames<64?frames:64,&fmt,tmp2,64,&pk);
@@ -874,11 +879,11 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
             ufcc,rate,(int)(pk*1000)); }
           return st;
         }
-        if(!gIsPrimary && sr_now_ms()-atomic_load(&gLastLoudMs)>5000) return st; // feeder injects only if it is the capturing process
+        if(!gIsPrimary && sr_now_ms()-atomic_load(&gLastLoudMs)>5000){ sr_zero_buffers(ioData); return st; } // feeder not capturing: mic muted
         uint32_t need=(uint32_t)(((uint64_t)frames*16000)/rate)+4; if(need>4096)need=4096;
         int16_t pcm[4096];
         pthread_mutex_lock(&gUpLock); uint32_t have=sr_ring_read(&gUpRing,pcm,need); pthread_mutex_unlock(&gUpLock);
-        if(have==0)return st;
+        if(have==0){ sr_zero_buffers(ioData); return st; } // XS mic silent/absent = silence
         float src[4096],dst[4096],peak=0;
         for(uint32_t i=0;i<have;i++){src[i]=pcm[i]/32768.0f; float a=fabsf(src[i]); if(a>peak)peak=a;}
         atomic_store(&gUpPeakMilli,(int)(peak*1000));
