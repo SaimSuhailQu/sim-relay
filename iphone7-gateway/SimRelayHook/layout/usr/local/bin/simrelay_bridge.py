@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.18"
+GW_VERSION = "0.3.19"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -1217,7 +1217,8 @@ class Bridge:
             # Only a hangup awaiting confirmation, or a call previously
             # confirmed live by a non-zero status, may end on 0.
             prev_state = self.call.get("state", "idle")
-            if time.time() < self.hangup_pending_until or self.call_live_confirmed:
+            dial_age = time.time() - self.dial_started_at if self.dial_started_at else 999
+            if time.time() < self.hangup_pending_until or self.call_live_confirmed or dial_age > 45:
                 state = "ended"
                 log("call_status 0 -> ended (hangup_pending=%s live_confirmed=%s prev=%s)" % (
                     time.time() < self.hangup_pending_until, self.call_live_confirmed, prev_state))
@@ -1563,9 +1564,20 @@ class Bridge:
             try:
                 self._bypass = os.path.exists(bypass)
                 with self.lock:
+                    st = self.call.get("state")
+                    dial_age = time.time() - self.dial_started_at if self.dial_started_at else 999
+                    # Normal-call priority: an unconfirmed dialing/
+                    # ringing state older than 45s is a dead relay
+                    # attempt, NOT a live call. Clear it so the gate
+                    # returns to BYPASS and a normal iPhone 7 call is
+                    # never zeroed/injected (Call Failed 2026-12-25).
+                    if st in ("dialing", "ringing") and not self.call_live_confirmed and dial_age > 45:
+                        log("gate: stale unconfirmed %s %.0fs - clearing owner/state, BYPASS for normal calls" % (st, dial_age))
+                        self.call.update(state="idle", ownerId="", uuid="")
+                        st = "idle"
                     active = (bool(self.call.get("ownerId")) and
-                              self.call.get("state") in
-                              ("dialing", "ringing", "active", "holding"))
+                              (st in ("dialing", "ringing") or
+                               (st in ("active", "holding") and self.call_live_confirmed)))
                 active = active and not self._bypass
                 if active:
                     with open(flag, "w") as f:
@@ -1612,7 +1624,15 @@ def load_config():
     except FileNotFoundError:
         pass
     except Exception as e:
-        log("config read failed (%s) — using defaults" % e)
+        # NEVER regenerate code/secret over a corrupt config: that
+        # silently breaks XS pairing. Preserve the file, run with
+        # temporary values, Doctor/re-pair is then explicit.
+        log("config read failed (%s) — preserving file, NOT overwriting pairing secret" % e)
+        try:
+            os.replace(CONFIG_PATH, CONFIG_PATH + ".bad")
+            log("corrupt config moved to %s.bad" % CONFIG_PATH)
+        except OSError:
+            return {"code": "TEMP0000", "secret": "", "relay": DEFAULT_RELAY, "_config_corrupt": True}
     changed = False
     if not cfg.get("code"):
         cfg["code"] = "".join(secrets.choice(CODE_CHARS) for _ in range(8))

@@ -40,6 +40,7 @@ import LocalAuthentication
   private var playGeneration = 0 // stale completion callbacks must not drain new backlog
   private var lastPlayedCallbackAt = Date.distantPast
   private var playedFrames = 0
+  private var flushes = 0 // live-edge flushes (backlog>320ms)
   // Mic envelope AGC (v1.6.25): XS mic was "a lot difficult to hear"
   // at far side. Envelope (not per-frame peak) so gain does not pump;
   // fast down, slow up, cap 4x, soft limit. Android uplink AGC is
@@ -217,7 +218,7 @@ import LocalAuthentication
     let session = AVAudioSession.sharedInstance()
     let route = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
     let input = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
-    return "route=[\(route)] input=[\(input)] engine=\(engine.isRunning) callAudio=\(callAudioActive) micFrames=\(micFrames) micRaw=\(micRawFrames) tap=\(micTapInstalled) micPerm=\(session.recordPermission.rawValue) category=\(session.category.rawValue) mode=\(session.mode.rawValue) speakerPref=\(speakerRoute) testSpeaker=\(testSpeaker) dropped=\(droppedFrames) scheduled=\(scheduledFrames) played=\(playedFrames) underruns=\(underruns) playerPlaying=\(player.isPlaying) micGain=\(String(format: "%.1f", micGain)) micErr=\(micLastError)"
+    return "route=[\(route)] input=[\(input)] engine=\(engine.isRunning) callAudio=\(callAudioActive) micFrames=\(micFrames) micRaw=\(micRawFrames) tap=\(micTapInstalled) micPerm=\(session.recordPermission.rawValue) category=\(session.category.rawValue) mode=\(session.mode.rawValue) speakerPref=\(speakerRoute) testSpeaker=\(testSpeaker) dropped=\(droppedFrames) scheduled=\(scheduledFrames) played=\(playedFrames) underruns=\(underruns) flushes=\(flushes) backlogMs=\(scheduledFrames/16) playerPlaying=\(player.isPlaying) micGain=\(String(format: "%.1f", micGain)) micErr=\(micLastError)"
   }
   private func keepaliveStatus() -> String {
     let running = keepaliveEngine?.isRunning ?? false
@@ -587,10 +588,15 @@ import LocalAuthentication
     // Backlog accounting is generation-guarded and self-heals: if no
     // completion callback for >1s while backlog is high, reset the
     // counter instead of dropping voice forever.
-    if scheduledFrames > 12000 {
-      if Date().timeIntervalSince(lastPlayedCallbackAt) > 1 {
-        scheduledFrames = 0; playGeneration += 1; lastPlayedCallbackAt = Date()
-      } else { droppedFrames += 1; return peak }
+    // Low delay (user: voice lots delayed): backlog is delay.
+    // >320ms scheduled = hearing old voice; flush to live edge:
+    // stop discards stale buffers, generation guard ignores their
+    // callbacks, then this newest frame plays immediately. Flush
+    // ONLY on excess, never on underrun (that muted v1.6.25).
+    if scheduledFrames > 5120 {
+      flushes += 1
+      player.stop()
+      scheduledFrames = 0; playGeneration += 1; lastPlayedCallbackAt = Date()
     }
     scheduledFrames += Int(frames)
     let gen = playGeneration

@@ -71,7 +71,22 @@ echo "== Reloading tweak daemons"
 killall -9 callservicesd mediaserverd 2>/dev/null || true
 
 echo "== Pairing secret kept across installs (create only if missing)"
-"$PY" -c "import json,secrets,os; p='/var/jb/etc/simrelay/gateway.json'; c=json.load(open(p)) if os.path.exists(p) else {}; made=not c.get('secret'); c['secret']=c.get('secret') or secrets.token_hex(16); json.dump(c,open(p,'w'),indent=2); os.chmod(p,0o600); print('secret created' if made else 'secret kept - XS stays paired')" 2>&1 || true
+"$PY" - <<'PYEOF' 2>&1 || true
+import json,secrets,os,shutil; p='/var/jb/etc/simrelay/gateway.json'; bak=p+'.bak'; c={};
+try:
+ c=json.load(open(p)) if os.path.exists(p) else {}
+except Exception:
+ c={}
+if not c.get('secret') and os.path.exists(bak):
+ try:
+  b=json.load(open(bak)); c=dict(b) if b.get('secret') else c
+ except Exception: pass
+made=not c.get('secret'); c['secret']=c.get('secret') or secrets.token_hex(16)
+if c.get('code'): c['code']=str(c['code']).strip().upper()
+if os.path.exists(p): shutil.copyfile(p,bak)
+json.dump(c,open(p+'.tmp','w'),indent=2); os.replace(p+'.tmp',p); os.chmod(p,0o600); shutil.copyfile(p,bak); os.chmod(bak,0o600)
+print('pairing secret created' if made else 'pairing secret kept - XS stays paired')
+PYEOF
 echo "== Starting bridge"
 launchctl bootout system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" 2>/dev/null || true
 launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" || true

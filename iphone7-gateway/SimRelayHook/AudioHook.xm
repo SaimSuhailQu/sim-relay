@@ -461,7 +461,11 @@ static void *diag_accept_loop(void *arg) {
 #ifdef SO_NOSIGPIPE
         int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-        NSString *line = [sr_audio_diag_json() stringByAppendingString:@"\n"];
+        NSString *line = nil;
+        @try { line = [sr_audio_diag_json() stringByAppendingString:@"\n"]; }
+        @catch (NSException *e) { line = nil; }
+        if (!line || line.length < 3)
+            line = [NSString stringWithFormat:@"{\"ok\":true,\"pid\":%d,\"hookMask\":%d,\"diagFallback\":true}\n", (int)getpid(), atomic_load(&gHookMask)];
         const uint8_t *b = (const uint8_t *)line.UTF8String;
         if (b) (void)send_all(fd, b, strlen((const char *)b));
         close(fd);
@@ -931,8 +935,8 @@ static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, c
 }
 static OSStatus (*orig_AudioUnitInitialize)(AudioUnit);
 static OSStatus hook_AudioUnitInitialize(AudioUnit unit){
-    char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
-    sr_hook_log("audio","AudioUnitInitialize unit %p subtype=%s",unit,ufcc);
+    if (sr_diag()) { char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
+    sr_hook_log("audio","AudioUnitInitialize unit %p subtype=%s",unit,ufcc); }
     return orig_AudioUnitInitialize(unit);
 }
 
@@ -946,16 +950,16 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit unit, AudioUnitPropertyID id
     if (id == kAudioUnitProperty_StreamFormat && data && size >= sizeof(AudioStreamBasicDescription)) {
         const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)data;
         if (asbd->mSampleRate > 0) atomic_store(&gHwRate, (int)asbd->mSampleRate);
-        char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
+        if (sr_diag()) { char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
         sr_hook_log("audio","SetFormat unit %p subtype=%s scope=%u elem=%u rate=%d ch=%u bits=%u flags=0x%x",
-          unit,ufcc,scope,element,(int)asbd->mSampleRate,asbd->mChannelsPerFrame,asbd->mBitsPerChannel,(unsigned)asbd->mFormatFlags);
+          unit,ufcc,scope,element,(int)asbd->mSampleRate,asbd->mChannelsPerFrame,asbd->mBitsPerChannel,(unsigned)asbd->mFormatFlags); }
     }
     if ((id == kAudioUnitProperty_SetRenderCallback || id == kAudioOutputUnitProperty_SetInputCallback)
         && data && size >= sizeof(AURenderCallbackStruct)) {
         const AURenderCallbackStruct *cb=(const AURenderCallbackStruct*)data;
-        char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
+        if (sr_diag()) { char ufcc[5]; sr_fourcc(unit_subtype(unit), ufcc);
         sr_hook_log("audio","SetCallback id=%u unit %p subtype=%s scope=%u elem=%u proc=%p",
-          id,unit,ufcc,scope,element,(void*)cb->inputProc);
+          id,unit,ufcc,scope,element,(void*)cb->inputProc); }
         if (!cb->inputProc) {
             pthread_mutex_lock(&gCbLock);
             for(int i=0;i<128;i++) if(gCbs[i].used && gCbs[i].unit==unit && gCbs[i].element==element){ gCbs[i].used=0; gCbs[i].proc=NULL; gCbs[i].refCon=NULL; }
