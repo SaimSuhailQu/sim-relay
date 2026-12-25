@@ -1176,12 +1176,38 @@ class Relay {
     diag('TEST loopback: tone sent');
   }
   bool _droppedAudioLogged = false;
+  Uint8List? _lastPlayedFrame; DateTime? _lastPlayedAt; int dupFramesDropped = 0;
   DateTime? testToneUntil;
   void _playAudio(Uint8List frame, {bool fromQueue = false}) {
     // Count reception BEFORE the play gate: ↓0 must mean no frames
     // arrived, not frames dropped by state/owner gating.
     if (audioFrames == 0) diag('First downlink audio frame received (state=$callState answering=$answering owner=$isCallOwner)');
     audioFrames++; lastAudioFrame = DateTime.now();
+    // Duplicate/echo guard: exact same loud PCM frame again within
+    // 300ms = duplicate delivery (local+relay) — drop it, voice was
+    // doubled. Silence repeats legitimately, never dropped.
+    {
+      var pk = 0;
+      for (var i = 0; i + 1 < frame.length; i += 2) {
+        var v = frame[i] | (frame[i + 1] << 8); if (v > 32767) v -= 65536;
+        if (v.abs() > pk) pk = v.abs();
+      }
+      final now = DateTime.now();
+      if (pk > 500 && _lastPlayedFrame != null && _lastPlayedAt != null &&
+          now.difference(_lastPlayedAt!).inMilliseconds < 300 &&
+          _lastPlayedFrame!.length == frame.length) {
+        var same = true;
+        for (var i = 0; i < frame.length; i++) {
+          if (_lastPlayedFrame![i] != frame[i]) { same = false; break; }
+        }
+        if (same) {
+          dupFramesDropped++;
+          if (dupFramesDropped % 50 == 1) diag('Duplicate downlink frame dropped total=$dupFramesDropped');
+          return;
+        }
+      }
+      if (pk > 500) { _lastPlayedFrame = Uint8List.fromList(frame); _lastPlayedAt = now; }
+    }
     final prevFrame = _lastFrameAt;
     if (prevFrame != null) {
       final gap = DateTime.now().difference(prevFrame).inMilliseconds;
