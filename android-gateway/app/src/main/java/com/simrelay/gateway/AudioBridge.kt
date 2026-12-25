@@ -118,6 +118,23 @@ class AudioBridge(private val ctx: Context,
 
     /** Privacy + capture route: MODE_IN_CALL always (capture needs it),
      *  speakerphone only for explicit Speaker pickup. */
+    @Volatile private var savedVoiceVol = -1
+    private fun silenceGateway(am: AudioManager) {
+        // Oppo silence: speaker OFF still leaves earpiece audible +
+        // acoustic echo loop (voice doubled on XS). Voice-call
+        // stream volume 0 during relay-owner call only; restored
+        // on call end/stop so normal calls are untouched.
+        try {
+            val cur = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            if (cur > 0) { if (savedVoiceVol < 0) savedVoiceVol = cur
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0) }
+        } catch (e: Exception) { }
+    }
+    private fun restoreVoiceVol(am: AudioManager) {
+        try { if (savedVoiceVol >= 0) {
+            am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, savedVoiceVol, 0)
+            savedVoiceVol = -1 } } catch (e: Exception) { }
+    }
     fun enforcePrivacy(reason: String) {
         // Pre-armed idle: do NOT switch to MODE_IN_CALL / focus /
         // speaker / mute yet — Capture Test STARTED in MODE_NORMAL,
@@ -149,6 +166,7 @@ class AudioBridge(private val ctx: Context,
                 diag("Privacy route ($reason): Speaker pickup — NOT private, people near S8 can hear (${amState()})")
             } else {
                 if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+                if (callActive) silenceGateway(am)
                 if (mode == "shizuku") {
                     // Oppo proof 2026-12-24: XS mic worked but Oppo
                     // speaker+mic stayed live. Mute the gateway mic
@@ -254,6 +272,7 @@ class AudioBridge(private val ctx: Context,
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
             if (am.isMicrophoneMute) am.isMicrophoneMute = false
+            restoreVoiceVol(am)
             if (am.mode != AudioManager.MODE_NORMAL) am.mode = AudioManager.MODE_NORMAL
         } catch (e: Exception) { }
     }
@@ -280,6 +299,7 @@ class AudioBridge(private val ctx: Context,
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.isSpeakerphoneOn = false
             am.isMicrophoneMute = false
+            restoreVoiceVol(am)
             am.mode = AudioManager.MODE_NORMAL
         } catch (e: Exception) { }
     }
