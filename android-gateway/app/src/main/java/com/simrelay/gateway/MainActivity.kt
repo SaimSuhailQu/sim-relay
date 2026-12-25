@@ -111,7 +111,7 @@ class MainActivity : Activity() {
         // large text, D-pad focus (applyDigitLayout below). Oppo unchanged.
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
             if (digit) setPadding(dp(8), dp(10), dp(8), dp(84))
-            else setPadding(dp(18), dp(28), dp(18), dp(120)) } // bottom clearance: last row never hides behind floating pill
+            else setPadding(dp(16), dp(42), dp(16), dp(120)) } // bottom clearance: last row never hides behind floating pill
         if (digit) digitRoot = root
         fun tv(t: String, size: Float, color: String = "#F5F5F4") = TextView(this).apply {
             text = t; textSize = if (digit) DigitUi.textSize(size) else size
@@ -172,7 +172,7 @@ class MainActivity : Activity() {
                 background = panelBg(); setPadding(dp(12), dp(8), dp(12), dp(8)) })
             header.addView(LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; tag = "dash"
                 setPadding(dp(14), 0, 0, 0)
-                addView(dt("SIM Relay", 24f, "#FFFFFF", true))
+                addView(dt("SIM Relay", 22f, "#FFFFFF", true))
                 addView(dt("G A T E W A Y", 11f, "#B9B9BE", true))
                 addView(dt("● This phone holds the SIM", 12f, "#7DFFAA"))
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
@@ -192,7 +192,7 @@ class MainActivity : Activity() {
             heroTop.addView(dt("v" + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }) + "  ·  $ip", 12f, "#8E8E93").apply {
                 gravity = Gravity.END; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
             hero.addView(heroTop)
-            dashHero = dt("Relay Online", 40f, "#FFFFFF", true).apply { setPadding(0, dp(10), 0, 0) }
+            dashHero = dt("Relay Online", 34f, "#FFFFFF", true).apply { setPadding(0, dp(10), 0, 0); maxLines = 1 }
             hero.addView(dashHero)
             hero.addView(dt("SIM  •  Encrypted  •  Voice Bridge", 14f, "#C9C9CE"))
             hero.addView(dt(wave(7, 42), 10f, "#2FA866").apply {
@@ -212,8 +212,8 @@ class MainActivity : Activity() {
             fun tile(icon: String, name: String): Pair<LinearLayout, TextView> {
                 val c = dcard(); c.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
                     setMargins(dp(4), dp(4), dp(4), dp(4)) }
-                c.addView(dt("$icon  $name", 12f, "#C9C9CE", true))
-                val v = dt("—", 26f, "#FFFFFF", true).apply { setPadding(0, dp(8), 0, dp(4)) }
+                c.setPadding(dp(14), dp(14), dp(14), dp(14)); c.addView(dt("$icon  $name", 11f, "#C9C9CE", true).apply { maxLines = 1 })
+                val v = dt("—", 21f, "#FFFFFF", true).apply { setPadding(0, dp(8), 0, dp(4)); setLineSpacing(0f, 1.1f) }
                 c.addView(v); return c to v }
             val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; tag = "dash" }
             val (batCard, batV) = tile("▭", "BATTERY"); dashBattery = batV
@@ -241,13 +241,13 @@ class MainActivity : Activity() {
             docRow.addView(chip("● SIM OK")); docRow.addView(chip("● Link OK").apply {
                 layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) } })
             docRow.addView(Button(this).apply { tag = "dash"; isAllCaps = false
-                text = "Run diagnostics  →"; textSize = 15f
+                text = "Run diagnostics →"; textSize = 13f; maxLines = 1
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor("#06280F"))
                 background = GradientDrawable().apply { cornerRadius = 999f
                     setColor(Color.parseColor("#8CFF6E")) }
-                setPadding(dp(18), dp(12), dp(18), dp(12))
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) }
+                setPadding(dp(10), dp(12), dp(10), dp(12))
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(10) }
                 setOnClickListener {
                     if (::doctorView.isInitialized) {
                         doctorView.text = GatewayService.instance?.doctorReport()
@@ -982,21 +982,21 @@ class MainActivity : Activity() {
             val sig = (st?.get("signal") as? Int) ?: -1
             val state = (st?.get("state") as? String) ?: "starting"
             dashHero?.text = if (st == null) "Starting…" else "Relay Online"
-            dashChip?.text = if (online > 0) "● Connected" else "○ Waiting for iPhone"
+            dashChip?.text = if (online > 0) "● Connected" else "○ Waiting"
             dashStats?.text = "Call state        Clients        Path\n" +
                 state.replaceFirstChar { it.uppercase() } + "                " + online +
                 "                " + if (st?.get("relay") == true) "Wi-Fi + Relay" else "Wi-Fi"
             dashBattery?.text = if (batt >= 0) "$batt%\n" +
-                if (st?.get("charging") == true) "Charging" else "On battery" else "—"
-            dashBattery?.textSize = 26f
+                if (st?.get("charging") == true) "Charging" else "Battery" else "—"
+            dashBattery?.textSize = 21f
             dashSignal?.text = when { sig >= 4 -> "Excellent"; sig == 3 -> "Good"
                 sig == 2 -> "Fair"; sig == 1 -> "Weak"; sig == 0 -> "No signal"; else -> "—" } +
                 "\n" + "▂▄▆█".take((sig + 1).coerceIn(0, 4)) + "  $sig/4"
-            dashClients?.text = "$online\nConnected now"
+            dashClients?.text = "$online\nonline now"
             dashAudio?.text = when (st?.get("audioMode") as? String) {
-                "shizuku" -> "Ready\nShizuku private"
-                "acoustic" -> "Speaker\nNOT private"
-                else -> "Ready\nNormal private" }
+                "shizuku" -> "Ready\nShizuku"
+                "acoustic" -> "Speaker\nnot private"
+                else -> "Ready\nprivate" }
             val recent = synchronized(GatewayService.diagLog) { GatewayService.diagLog.take(3) }
             dashActivity?.text = if (recent.isEmpty()) "No activity yet"
                 else recent.joinToString("\n\n") { "●  $it" }
