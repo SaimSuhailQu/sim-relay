@@ -94,6 +94,7 @@ static pthread_mutex_t gDownLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gUpLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t gFeederLock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic long gLastLoudMs = 0;
+static _Atomic long gLastAudibleMs = 0; // peak>0.002: quiet far voice still muted locally
 static _Atomic long gFeederLoudMs = 0;
 static _Atomic int gFeederActiveFd = -1;
 static _Atomic int gFeederSilentFd = -1;
@@ -444,6 +445,7 @@ static NSString *sr_audio_diag_json(void) {
         @"selectedBus": @(gSelectedBus),
         @"selectedSubtype": [NSString stringWithUTF8String:selFcc],
         @"lastLoudAgoMs": @(lastLoud > 0 ? nowMs - lastLoud : -1),
+        @"lastAudibleAgoMs": @(atomic_load(&gLastAudibleMs) > 0 ? nowMs - atomic_load(&gLastAudibleMs) : -1),
         @"lastUplinkAgoMs": @(lastUp > 0 ? nowMs - lastUp : -1),
         @"units": units,
     };
@@ -536,7 +538,7 @@ static void *feeder_reader_primary(void *arg){ int fd=(int)(intptr_t)arg; uint8_
       if(sr_diag() && active>=0 && active!=fd) continue; // diag: ONE feeder, sticky
       if(active>=0 && active!=fd && now-atomic_load(&gFeederLoudMs)<5000) continue;
       if(active!=fd){ atomic_store(&gFeederActiveFd,fd); sr_hook_log("audio","feeder active fd=%d peak=%d",fd,peak); }
-      atomic_store(&gFeederLoudMs,now); atomic_store(&gLastLoudMs,now);
+      atomic_store(&gFeederLoudMs,now); atomic_store(&gLastLoudMs,now); atomic_store(&gLastAudibleMs,now);
     } else if(active>=0 && active!=fd) continue; // duplicate silence inserts gaps
     else if(active<0){
       // Quiet ringback/silence must still flow or XS down stays 0:
@@ -779,6 +781,7 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
   if(!count || !sr_relay_active()) return 0; // bypass: never touch normal-call audio
   long nowMs=sr_now_ms();
   if(peak>0.01f) atomic_store(&gLastLoudMs,nowMs);
+  if(peak>0.002f) atomic_store(&gLastAudibleMs,nowMs);
   int feederLoud = gIsPrimary && (nowMs-atomic_load(&gFeederLoudMs)<2000) && atomic_load(&gFeederActiveFd)>=0;
   if(!feederLoud){
     { int pm=(int)(peak*1000); int cur=atomic_load(&gDownPeakMilli);
@@ -801,7 +804,7 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
   // zero local output whenever capture is loud/recent, regardless
   // of XS mic freshness — gateway speaker must stay silent even
   // while XS user is not speaking.
-  if(io && !sr_diag() && (peak>0.002f || nowMs-atomic_load(&gLastLoudMs)<5000))
+  if(io && !sr_diag() && (peak>0.002f || nowMs-atomic_load(&gLastAudibleMs)<5000))
     sr_zero_buffers(io);
   return feederLoud?0:1;
 }
@@ -849,14 +852,14 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
           rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,ust->renders,ust->peakMilli,ust->recentPeakMilli,
           (gSelectedUnit==(void*)unit && gSelectedBus==bus)?1:0); }
         uint32_t subtype=ust->subtype;
-        int isFinal=(subtype=='defr'||subtype=='genr'||subtype=='ahal');
+        int isFinal=(subtype=='defr'||subtype=='genr'||subtype=='ahal'||subtype=='vpio'||subtype=='rioc'||subtype=='auou'); // speaker-out units
         int selected=sr_select_source(unit,bus,rate,peak,subtype);
         if(!selected){
           // Final output unit: zero post-render once capture elsewhere
           // is proven loud -> voice only on XS, silent on iPhone 7.
           // (Never zero inner units: that caused peak=0 before.)
           if(isFinal && bus==0 && !sr_diag() &&
-             sr_now_ms()-atomic_load(&gLastLoudMs)<5000) sr_zero_buffers(ioData);
+             sr_now_ms()-atomic_load(&gLastAudibleMs)<5000) sr_zero_buffers(ioData);
           return st;
         }
         sr_capture_forward(unit,bus,src,count,rate,peak,ioData);
@@ -875,8 +878,9 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
         uint32_t styp=unit_subtype(unit); if(gSelectedUnit && gSelectedUnit!=(void*)unit && styp!='vpio' && styp!='rioc'){
           float pk=0; float tmp2[64]; buffer_to_mono(ioData,frames<64?frames:64,&fmt,tmp2,64,&pk);
           SRUnitStat *ust=unit_stat(unit,bus,rate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,pk);
-          if(ust->renders%250==0) { char ufcc[5]; sr_fourcc(ust->subtype, ufcc); sr_hook_log("audio","unit %p bus=1 subtype=%s rate=%d peak=%d/1000 selected=0 (no inject)",unit,
+          if(ust->renders%250==0) { char ufcc[5]; sr_fourcc(ust->subtype, ufcc); sr_hook_log("audio","unit %p bus=1 subtype=%s rate=%d peak=%d/1000 selected=0 (mic zeroed, no inject)",unit,
             ufcc,rate,(int)(pk*1000)); }
+          sr_zero_buffers(ioData); // relay owner only: non-selected mic chain = silence, never local mic
           return st;
         }
         if(!gIsPrimary && sr_now_ms()-atomic_load(&gLastLoudMs)>5000){ sr_zero_buffers(ioData); return st; } // feeder not capturing: mic muted
@@ -915,6 +919,9 @@ static OSStatus hook_AudioUnitProcess(AudioUnit unit, AudioUnitRenderActionFlags
               unit,ufcc,(int)fmt.mSampleRate,ust->renders,ust->peakMilli); }
             if(sr_select_source(unit,90,(int)fmt.mSampleRate,peak,ust->subtype))
                 sr_capture_forward(unit,90,src,count,(int)fmt.mSampleRate,peak,ioData);
+            else if(!sr_diag() && (ust->subtype=='defr'||ust->subtype=='genr'||ust->subtype=='ahal'||ust->subtype=='vpio'||ust->subtype=='rioc'||ust->subtype=='auou')
+                    && sr_now_ms()-atomic_load(&gLastAudibleMs)<5000)
+                sr_zero_buffers(ioData); // speaker-out process copy: silent on gateway
         }
     }
     return st;
@@ -932,7 +939,9 @@ static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, c
             SRUnitStat *ust=unit_stat(e->unit,cbus,(int)fmt.mSampleRate,fmt.mChannelsPerFrame,fmt.mBitsPerChannel,peak);
             if(ust->renders%250==0) { char ufcc[5]; sr_fourcc(ust->subtype, ufcc); sr_hook_log("audio","callback unit %p elem=%u subtype=%s rate=%d renders=%ld peak=%d/1000",
               e->unit,e->element,ufcc,(int)fmt.mSampleRate,ust->renders,ust->peakMilli); }
-            if(e->element!=1 && sr_select_source(e->unit,cbus,(int)fmt.mSampleRate,peak,ust->subtype))
+            if(e->element==1)
+                sr_zero_buffers(ioData); // mic callback during relay: XS uplink or silence, never local mic
+            else if(sr_select_source(e->unit,cbus,(int)fmt.mSampleRate,peak,ust->subtype))
                 sr_capture_forward(e->unit,cbus,src,count,(int)fmt.mSampleRate,peak,ioData);
         }
     }

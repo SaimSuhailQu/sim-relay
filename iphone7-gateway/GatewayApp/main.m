@@ -51,8 +51,8 @@ static NSString *const kBridgeLog = @"/var/jb/tmp/simrelay_bridge.log";
 static NSString *const kBridgeOutLog = @"/var/jb/tmp/simrelay_bridge.out.log";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.20/com.simrelay.iphone7gateway_0.7.10_iphoneos-arm64.deb";
-static NSString *const kAppVersion = @"0.5.20";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.21/com.simrelay.iphone7gateway_0.7.11_iphoneos-arm64.deb";
+static NSString *const kAppVersion = @"0.5.21";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -776,6 +776,15 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 @property (nonatomic, copy) NSString *pairingHost;
 @property (nonatomic, copy) NSString *pairingRelay;
 @property (nonatomic) BOOL busy;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIView *homeAnchor, *relayAnchor, *simsAnchor, *logsAnchor, *moreAnchor;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *navButtons;
+@property (nonatomic, strong) UILabel *heroChip, *heroMeta, *heroTitle;
+@property (nonatomic, strong) UILabel *heroCall, *heroClients, *heroPath;
+@property (nonatomic, strong) UILabel *batteryBig, *batterySub, *signalBig, *signalSub, *signalBars;
+@property (nonatomic, strong) UILabel *clientsBig, *clientsSub, *clientsDots, *audioBig, *audioSub;
+@property (nonatomic, strong) UIProgressView *batteryBar;
+@property (nonatomic, strong) UILabel *doctorSub, *chipSIM, *chipLink, *chipAudio, *activityLabel;
 @end
 
 @implementation GatewayViewController
@@ -856,6 +865,455 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [card addArrangedSubview:row];
 }
 
+// ---------------------------------------------------------------------------
+// Dashboard (identical composition to the Android gateway dashboard /
+// design image): header, hero, overview 2x2 tiles, Doctor card, recent
+// activity, floating pill nav. Live values only where the phone/bridge
+// really provides them (UIDevice battery, SpringBoard signal/carrier,
+// ctrl/audio diag JSON); honest placeholders elsewhere. No CoreImage.
+// ---------------------------------------------------------------------------
+static UIColor *kGreen(void)     { return SRColor(0x4ADE80); }
+static UIColor *kGreenBright(void){ return SRColor(0x8CF5A6); }
+static UIColor *kDashCard(void)  { return SRColor(0x12141A); }
+static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
+
+- (UIImageView *)dashIcon:(NSString *)name size:(CGFloat)size color:(UIColor *)color {
+    UIImageView *iv = [[UIImageView alloc] initWithImage:
+        [[UIImage systemImageNamed:name] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    iv.tintColor = color;
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    [iv.widthAnchor constraintEqualToConstant:size].active = YES;
+    [iv.heightAnchor constraintEqualToConstant:size].active = YES;
+    return iv;
+}
+- (UIView *)dashIconBox:(NSString *)name size:(CGFloat)box icon:(CGFloat)icon
+                     bg:(UIColor *)bg border:(UIColor *)border color:(UIColor *)color {
+    UIView *v = [[UIView alloc] init];
+    v.backgroundColor = bg;
+    v.layer.cornerRadius = box * 0.3;
+    v.layer.borderWidth = 1;
+    v.layer.borderColor = border.CGColor;
+    [v.widthAnchor constraintEqualToConstant:box].active = YES;
+    [v.heightAnchor constraintEqualToConstant:box].active = YES;
+    UIImageView *iv = [self dashIcon:name size:icon color:color];
+    iv.translatesAutoresizingMaskIntoConstraints = NO;
+    [v addSubview:iv];
+    [NSLayoutConstraint activateConstraints:@[
+        [iv.centerXAnchor constraintEqualToAnchor:v.centerXAnchor],
+        [iv.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+    ]];
+    return v;
+}
+- (UIStackView *)dashCard:(UIColor *)bg border:(UIColor *)border pad:(CGFloat)pad {
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = bg;
+    card.layer.cornerRadius = 18;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = border.CGColor;
+    UIStackView *inner = [[UIStackView alloc] init];
+    inner.axis = UILayoutConstraintAxisVertical;
+    inner.spacing = 8;
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:pad],
+        [inner.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-pad],
+        [inner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:pad],
+        [inner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-pad],
+    ]];
+    [self.stack addArrangedSubview:card];
+    return inner;
+}
+- (UIStackView *)dashRow:(NSArray<UIView *> *)views spacing:(CGFloat)spacing {
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:views];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = spacing;
+    row.alignment = UIStackViewAlignmentCenter;
+    return row;
+}
+- (UILabel *)dashChip:(NSString *)text {
+    UILabel *l = [self label:[NSString stringWithFormat:@"  ● %@  ", text]
+                        size:12 weight:UIFontWeightSemibold color:kGreen() mono:NO];
+    l.backgroundColor = SRColor(0x12241A);
+    l.layer.cornerRadius = 12;
+    l.layer.masksToBounds = YES;
+    l.layer.borderWidth = 1;
+    l.layer.borderColor = SRColor(0x1E4630).CGColor;
+    [l.heightAnchor constraintEqualToConstant:24].active = YES;
+    [l setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [l setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    return l;
+}
+- (UIStackView *)dashStat:(NSString *)title value:(UILabel **)out {
+    UIStackView *col = [[UIStackView alloc] init];
+    col.axis = UILayoutConstraintAxisVertical;
+    col.spacing = 2;
+    [col addArrangedSubview:[self label:title size:11 weight:UIFontWeightRegular
+                                  color:kMuted() mono:NO]];
+    UILabel *v = [self label:@"—" size:16 weight:UIFontWeightBold color:kText() mono:NO];
+    [col addArrangedSubview:v];
+    *out = v;
+    return col;
+}
+- (UIStackView *)dashTile:(NSString *)icon title:(NSString *)title
+                      big:(UILabel **)big sub:(UILabel **)sub extra:(UIView *)extra {
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = kDashCard();
+    card.layer.cornerRadius = 18;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = kDashBorder().CGColor;
+    UIStackView *inner = [[UIStackView alloc] init];
+    inner.axis = UILayoutConstraintAxisVertical;
+    inner.spacing = 6;
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+        [inner.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
+        [inner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [inner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+        [card.heightAnchor constraintGreaterThanOrEqualToConstant:132],
+    ]];
+    [inner addArrangedSubview:[self dashRow:@[
+        [self dashIconBox:icon size:28 icon:15 bg:SRColor(0x1B1E27)
+                   border:kDashBorder() color:kText()],
+        [self label:title size:11 weight:UIFontWeightBold color:kMuted() mono:NO],
+    ] spacing:8]];
+    UILabel *b = [self label:@"—" size:30 weight:UIFontWeightBold color:kText() mono:NO];
+    [inner addArrangedSubview:b];
+    UILabel *s = [self label:@"—" size:12 weight:UIFontWeightRegular color:kMuted() mono:NO];
+    [inner addArrangedSubview:s];
+    if (extra) [inner addArrangedSubview:extra];
+    *big = b; *sub = s;
+    // Wrap so the tile can sit in an equal-width row.
+    UIStackView *wrap = [[UIStackView alloc] initWithArrangedSubviews:@[card]];
+    wrap.axis = UILayoutConstraintAxisVertical;
+    return wrap;
+}
+
+- (void)buildDashboard {
+    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+    // Header: icon + SIM Relay / GATEWAY / ● This phone holds the SIM,
+    // bell + GW avatar on the right.
+    UIStackView *titles = [[UIStackView alloc] init];
+    titles.axis = UILayoutConstraintAxisVertical;
+    titles.spacing = 1;
+    [titles addArrangedSubview:[self label:@"SIM Relay" size:20 weight:UIFontWeightBold
+                                     color:kText() mono:NO]];
+    [titles addArrangedSubview:[self label:@"G A T E W A Y" size:10 weight:UIFontWeightSemibold
+                                     color:kMuted() mono:NO]];
+    UILabel *holds = [self label:@"● This phone holds the SIM" size:12
+                          weight:UIFontWeightRegular color:kMuted() mono:NO];
+    [titles addArrangedSubview:holds];
+    UIView *spacer = [[UIView alloc] init];
+    [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow
+                              forAxis:UILayoutConstraintAxisHorizontal];
+    UILabel *avatar = [self label:@"GW" size:14 weight:UIFontWeightBold color:kText() mono:NO];
+    avatar.textAlignment = NSTextAlignmentCenter;
+    avatar.backgroundColor = SRColor(0x1B1E27);
+    avatar.layer.cornerRadius = 20;
+    avatar.layer.masksToBounds = YES;
+    avatar.layer.borderWidth = 1;
+    avatar.layer.borderColor = kDashBorder().CGColor;
+    [avatar.widthAnchor constraintEqualToConstant:40].active = YES;
+    [avatar.heightAnchor constraintEqualToConstant:40].active = YES;
+    UIStackView *header = [self dashRow:@[
+        [self dashIconBox:@"cpu" size:46 icon:24 bg:kDashCard()
+                   border:kDashBorder() color:kText()],
+        titles, spacer,
+        [self dashIconBox:@"bell" size:40 icon:18 bg:kDashCard()
+                   border:kDashBorder() color:kText()],
+        avatar,
+    ] spacing:10];
+    [self.stack addArrangedSubview:header];
+    self.homeAnchor = header;
+
+    // Hero card.
+    UIStackView *hero = [self dashCard:kDashCard() border:kDashBorder() pad:18];
+    self.heroChip = [self dashChip:@"Checking"];
+    self.heroMeta = [self label:[NSString stringWithFormat:@"v%@ · —", kAppVersion]
+                           size:11 weight:UIFontWeightRegular color:kMuted() mono:YES];
+    self.heroMeta.textAlignment = NSTextAlignmentRight;
+    [hero addArrangedSubview:[self dashRow:@[self.heroChip, self.heroMeta] spacing:8]];
+    self.heroTitle = [self label:@"Relay …" size:36 weight:UIFontWeightBold
+                           color:kText() mono:NO];
+    [hero addArrangedSubview:self.heroTitle];
+    [hero addArrangedSubview:[self label:@"SIM • Encrypted • Voice Bridge" size:14
+                                  weight:UIFontWeightRegular color:kMuted() mono:NO]];
+    UILabel *wave = [self label:@"        . - : = + * # * + = : - .\n"
+                                @"   . - : = + * # # # * + = : - .   . - :\n"
+                                @". - : = + * # * + = : - .      . - : = + *"
+                           size:10 weight:UIFontWeightRegular color:kGreen() mono:YES];
+    wave.alpha = 0.75;
+    [hero addArrangedSubview:wave];
+    UILabel *callV, *clientsV, *pathV;
+    UIStackView *stats = [self dashRow:@[
+        [self dashStat:@"Call state" value:&callV],
+        [self dashStat:@"Clients" value:&clientsV],
+        [self dashStat:@"Path" value:&pathV],
+    ] spacing:12];
+    stats.distribution = UIStackViewDistributionFillEqually;
+    stats.alignment = UIStackViewAlignmentTop;
+    [hero addArrangedSubview:stats];
+    self.heroCall = callV; self.heroClients = clientsV; self.heroPath = pathV;
+
+    // Overview.
+    UILabel *ov = [self label:@"O V E R V I E W" size:11 weight:UIFontWeightBold
+                        color:kMuted() mono:NO];
+    UIButton *viewAll = [UIButton buttonWithType:UIButtonTypeCustom];
+    [viewAll setTitle:@"View all  ›" forState:UIControlStateNormal];
+    [viewAll setTitleColor:kMuted() forState:UIControlStateNormal];
+    viewAll.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+    [viewAll addTarget:self action:@selector(navMoreTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+    UIView *sp2 = [[UIView alloc] init];
+    [sp2 setContentHuggingPriority:UILayoutPriorityDefaultLow
+                           forAxis:UILayoutConstraintAxisHorizontal];
+    [self.stack addArrangedSubview:[self dashRow:@[ov, sp2, viewAll] spacing:8]];
+
+    self.batteryBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    self.batteryBar.progressTintColor = kGreenBright();
+    self.batteryBar.trackTintColor = SRColor(0x262A35);
+    self.signalBars = [self label:@"▂ ▄ ▆ █" size:18 weight:UIFontWeightBold
+                            color:kGreen() mono:YES];
+    self.clientsDots = [self label:@"● ● ●" size:13 weight:UIFontWeightBold
+                             color:kGreen() mono:NO];
+    UILabel *audioWave = [self label:@"▁▃▅▇▅▃▁▃▅▇▅▃▁▃▅▇▅▃" size:13
+                              weight:UIFontWeightBold color:kGreen() mono:YES];
+    UILabel *bBig, *bSub, *sBig, *sSub, *cBig, *cSub, *aBig, *aSub;
+    UIStackView *row1 = [self dashRow:@[
+        [self dashTile:@"battery.100" title:@"BATTERY" big:&bBig sub:&bSub extra:self.batteryBar],
+        [self dashTile:@"antenna.radiowaves.left.and.right" title:@"SIGNAL" big:&sBig sub:&sSub extra:self.signalBars],
+    ] spacing:12];
+    row1.distribution = UIStackViewDistributionFillEqually;
+    row1.alignment = UIStackViewAlignmentFill;
+    [self.stack addArrangedSubview:row1];
+    UIStackView *row2 = [self dashRow:@[
+        [self dashTile:@"person.2.fill" title:@"CLIENTS" big:&cBig sub:&cSub extra:self.clientsDots],
+        [self dashTile:@"waveform" title:@"AUDIO" big:&aBig sub:&aSub extra:audioWave],
+    ] spacing:12];
+    row2.distribution = UIStackViewDistributionFillEqually;
+    row2.alignment = UIStackViewAlignmentFill;
+    [self.stack addArrangedSubview:row2];
+    self.batteryBig = bBig; self.batterySub = bSub;
+    self.signalBig = sBig; self.signalSub = sSub;
+    self.clientsBig = cBig; self.clientsSub = cSub;
+    self.audioBig = aBig; self.audioSub = aSub;
+
+    // Doctor card (green).
+    UIStackView *doc = [self dashCard:SRColor(0x0C2417) border:SRColor(0x1E4630) pad:16];
+    UIStackView *docTitles = [[UIStackView alloc] init];
+    docTitles.axis = UILayoutConstraintAxisVertical;
+    docTitles.spacing = 2;
+    [docTitles addArrangedSubview:[self label:@"Doctor" size:20 weight:UIFontWeightBold
+                                        color:kText() mono:NO]];
+    self.doctorSub = [self label:@"Checking systems…" size:13
+                          weight:UIFontWeightRegular color:SRColor(0xA7C4B2) mono:NO];
+    [docTitles addArrangedSubview:self.doctorSub];
+    [doc addArrangedSubview:[self dashRow:@[
+        [self dashIconBox:@"cross.case.fill" size:46 icon:24 bg:SRColor(0x123B24)
+                   border:SRColor(0x1E4630) color:kGreenBright()],
+        docTitles,
+    ] spacing:12]];
+    self.chipSIM = [self dashChip:@"SIM …"];
+    self.chipLink = [self dashChip:@"Link …"];
+    self.chipAudio = [self dashChip:@"Audio …"];
+    UIButton *run = [UIButton buttonWithType:UIButtonTypeCustom];
+    [run setTitle:@"Run diagnostics  →" forState:UIControlStateNormal];
+    [run setTitleColor:SRColor(0x06210F) forState:UIControlStateNormal];
+    [run setTitleColor:kMuted() forState:UIControlStateDisabled];
+    run.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+    run.backgroundColor = kGreenBright();
+    run.layer.cornerRadius = 18;
+    run.contentEdgeInsets = UIEdgeInsetsMake(8, 14, 8, 14);
+    [run.heightAnchor constraintEqualToConstant:36].active = YES;
+    [run addTarget:self action:@selector(doctorTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+    [self.actionButtons addObject:run];
+    UIView *sp3 = [[UIView alloc] init];
+    [sp3 setContentHuggingPriority:UILayoutPriorityDefaultLow
+                           forAxis:UILayoutConstraintAxisHorizontal];
+    [doc addArrangedSubview:[self dashRow:@[self.chipSIM, self.chipLink, self.chipAudio, sp3, run]
+                                  spacing:8]];
+
+    // Recent activity.
+    UILabel *ra = [self label:@"R E C E N T   A C T I V I T Y" size:11
+                       weight:UIFontWeightBold color:kMuted() mono:NO];
+    UILabel *live = [self label:@"Live  ●" size:12 weight:UIFontWeightRegular
+                          color:kMuted() mono:NO];
+    UIView *sp4 = [[UIView alloc] init];
+    [sp4 setContentHuggingPriority:UILayoutPriorityDefaultLow
+                           forAxis:UILayoutConstraintAxisHorizontal];
+    [self.stack addArrangedSubview:[self dashRow:@[ra, sp4, live] spacing:8]];
+    UIStackView *act = [self dashCard:kDashCard() border:kDashBorder() pad:14];
+    self.activityLabel = [self label:@"● Checking gateway status…" size:13
+                              weight:UIFontWeightRegular color:kText() mono:NO];
+    [act addArrangedSubview:self.activityLabel];
+    [self applyBattery];
+}
+
+- (void)applyBattery {
+    float lvl = [UIDevice currentDevice].batteryLevel;
+    UIDeviceBatteryState st = [UIDevice currentDevice].batteryState;
+    if (lvl < 0) {
+        self.batteryBig.text = @"—";
+        self.batterySub.text = @"Battery level unavailable";
+        self.batteryBar.progress = 0;
+        return;
+    }
+    self.batteryBig.text = [NSString stringWithFormat:@"%d%%", (int)lrintf(lvl * 100)];
+    self.batterySub.text = (st == UIDeviceBatteryStateCharging ||
+                            st == UIDeviceBatteryStateFull)
+        ? @"Charging" : @"On battery";
+    self.batteryBar.progress = lvl;
+}
+
+- (void)setChip:(UILabel *)chip text:(NSString *)text ok:(BOOL)ok {
+    chip.text = [NSString stringWithFormat:@"  ● %@  ", text];
+    chip.textColor = ok ? kGreen() : kWarn();
+    chip.layer.borderColor = (ok ? SRColor(0x1E4630) : SRColor(0x4A3D14)).CGColor;
+    chip.backgroundColor = ok ? SRColor(0x12241A) : SRColor(0x241E0C);
+}
+
+// d keys (all optional): ctrlUp sbUp audUp helperUp bridgeUp bridgeConn
+// relayActive bypass callStatus ctrlClients feederCount downPeak upPeak
+// signalLevel carrier host
+- (void)applyDashboard:(NSDictionary *)d {
+    [self applyBattery];
+    BOOL ctrl = [d[@"ctrlUp"] boolValue], sb = [d[@"sbUp"] boolValue];
+    BOOL aud = [d[@"audUp"] boolValue], helper = [d[@"helperUp"] boolValue];
+    BOOL bridge = [d[@"bridgeUp"] boolValue], conn = [d[@"bridgeConn"] boolValue];
+    BOOL relay = [d[@"relayActive"] boolValue], bypass = [d[@"bypass"] boolValue];
+    BOOL online = ctrl && sb && aud && bridge;
+    [self setChip:self.heroChip text:online ? @"Connected" : @"Check status" ok:online];
+    self.heroTitle.text = online ? @"Relay Online" : @"Relay Offline";
+    NSString *host = [d[@"host"] isKindOfClass:[NSString class]] ? d[@"host"] : nil;
+    self.heroMeta.text = [NSString stringWithFormat:@"v%@ · %@",
+                          kAppVersion, host.length ? host : @"no Wi-Fi IP"];
+    static NSDictionary *names = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @{@0: @"Idle", @1: @"Active", @2: @"Holding", @3: @"Dialing",
+                  @4: @"Ringing", @6: @"Ended", @7: @"Missed"};
+    });
+    NSNumber *cs = [d[@"callStatus"] isKindOfClass:[NSNumber class]] ? d[@"callStatus"] : nil;
+    self.heroCall.text = cs ? (names[cs] ?: @"Unknown") : @"—";
+    NSNumber *clients = [d[@"ctrlClients"] isKindOfClass:[NSNumber class]] ? d[@"ctrlClients"] : nil;
+    self.heroClients.text = clients ? clients.stringValue : @"—";
+    self.heroPath.text = bypass ? @"Bypass" : (relay ? @"Relay" : @"Idle");
+    // Signal (SpringBoard telephony; honest placeholder when unavailable).
+    NSNumber *sig = [d[@"signalLevel"] isKindOfClass:[NSNumber class]] ? d[@"signalLevel"] : nil;
+    NSString *carrier = [d[@"carrier"] isKindOfClass:[NSString class]] ? d[@"carrier"] : nil;
+    if (sig && sig.intValue >= 0) {
+        NSArray *words = @[@"No signal", @"Weak", @"Fair", @"Good", @"Excellent"];
+        NSArray *bars = @[@"▁", @"▂", @"▂ ▄", @"▂ ▄ ▆", @"▂ ▄ ▆ █"];
+        int s = MIN(MAX(sig.intValue, 0), 4);
+        self.signalBig.text = words[s];
+        self.signalBars.text = bars[s];
+        self.signalSub.text = carrier.length ? carrier : @"Cellular signal";
+    } else {
+        self.signalBig.text = @"—";
+        self.signalBars.text = @"▁";
+        self.signalSub.text = sb ? @"Signal unavailable" : @"Respring to read signal";
+    }
+    self.clientsBig.text = clients ? clients.stringValue : @"—";
+    self.clientsSub.text = @"Control link clients";
+    self.clientsDots.text = clients && clients.intValue > 0 ? @"● ● ●" : @"○ ○ ○";
+    self.audioBig.text = bypass ? @"Bypass" : (aud && conn ? @"Ready" : @"Check");
+    self.audioSub.text = [NSString stringWithFormat:@"Down pk %@ · Up pk %@",
+                          d[@"downPeak"] ?: @"—", d[@"upPeak"] ?: @"—"];
+    BOOL simOK = sb, linkOK = ctrl && bridge, audioOK = aud && conn && !bypass;
+    [self setChip:self.chipSIM text:simOK ? @"SIM OK" : @"SIM ?" ok:simOK];
+    [self setChip:self.chipLink text:linkOK ? @"Link OK" : @"Link ?" ok:linkOK];
+    [self setChip:self.chipAudio text:bypass ? @"Bypass ON" : (audioOK ? @"Audio OK" : @"Audio ?")
+               ok:audioOK];
+    self.doctorSub.text = (online && helper && !bypass)
+        ? @"All systems healthy" : @"Tap Run diagnostics to find the culprit";
+    self.activityLabel.text = [NSString stringWithFormat:
+        @"● Call: %@ · Bridge: %@\n● Audio gate: %@\n● Helper: %@ · Last action: %@",
+        self.heroCall.text, bridge ? @"running" : @"not running",
+        bypass ? @"BYPASS (normal calls untouched)"
+               : (relay ? @"ACTIVE (XS owns call, gateway silent)"
+                        : @"BYPASS (normal calls untouched)"),
+        helper ? @"alive" : @"not reachable",
+        self.lastActionTitle.length ? self.lastActionTitle : @"none yet"];
+}
+
+// Floating pill nav overlay: Home / Relay / SIMs / Logs / More.
+- (void)buildNavPill {
+    UIView *pill = [[UIView alloc] init];
+    pill.backgroundColor = [SRColor(0x16181F) colorWithAlphaComponent:0.97];
+    pill.layer.cornerRadius = 32;
+    pill.layer.borderWidth = 1;
+    pill.layer.borderColor = kDashBorder().CGColor;
+    pill.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:pill];
+    [NSLayoutConstraint activateConstraints:@[
+        [pill.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+        [pill.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [pill.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-10],
+        [pill.heightAnchor constraintEqualToConstant:64],
+    ]];
+    NSArray *items = @[@[@"⌂", @"Home"], @[@"◎", @"Relay"], @[@"▦", @"SIMs"],
+                       @[@"☰", @"Logs"], @[@"•••", @"More"]];
+    NSArray *sels = @[@"navHomeTapped", @"navRelayTapped", @"navSIMsTapped",
+                      @"navLogsTapped", @"navMoreTapped"];
+    self.navButtons = [NSMutableArray array];
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 4;
+    row.distribution = UIStackViewDistributionFillEqually;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.topAnchor constraintEqualToAnchor:pill.topAnchor constant:6],
+        [row.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-6],
+        [row.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:6],
+        [row.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-6],
+    ]];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.titleLabel.numberOfLines = 2;
+        b.titleLabel.textAlignment = NSTextAlignmentCenter;
+        b.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+        [b setTitle:[NSString stringWithFormat:@"%@\n%@", items[i][0], items[i][1]]
+           forState:UIControlStateNormal];
+        b.layer.cornerRadius = 26;
+        [b addTarget:self action:NSSelectorFromString(sels[i])
+    forControlEvents:UIControlEventTouchUpInside];
+        [row addArrangedSubview:b];
+        [self.navButtons addObject:b];
+    }
+    [self selectNav:0];
+    self.scrollView.contentInset = UIEdgeInsetsMake(0, 0, 92, 0);
+}
+- (void)selectNav:(NSInteger)idx {
+    for (NSUInteger i = 0; i < self.navButtons.count; i++) {
+        UIButton *b = self.navButtons[i];
+        BOOL sel = ((NSInteger)i == idx);
+        b.backgroundColor = sel ? [UIColor whiteColor] : [UIColor clearColor];
+        [b setTitleColor:sel ? SRColor(0x0B0C0E) : kMuted() forState:UIControlStateNormal];
+    }
+}
+- (void)scrollToAnchor:(UIView *)anchor nav:(NSInteger)idx {
+    [self selectNav:idx];
+    if (!anchor || idx == 0) {
+        [self.scrollView setContentOffset:CGPointMake(0, -self.scrollView.contentInset.top)
+                                 animated:YES];
+        return;
+    }
+    CGRect r = [anchor convertRect:anchor.bounds toView:self.scrollView];
+    CGFloat maxY = MAX(0, self.scrollView.contentSize.height -
+                       self.scrollView.bounds.size.height + 92);
+    CGFloat y = MIN(MAX(0, r.origin.y - 12), maxY);
+    [self.scrollView setContentOffset:CGPointMake(0, y) animated:YES];
+}
+- (void)navHomeTapped { [self scrollToAnchor:self.homeAnchor nav:0]; }
+- (void)navRelayTapped { [self scrollToAnchor:self.relayAnchor nav:1]; }
+- (void)navSIMsTapped { [self scrollToAnchor:self.simsAnchor nav:2]; }
+- (void)navLogsTapped { [self scrollToAnchor:self.logsAnchor nav:3]; }
+- (void)navMoreTapped { [self scrollToAnchor:self.moreAnchor nav:4]; }
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     SRBreadcrumb(@"viewDidLoad start (launch is read-only, no spawn/revive)");
@@ -867,6 +1325,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     self.bridgeLogTail = @"(not read yet)";
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
+    self.scrollView = scroll;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     [self.view addSubview:scroll];
@@ -890,9 +1349,9 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         [self.stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
     ]];
 
-    // Title
-    [self.stack addArrangedSubview:[self label:[NSString stringWithFormat:@"SIM Relay — iPhone 7 Gateway v%@", kAppVersion]
-                                          size:22 weight:UIFontWeightBold color:kText() mono:NO]];
+    // Dashboard (identical to Android gateway dashboard), functional
+    // cards below unchanged.
+    [self buildDashboard];
 
     // Doctor verdict card (plain-English culprit summary)
     UIStackView *verdictCard = [self cardWithTitle:@"CULPRIT / DIAGNOSTICS"];
@@ -934,6 +1393,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
     // Actions (stripped to working controls + debugging tools only)
     UIStackView *actions = [self cardWithTitle:@"SETUP & REPAIR"];
+    self.relayAnchor = actions.superview;
     [actions addArrangedSubview:[self buttonRow:@[
         [self button:@"Install / Repair" action:@selector(installTapped) accent:YES],
         [self button:@"Repair Sockets" action:@selector(repairTapped) accent:NO],
@@ -987,6 +1447,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
     // Pairing
     UIStackView *pair = [self cardWithTitle:@"PAIRING (from /var/jb/etc/simrelay/gateway.json)"];
+    self.simsAnchor = pair.superview;
     self.pairCodeLabel = [self label:@"Code: —" size:26 weight:UIFontWeightBold
                                color:kText() mono:YES];
     [pair addArrangedSubview:self.pairCodeLabel];
@@ -1041,6 +1502,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
     // Status
     UIStackView *status = [self cardWithTitle:@"STATUS"];
+    self.moreAnchor = status.superview;
     [self addStatusRow:status key:@"jailbreak" title:@"Jailbreak (/var/jb)"];
     [self addStatusRow:status key:@"python" title:@"Python 3 (/var/jb/usr/bin/python3)"];
     [self addStatusRow:status key:@"tweak" title:@"Tweak package (dpkg)"];
@@ -1056,6 +1518,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 
     // Logs
     UIStackView *logs = [self cardWithTitle:@"LOGS"];
+    self.logsAnchor = logs.superview;
     self.logView = [[UITextView alloc] init];
     self.logView.editable = NO;
     self.logView.selectable = YES;
@@ -1067,7 +1530,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
-    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.20)");
+    [self buildNavPill];
+    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.21)");
     [self setBusy:NO text:@"Checking status (read-only)..."];
     // Read-only refresh on launch: never spawns/restarts behind the user's
     // back and never probes 18766. Use Repair / Respring / Userspace Reboot
@@ -1558,6 +2022,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
     [self setBusy:YES text:@"Refreshing status …"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        NSMutableDictionary *dash = [NSMutableDictionary dictionary];
         NSString *tail = nil, *code = nil, *secret = nil, *relay = nil, *host = nil;
        @try {
         // READ-ONLY refresh (v0.3.1): no spawn/persona/sudo/helper-revive
@@ -1656,10 +2121,13 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 if ([j[@"event"] isEqualToString:@"diag"]) {
                     ctrlDetail = [NSString stringWithFormat:@"OK pid=%@ clients=%@ status=%@ lastDial=%@/%@ms sb18767=%@",
                         j[@"pid"], j[@"ctrlClients"], j[@"callStatus"], j[@"lastDialPath"], j[@"lastDialMs"], j[@"sb18767Ok"]];
+                    if (j[@"callStatus"]) dash[@"callStatus"] = j[@"callStatus"];
+                    if (j[@"ctrlClients"]) dash[@"ctrlClients"] = j[@"ctrlClients"];
                     break;
                 }
             }
         }
+        dash[@"ctrlUp"] = @(ctrlUp);
         [entries addObject:[self entry:@"ctrl" title:@"Control link (callservicesd 18765)"
                                  value:ctrlDetail state:ctrlUp ? SRStateOK : SRStateBad]];
 
@@ -1673,6 +2141,16 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
             if (j) sbDetail = [NSString stringWithFormat:@"OK pid=%@ lastTelMs=%@ (%@)",
                                j[@"pid"], j[@"lastTelMs"], j[@"lastTelResult"]];
         }
+        dash[@"sbUp"] = @(sbUp);
+        if (sbUp) {
+            NSDictionary *devProbe = SRSocketExchange(kSpringBoardSock, @"status", 1.5,
+                ^BOOL(NSDictionary *json, NSString *line) { return YES; });
+            if ([devProbe[@"lines"] count]) {
+                NSDictionary *dj = SRJSONOfLine(devProbe[@"lines"][0]);
+                if (dj[@"signalLevel"]) dash[@"signalLevel"] = dj[@"signalLevel"];
+                if (dj[@"carrier"]) dash[@"carrier"] = dj[@"carrier"];
+            }
+        }
         [entries addObject:[self entry:@"sb" title:@"Dial link (SpringBoard 18767)"
                                  value:sbDetail state:sbUp ? SRStateOK : SRStateBad]];
 
@@ -1681,7 +2159,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
         BOOL audUp = [audProbe[@"connected"] boolValue];
         SRState audState = audUp ? SRStateOK : SRStateBad;
         NSString *audDetail = audUp ? @"OK - mediaserverd diag on 127.0.0.1:18769"
-                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.10 deb + Userspace Reboot)";
+                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.11 deb + Userspace Reboot)";
         if (audUp && [audProbe[@"lines"] count]) {
             NSDictionary *j = SRJSONOfLine(audProbe[@"lines"][0]);
             if (j) {
@@ -1697,16 +2175,24 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                     bridgeConn ? @"OK" : @"DOWN", j[@"bridgeDisconnects"], j[@"feederCount"],
                     j[@"downFrames"], j[@"downPeak"], j[@"upFrames"], j[@"upPeak"],
                     j[@"selectedSubtype"], j[@"selectedBus"]];
+                dash[@"relayActive"] = @(relayOn);
+                dash[@"bypass"] = @(bypass);
+                dash[@"bridgeConn"] = @(bridgeConn);
+                if (j[@"downPeak"]) dash[@"downPeak"] = j[@"downPeak"];
+                if (j[@"upPeak"]) dash[@"upPeak"] = j[@"upPeak"];
+                if (j[@"feederCount"]) dash[@"feederCount"] = j[@"feederCount"];
                 if (bypass || !bridgeConn || hookMask == 0 || (bErr && bErr != 2) || (fErr && fErr != 2))
                     audState = SRStateBad;
                 else if (!relayOn)
                     audState = SRStateWarn;
             }
         }
+        dash[@"audUp"] = @(audUp);
         [entries addObject:[self entry:@"audio" title:@"Audio diag (mediaserverd 18769)"
                                  value:audDetail state:audState]];
 
         // Helper + bridge via helper daemon (persona route proven denied).
+        dash[@"helperUp"] = @(helper != nil);
         [entries addObject:[self entry:@"helper" title:@"Root helper daemon"
             value:helper ? [NSString stringWithFormat:@"alive via %@\n%@",
                             kHelperSock,
@@ -1729,6 +2215,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 bridgeValue = [bridgeValue stringByAppendingFormat:@"\n\n== hook log ==\n%@", hookSection];
             }
         }
+        dash[@"bridgeUp"] = @(daemonRunning);
         [entries addObject:[self entry:@"bridge" title:@"Bridge daemon (launchctl)"
             value:bridgeValue
             state:daemonRunning ? SRStateOK : (daemonLoaded ? SRStateWarn : SRStateBad)]];
@@ -1770,6 +2257,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                 ? @"helper reachable but gateway.json missing - Start Bridge, then Refresh"
                 : @"helper not reachable and direct read denied (root mode 600)";
         }
+        if (host) dash[@"host"] = host;
         code = [config[@"code"] isKindOfClass:[NSString class]] ? config[@"code"] : nil;
         secret = [config[@"secret"] isKindOfClass:[NSString class]] ? config[@"secret"] : nil;
         relay = [config[@"relay"] isKindOfClass:[NSString class]] ? config[@"relay"] : nil;
@@ -1842,6 +2330,8 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
                     default: label.textColor = kMuted(); break;
                 }
             }
+            if (host) dash[@"host"] = host;
+            [self applyDashboard:dash];
             self.bridgeLogTail = tail.length ? tail : @"(bridge log empty or unreadable)";
             [self updatePairingWithCode:code secret:secret relay:relay host:host];
             [self updateLogView];
@@ -1910,7 +2400,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.20");
+    SRBreadcrumb(@"main start v0.5.21");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }
