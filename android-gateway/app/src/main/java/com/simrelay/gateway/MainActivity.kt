@@ -84,26 +84,11 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val code = Prefs.pairingCode(this)
         val ip = localIp()
-        // Noir Graphite + ASCII waves, same values as SSmart POS:
-        // screenBase #070708, card gradient #17171A->#101012 at pattern
-        // alpha 0.42, hairline #14FFFFFF, waves ink #2EA0A0AF.
+        // Clean dark surface (#070708) with solid elevated cards (#151518)
         fun cardBg(): GradientDrawable = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(Color.argb(107, 0x17, 0x17, 0x1A), Color.argb(107, 0x10, 0x10, 0x12))).apply {
-            cornerRadius = 48f; setStroke(2, Color.argb(20, 255, 255, 255)) }
-        fun waves(): String {
-            val chars = " .:-=+*#%@"; val cols = if (BuildConfig.DIGIT) 24 else 48; val rows = if (BuildConfig.DIGIT) 40 else 60
-            val sb = StringBuilder()
-            for (r in 0 until rows) {
-                for (c in 0 until cols) {
-                    val x = c.toDouble() / cols; val y = r.toDouble() / rows
-                    val w = 0.5 + 0.5 * sin((x * 3 + y * 6) * PI + sin(x * 10) * 1.2)
-                    sb.append(chars[(w * 0.55 * chars.length).toInt().coerceIn(0, chars.length - 1)])
-                }
-                sb.append('\n')
-            }
-            return sb.toString()
-        }
+            intArrayOf(Color.parseColor("#18181C"), Color.parseColor("#121215"))).apply {
+            cornerRadius = 28f; setStroke(2, Color.argb(28, 255, 255, 255)) }
         val digit = BuildConfig.DIGIT
         val density = resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -271,12 +256,26 @@ class MainActivity : Activity() {
                 if (svc == null) { startGateway(); Toast.makeText(this@MainActivity, "Gateway starting — tap again in a few seconds", Toast.LENGTH_LONG).show() }
                 else { svc.sendTestTone(); Toast.makeText(this@MainActivity, "Test tone sent — iPhone should play 1kHz for 2s", Toast.LENGTH_LONG).show() }
                 refreshCall() } })
-        root.addView(tv("Tone bypasses call capture: tone heard but call silent = S8 capture blocked; tone silent = return path/iPhone playback bug.", 13f, "#8E8E93"))
-        root.addView(tv("Checks the connection only: if the iPhone rings \"Test ring\", pairing is fine and only call detection needs fixing. If it does not ring, the connection is the problem.", 13f, "#8E8E93"))
         root.addView(tv("5 · Help & diagnostics", 18f, "#3CDC78"))
-        root.addView(tv("Diagnostics log — share this when reporting a problem", 16f))
         diagView = tv("No call commands yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
-        root.addView(diagView)
+        root.addView(Button(this).apply { background = cardBg()
+            setTextColor(Color.parseColor("#EDEDEA"))
+            text = "View diagnostics log"
+            setOnClickListener {
+                val sv = ScrollView(this@MainActivity).apply {
+                    setBackgroundColor(Color.parseColor("#121215"))
+                    addView(TextView(this@MainActivity).apply {
+                        text = diagView.text; textSize = 12f
+                        setTextColor(Color.parseColor("#E5E5EA"))
+                        setPadding(36, 28, 36, 28)
+                    })
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Diagnostics log")
+                    .setView(sv)
+                    .setPositiveButton("Close", null)
+                    .show()
+            } })
         root.addView(Button(this).apply { background = cardBg()
             setTextColor(Color.parseColor("#EDEDEA"))
             text = "Share / copy diagnostics + audit log"
@@ -331,10 +330,25 @@ class MainActivity : Activity() {
                     }
                 }
             } })
-        root.addView(tv("Smart rules, silent hours, VIP, shop call-backs and scheduled SMS are set from the iPhone app (Settings → Smart rules) and enforced here on the gateway, even while the iPhone is offline.", 13f, "#8E8E93"))
-        root.addView(tv("Audit log — pairing, lock and call actions", 16f))
         auditView = tv("No audit events yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
-        root.addView(auditView)
+        root.addView(Button(this).apply { background = cardBg()
+            setTextColor(Color.parseColor("#EDEDEA"))
+            text = "View audit log"
+            setOnClickListener {
+                val sv = ScrollView(this@MainActivity).apply {
+                    setBackgroundColor(Color.parseColor("#121215"))
+                    addView(TextView(this@MainActivity).apply {
+                        text = auditView.text; textSize = 12f
+                        setTextColor(Color.parseColor("#E5E5EA"))
+                        setPadding(36, 28, 36, 28)
+                    })
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Audit log")
+                    .setView(sv)
+                    .setPositiveButton("Close", null)
+                    .show()
+            } })
         root.addView(tv("Phones online now", 16f))
         devicesView = tv("No clients paired yet", 14f, "#8E8E93"); root.addView(devicesView)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Refresh device list"; setOnClickListener { refreshDevices() } })
@@ -383,7 +397,7 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Bypass: Normal private pickup, Shizuku pre-arm stopped idle. Normal calls unaffected.", Toast.LENGTH_LONG).show() } })
         root.addView(doctorRow)
         root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#3CDC78"))
-            text = "Capture Test (Shizuku) — no call needed, verdict in diagnostics"
+            text = "Capture test (Shizuku)"
             setOnClickListener {
                 if (!ShizukuCapture.ready()) {
                     ShizukuCapture.requestPermission(1001)
@@ -394,41 +408,32 @@ class MainActivity : Activity() {
                         runOnUiThread { refreshCall() }
                     }, testOnly = true)
                     if (client.start())
-                        Toast.makeText(this@MainActivity, "Capture Test running (~10s) — watch diagnostics below, then Share diagnostics", Toast.LENGTH_LONG).show()
-                    else Toast.makeText(this@MainActivity, "Capture Test could not start — see diagnostics", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "Capture Test running (~10s) — open Diagnostics log to view", Toast.LENGTH_LONG).show()
+                    else Toast.makeText(this@MainActivity, "Capture Test could not start — see Diagnostics log", Toast.LENGTH_LONG).show()
                 } } })
-        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background running (battery exemption)"; setOnClickListener {
+        root.addView(Button(this).apply { background = cardBg(); setTextColor(Color.parseColor("#EDEDEA")); text = "Allow background running"; setOnClickListener {
             try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                 Uri.parse("package:$packageName"))) } catch (e: Exception) { } } })
-        root.addView(tv("Web client (browser handset): saimsuhailqu.github.io/sim-relay-source — scan this QR there to pair.", 13f, "#2DD4BF"))
-        root.addView(tv("Keep this phone charged, SIM inside, Wi-Fi/data on. Grant every permission. " +
-            "Samsung: Settings → Battery → disable optimisation for this app, and allow background activity.", 13f, "#8E8E93"))
-        val frame = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#070708")) }
-        frame.addView(TextView(this).apply { text = waves(); typeface = Typeface.MONOSPACE
-            textSize = 9f; setLineSpacing(0f, 1.15f)
-            setTextColor(Color.argb(46, 0xA0, 0xA0, 0xAF)) },
-            FrameLayout.LayoutParams(-1, -1))
+        val shell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#070708"))
+        }
         scrollView = ScrollView(this).apply { addView(root)
             if (digit) { isFocusable = false; isFocusableInTouchMode = false
                 isVerticalScrollBarEnabled = true; isSmoothScrollingEnabled = true } }
         if (digit) applyDigitLayout(root)
-        frame.addView(scrollView)
-        // Floating status pill, SSmart POS style: capsule, translucent
-        // graphite (floatingAlpha 0.50), hairline border, always
-        // visible over the page. Android has no cheap backdrop blur
-        // for a plain View on API 28, so translucency carries the look;
-        // the waves show through. Tap scrolls to status/call section;
-        // it never answers/ends a call (control lock stays intact).
+        shell.addView(scrollView, LinearLayout.LayoutParams(-1, 0, 1f))
+        // Pinned opaque status footer — never overlaps scrollable controls.
         pillView = TextView(this).apply {
-            text = "● Gateway starting…"; textSize = if (digit) 14f else 14f
+            text = "● Gateway starting…"; textSize = if (digit) 13f else 13f
             setTextColor(Color.parseColor("#F5F5F4")); gravity = Gravity.CENTER
-            if (digit) { setPadding(dp(10), dp(8), dp(10), dp(8)); maxLines = 2 }
-            else { setPadding(56, 30, 56, 30); maxLines = 1 }
+            if (digit) { setPadding(dp(10), dp(10), dp(10), dp(10)); maxLines = 2 }
+            else { setPadding(36, 26, 36, 26); maxLines = 1 }
             ellipsize = android.text.TextUtils.TruncateAt.END
-            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.argb(128, 0x17, 0x17, 0x1A),
-                           Color.argb(128, 0x10, 0x10, 0x12))).apply {
-                cornerRadius = 999f; setStroke(2, Color.argb(40, 255, 255, 255)) }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#141418"))
+                setStroke(1, Color.argb(32, 255, 255, 255))
+            }
             setOnClickListener {
                 val svc = GatewayService.instance
                 val target = if (svc != null && svc.callStateName() != "idle")
@@ -437,11 +442,8 @@ class MainActivity : Activity() {
                 refreshCall()
             }
         }
-        frame.addView(pillView, FrameLayout.LayoutParams(
-            if (digit) -1 else -2, -2).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            if (digit) setMargins(dp(6), 0, dp(6), dp(6)) else setMargins(48, 0, 48, 42) })
-        setContentView(frame)
+        shell.addView(pillView, LinearLayout.LayoutParams(-1, -2))
+        setContentView(shell)
         if (digit) root.post { digitFocusables().firstOrNull()?.requestFocus() }
         // First screen renders before optional startup: a gateway /
         // permission failure must never close the app on open

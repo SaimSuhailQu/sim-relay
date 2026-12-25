@@ -943,16 +943,22 @@ class ShizukuCaptureService : IShizukuCapture.Stub() {
     private fun ttyLayer(am: AudioManager, on: Boolean): String {
         val notes = mutableListOf<String>()
         try {
-            val cr = shellContext()?.contentResolver
-            if (cr != null) {
-                if (on && ttySaved < 0) ttySaved =
-                    android.provider.Settings.Secure.getInt(cr, "tty_mode", 0)
-                val v = if (on) 1 else (if (ttySaved >= 0) ttySaved else 0)
-                val ok = android.provider.Settings.Secure.putInt(cr, "tty_mode", v)
-                val back = android.provider.Settings.Secure.getInt(cr, "tty_mode", -9)
-                notes += "ttySetting=$ok/$back"
-                if (!on) ttySaved = -1
-            } else notes += "ttySetting=no-cr"
+            // shellContext() can carry package="android" (fails uid 2000 check
+            // on Settings.Secure.putInt); run `settings` directly as shell.
+            fun runSettings(vararg args: String): String {
+                val p = Runtime.getRuntime().exec(arrayOf("settings") + args)
+                val out = p.inputStream.bufferedReader().readText().trim()
+                p.waitFor()
+                return out
+            }
+            if (on && ttySaved < 0) {
+                ttySaved = runSettings("get", "secure", "tty_mode").toIntOrNull() ?: 0
+            }
+            val v = if (on) 1 else (if (ttySaved >= 0) ttySaved else 0)
+            runSettings("put", "secure", "tty_mode", v.toString())
+            val back = runSettings("get", "secure", "tty_mode").toIntOrNull() ?: -9
+            notes += "ttySetting=${back == v}/$back"
+            if (!on) ttySaved = -1
         } catch (e: Throwable) { notes += "ttySetting=${causeShort(e)}" }
         try {
             am.setParameters(if (on) "tty_mode=full" else "tty_mode=off")
