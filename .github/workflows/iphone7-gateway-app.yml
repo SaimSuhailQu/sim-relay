@@ -34,7 +34,7 @@ jobs:
     env:
       THEOS: ${{ github.workspace }}/theos
       APP_NAME: SimRelayGateway
-      IPA_NAME: SimRelayGateway-0.5.29.ipa
+      IPA_NAME: SimRelayGateway-0.5.30.ipa
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -71,7 +71,7 @@ jobs:
           cp ../bridge/simrelay_bridge.py layout/usr/local/bin/simrelay_bridge.py
           cp ../bridge/com.simrelay.bridge.plist layout/Library/LaunchDaemons/com.simrelay.bridge.plist
           chmod 755 layout/usr/local/bin/simrelay_bridge.py
-          grep -q 'GW_VERSION = "0.3.27"' layout/usr/local/bin/simrelay_bridge.py
+          grep -q 'GW_VERSION = "0.3.28"' layout/usr/local/bin/simrelay_bridge.py
           if grep -q 'QR payload:' layout/usr/local/bin/simrelay_bridge.py; then echo "::error::bridge logs QR/secret"; exit 1; fi
           gmake clean package FINALPACKAGE=1 2>&1 | tee "$RUNNER_TEMP/deb-build.log"
           ls -l packages
@@ -167,15 +167,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: simrelay-iphone7-gateway-app-ipa
-          path: SimRelayGateway-0.5.29.ipa
+          path: SimRelayGateway-0.5.30.ipa
           if-no-files-found: error
 
       - name: Publish release asset
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: iphone7-gateway-app-v0.5.29
-          name: iPhone 7 gateway app v0.5.29 (TrollStore IPA)
+          tag_name: iphone7-gateway-app-v0.5.30
+          name: iPhone 7 gateway app v0.5.30 (TrollStore IPA)
           body: |
             SIM Relay iPhone 7 gateway control app for iOS 15 (rootless
             Dopamine + TrollStore).
@@ -188,6 +188,6 @@ jobs:
 
             Built by CI from main.
           files: |
-            SimRelayGateway-0.5.29.ipa
+            SimRelayGateway-0.5.30.ipa
             iphone7-gateway/SimRelayHook/packages/*.deb
           make_latest: false

@@ -62,7 +62,7 @@ chown root:wheel "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Libr
 chmod 644 "$JB/Library/LaunchDaemons/com.simrelay.bridge.plist" "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true
 
 echo "== Checking TLS CA bundle for internet relay"
-"$PY" -c "import os,ssl; p=ssl.get_default_verify_paths(); ok=bool((p.cafile and os.path.exists(p.cafile)) or (p.capath and os.path.isdir(p.capath))); print('TLS CA OK' if ok else 'WARN: no CA bundle found - install ca-certificates in Sileo for wss:// relay', p.cafile, p.capath)" 2>&1 || true
+"$PY" -c "import os,ssl; p=ssl.get_default_verify_paths(); ok=bool((p.cafile and os.path.exists(p.cafile)) or (p.capath and os.path.isdir(p.capath))); print('TLS CA OK (bundled)' if os.path.exists('/var/jb/usr/local/share/simrelay/cacert.pem') else ('TLS CA OK' if ok else 'WARN: no CA bundle - update deb (bundled CA) for wss:// relay'))" 2>&1 || true
 
 echo "== Helper daemon: bootstrap only here; restart deferred to END of installer (kickstarting helper mid-install killed dpkg -> half-configured/corrupt in Sileo)"
 launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null || true

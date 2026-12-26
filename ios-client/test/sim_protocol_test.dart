@@ -184,4 +184,14 @@ void main() {
     expect(parsePairingQr('simrelay://pair?host=1.2.3.4'), isNull);
     expect(parsePairingQr(''), isNull);
   });
+
+  test('normalizeRelayUrl internet relay URL cleanup', () {
+    expect(normalizeRelayUrl('https://sim-relay.saimsuhailqu.workers.dev/'),
+        'wss://sim-relay.saimsuhailqu.workers.dev');
+    expect(normalizeRelayUrl('sim-relay.saimsuhailqu.workers.dev'),
+        'wss://sim-relay.saimsuhailqu.workers.dev');
+    expect(normalizeRelayUrl('wss://example.com/?room=ABCD2345&role=client'),
+        'wss://example.com');
+    expect(normalizeRelayUrl(''), '');
+  });
 }

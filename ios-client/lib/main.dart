@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.31';
+const appVersion = '1.6.32';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -366,7 +366,7 @@ class Relay {
     final path = paths[idx];
     final label = path == 'local' ? 'Same Wi-Fi' : 'Internet relay';
     final url = path == 'internet'
-        ? '${relayUrl.replaceAll(RegExp(r'/$'), '')}/?room=$code&role=client&d=${Uri.encodeComponent(deviceId)}'
+        ? '${normalizeRelayUrl(relayUrl)}/?room=$code&role=client&d=${Uri.encodeComponent(deviceId)}'
         : 'ws://$host:8765';
     try { ch?.sink.close(); } catch (_) {}
     connected = false; authed = false; activePath = ''; _session = null;
@@ -388,9 +388,12 @@ class Relay {
     _authTimer?.cancel();
     // Internet handshake gets longer (mobile data + gateway relay
     // reconnect window); local stays snappy for Auto fallback.
-    _authTimer = Timer(Duration(seconds: path == 'internet' ? 12 : 5), () {
+    // Internet gets 45s: gateway relay reconnect (incl. 30s
+    // replaced-by-other-gateway wait) must not bounce us back to
+    // local-first backoff while hello2 resends are still in flight.
+    _authTimer = Timer(Duration(seconds: path == 'internet' ? 45 : 5), () {
       if (gen != _connGen || authed || _terminalError) return;
-      diag('$label encrypted handshake did not complete in ${path == 'internet' ? 12 : 5}s');
+      diag('$label encrypted handshake did not complete in ${path == 'internet' ? 45 : 5}s');
       if (path == 'internet' && idx + 1 >= paths.length) {
         status = 'Gateway did not answer encrypted handshake — '
             'update the $gwLabel gateway app to v$appVersion (both sides must update)';
@@ -439,6 +442,7 @@ class Relay {
     }
   }
   Uint8List? _clientSalt;
+  String _gwSaltB64 = '';
 
   void _attemptFailed(List<String> paths, int idx, String code, String host,
       String relayUrl, int gen) {
@@ -549,6 +553,18 @@ class Relay {
             // v2 handshake is already in flight.
             return;
           }
+          if (message.contains('session restarted')) {
+            diag('Gateway session restarted - reconnecting now');
+            _session = null; authed = false; _gwSaltB64 = '';
+            connect();
+            return;
+          }
+          if (!authed && message.contains('Handshake expired')) {
+            diag('Handshake expired - reconnecting hello2');
+            _session = null; _gwSaltB64 = '';
+            connect();
+            return;
+          }
           if (!authed && message.isNotEmpty) {
             _authTimer?.cancel();
             status = message;
@@ -572,10 +588,14 @@ class Relay {
   }
 
   void _beginAuth(Map<String, dynamic> o, String mode) {
-    // Duplicate ack (hello2 resend) must not reset the session being
-    // handshaked: resetting orphaned the gateway session and the
-    // internet path never authed (2026-12-26). One session per attempt.
-    if (authed || _session != null) return;
+    // Duplicate ack (hello2 resend, SAME salt) must not reset the
+    // session being handshaked. But an ack with a DIFFERENT salt is a
+    // genuinely new gateway attempt (gateway relay reconnected): the
+    // old session can never auth, so rebuild instead of ignoring it
+    // until the timer (internet never came up, 2026-12-26).
+    if (authed) return;
+    if (_session != null && '${o['gwSalt']}' == _gwSaltB64) return;
+    _gwSaltB64 = '${o['gwSalt']}';
     _helloTimer?.cancel();
     final gwSalt = base64Decode('${o['gwSalt']}');
     final nonce = '${o['nonce']}';
@@ -956,6 +976,10 @@ class Relay {
         'voice-quality',
         'jitter=${jitterMs.toStringAsFixed(0)}ms gaps>60ms=$gapFrames ($gapRate%) maxGap=${maxGapMs}ms concealed=$concealFrames queueDrops=$queueDrops dupDropped=$dupFramesDropped',
         'voice arriving broken/choppy — network jitter or gateway capture pacing; jitter buffer + concealment active, if still broken send this Doctor during the call');
+    leg(activePath != 'Internet relay' || (connected && authed),
+        'internet-relay',
+        'path=${activePath.isEmpty ? 'none' : activePath} status=$status gatewayRelay=${health['relayConnected']} gatewayRelayError=${health['relayError'] ?? ''}',
+        'internet path not authed - check gateway Doctor internet-relay leg (TLS CA / replaced by another gateway / gateway offline); same-Wi-Fi working does not prove internet');
     leg(health.isNotEmpty, 'gateway-health', 'gateway=${health['gwVersion'] ?? '?'} audioMode=${health['audioMode'] ?? '?'} shizuku=${health['shizukuStatus'] ?? ''}',
         'no gateway status yet — wait for connection, tap Doctor again');
     final verdict = culprits.isEmpty

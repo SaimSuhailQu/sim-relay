@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.27"
+GW_VERSION = "0.3.28"
 CLIENT_STALE_SEC = 45
 CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
@@ -441,6 +441,24 @@ class WS:
             raise WSError("unknown opcode %d" % opcode)
 
 
+def _ca_bundle_path():
+    """CA bundle for wss:// relay. The jailbroken iPhone 7 python has
+    no CA store unless ca-certificates was installed in Sileo, so the
+    deb bundles Mozilla roots (layout/usr/local/share/simrelay/).
+    Without this the internet relay looped CERTIFICATE_VERIFY_FAILED
+    forever while same-Wi-Fi worked (2026-12-26)."""
+    cands = [os.environ.get("SIMRELAY_CA", ""),
+             "/var/jb/usr/local/share/simrelay/cacert.pem",
+             os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "..", "share", "simrelay", "cacert.pem"),
+             "/var/jb/etc/ssl/certs/ca-certificates.crt",
+             "/var/jb/usr/local/etc/openssl/cert.pem"]
+    for c in cands:
+        if c and os.path.isfile(c) and os.path.getsize(c) > 10000:
+            return c
+    return ""
+
+
 def ws_connect(url, timeout=15):
     u = urllib.parse.urlparse(url)
     if u.scheme not in ("ws", "wss"):
@@ -452,7 +470,9 @@ def ws_connect(url, timeout=15):
         path += "?" + u.query
     sock = socket.create_connection((host, port), timeout=timeout)
     if u.scheme == "wss":
-        ctx = ssl.create_default_context()
+        ca = _ca_bundle_path()
+        ctx = (ssl.create_default_context(cafile=ca) if ca
+               else ssl.create_default_context())
         sock = ctx.wrap_socket(sock, server_hostname=host)
     sock.settimeout(None)
     key = b64e(os.urandom(16))
@@ -698,12 +718,31 @@ def relay_stale(last_rx, now, limit=45):
     return (now - last_rx) > limit
 
 
+def normalize_relay_url(url):
+    """Accept wss://, https://, bare host, trailing slash/path junk
+    from old configs; always return a clean wss:// base."""
+    u = (url or "").strip()
+    if not u:
+        return DEFAULT_RELAY
+    if u.startswith("https://"):
+        u = "wss://" + u[len("https://"):]
+    elif u.startswith("http://"):
+        u = "ws://" + u[len("http://"):]
+    elif "://" not in u:
+        u = "wss://" + u
+    p = urllib.parse.urlparse(u)
+    if not p.hostname:
+        return DEFAULT_RELAY
+    return "%s://%s%s" % (p.scheme, p.hostname,
+                           (":%d" % p.port) if p.port else "")
+
+
 class Bridge:
     def __init__(self, cfg):
         self.cfg = cfg
         self.code = cfg["code"]
         self.secret = cfg.get("secret", "")
-        self.relay = (cfg.get("relay") or "").strip()
+        self.relay = normalize_relay_url(cfg.get("relay") or "")
         self.local_port = int(cfg.get("localPort", LOCAL_PORT))
         self.ctrl_path = cfg.get("ctrlSock", CTRL_SOCK)
         self.audio_path = cfg.get("audioSock", AUDIO_SOCK)
@@ -865,6 +904,8 @@ class Bridge:
         except Exception:
             return
         t = o.get("type")
+        if t in ("sr_pong", "sr_ping"):
+            return
         if t == "hello2":
             if via_relay:
                 self.on_hello2_relay(o)
@@ -892,6 +933,18 @@ class Bridge:
         with self.lock:
             sess = self.sessions.get(dev)
         if sess is None or not sess.via_relay or sess.device_id != dev:
+            # Gateway relay socket reconnected and dropped sessions:
+            # tell the phone now instead of letting its 16s watchdog
+            # discover a dead session (internet looked broken while
+            # same-Wi-Fi stayed up).
+            if dev:
+                now = time.time()
+                if now - self._decrypt_fail.get("restart:"+dev, 0) >= 10:
+                    self._decrypt_fail["restart:"+dev] = now
+                    self.send_plain(json.dumps(
+                        {"type": "error", "d": dev,
+                         "message": "Gateway session restarted - reconnecting"},
+                        separators=(",", ":")), True)
             return
         plain = sess.decrypt_text(o.get("n", ""), o.get("c", ""))
         if plain is None and not sess.authed and sess.fallback is not None:
@@ -1086,8 +1139,9 @@ class Bridge:
         relay_age = (time.time() - rws.last_rx) if rws is not None else -1
         leg(bool(self.relay) and rws is not None and relay_age <= 45,
             "internet-relay",
-            "configured=%s connected=%s lastFrameAge=%s attempt=%d lastError=%s" % (
-                bool(self.relay), rws is not None,
+            "host=%s ca=%s connected=%s lastFrameAge=%s attempt=%d lastError=%s" % (
+                urllib.parse.urlparse(self.relay).hostname or "-",
+                _ca_bundle_path() or "system/none", rws is not None,
                 ("%.0fs" % relay_age) if relay_age >= 0 else "-",
                 self.relay_attempt, self.relay_last_error or "-"),
             "internet relay socket dead/half-open or another gateway with the same pairing code replaced it - bridge auto-reconnects (ping every 15s, dead after 45s); check iPhone 7 internet + only one gateway per pairing code")
@@ -1421,7 +1475,9 @@ class Bridge:
                              "signalLevel": d.get("signalLevel", -1),
                              "carrier": d.get("carrier", ""),
                              "audioSent": self.audio_down,
-                             "audioRecv": self.audio_up})
+                             "audioRecv": self.audio_up,
+                             "relayConnected": self.relay_ws is not None,
+                             "relayError": self.relay_last_error or ""})
         self.publish_client_status()
 
     def broadcast_call_state(self, state, number, name, owner):
@@ -1855,6 +1911,13 @@ class Bridge:
                             return
                         try:
                             ws.send_ping()
+                            # App-level keepalive too: Cloudflare
+                            # hibernation may not answer protocol
+                            # pings, and a no-pong watchdog then
+                            # reconnect-cycled the gateway every ~60s,
+                            # orphaning XS internet sessions. The
+                            # worker replies sr_pong to the sender.
+                            ws.send_text('{"type":"sr_ping"}')
                         except Exception:
                             try:
                                 ws.sock.close()

@@ -125,6 +125,14 @@ try {
     !t1.msgs.some(m => typeof m === 'string' && m.includes('room-b-only')));
   t1.close(); t2.close(); gwA.close(); gwB.close(); cB.close();
 
+  // App-level keepalive: sr_ping answered to sender only, not forwarded.
+  gw2.send(JSON.stringify({ type: 'sr_ping' }));
+  ok('sr_ping answered sr_pong to gateway',
+    !!(await waitMsg(gw2, m => typeof m === 'string' && m.includes('sr_pong'))));
+  await sleep(400);
+  ok('sr_ping not forwarded to clients',
+    !c1.msgs.some(m => typeof m === 'string' && m.includes('sr_ping')));
+
   // Bad room rejected.
   let rejected = false;
   try { await connect('client', 'bad'); } catch { rejected = true; }

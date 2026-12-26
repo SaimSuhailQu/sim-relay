@@ -10,7 +10,7 @@ Run: python3 iphone7-gateway/bridge/test_bridge.py
 """
 import importlib.util
 import json
-import os
+import os, pathlib
 import socket
 import sys
 import tempfile
@@ -457,6 +457,21 @@ bridge.on_text(cap, json.dumps(
 acks2 = [x for x in cap.sent if x.get("type") == "hello2_ack"]
 ok("new attempt fresh gwSalt", len(acks2) == 1
    and acks2[0]["gwSalt"] != acks[0]["gwSalt"])
+bridge.relay_ws = None
+
+# --- 8. internet relay still broken 2026-12-26: CA/keepalive/restart ---
+ok("normalize https relay", m.normalize_relay_url("https://sim-relay.saimsuhailqu.workers.dev/") == "wss://sim-relay.saimsuhailqu.workers.dev")
+ok("normalize bare host relay", m.normalize_relay_url("sim-relay.saimsuhailqu.workers.dev") == "wss://sim-relay.saimsuhailqu.workers.dev")
+ok("normalize empty relay default", m.normalize_relay_url("") == m.DEFAULT_RELAY)
+ok("normalize strips stored path/query", m.normalize_relay_url("wss://example.com/?room=ABCD2345&role=gateway") == "wss://example.com")
+_ca = pathlib.Path(__file__).resolve().parent.parent / "SimRelayHook/layout/usr/local/share/simrelay/cacert.pem"
+ok("bundled CA in deb layout", _ca.is_file() and _ca.stat().st_size > 100000 and b"BEGIN CERTIFICATE" in _ca.read_bytes())
+cap2 = _CaptureWS(); bridge.relay_ws = cap2; bridge.sessions = {}
+bridge.on_text(cap2, '{"type":"sr_pong"}', True)
+ok("sr_pong ignored no reply", cap2.sent == [])
+bridge.on_text(cap2, json.dumps({"type": "enc", "v": 2, "d": "dev-gone", "n": "AA==", "c": "AA=="}), True)
+ok("orphan enc tells client session restarted",
+   any(x.get("type") == "error" and "session restarted" in x.get("message", "") for x in cap2.sent))
 bridge.relay_ws = None
 
 ws.close()

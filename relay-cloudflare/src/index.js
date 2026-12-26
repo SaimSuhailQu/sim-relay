@@ -69,6 +69,18 @@ export class RelayRoom {
   }
 
   async webSocketMessage(ws, message) {
+    // App-level keepalive: reply to the sender only, never forward.
+    // (Protocol ping/pong under hibernation is not guaranteed to
+    // answer the gateway, whose watchdog then reconnect-cycled
+    // every ~60s and orphaned client internet sessions.)
+    if (typeof message === 'string' && message.includes('"sr_ping"')) {
+      try {
+        if (JSON.parse(message).type === 'sr_ping') {
+          ws.send('{"type":"sr_pong"}');
+          return;
+        }
+      } catch (e) { /* fall through to forwarding */ }
+    }
     // message is a string (JSON control) or ArrayBuffer (audio frame);
     // forwarded exactly as received, only to the addressed device.
     if (this.roleOf(ws) === 'gateway') {

@@ -379,3 +379,17 @@ Map<String, String>? parsePairingQr(String text) {
     'secret': (q['s'] ?? '').trim(),
   };
 }
+
+/// Clean a stored relay URL: accept https://, bare host, trailing
+/// slash or a stored path/query; return wss://host[:port] base.
+String normalizeRelayUrl(String raw) {
+  var u = raw.trim();
+  if (u.isEmpty) return u;
+  if (u.startsWith('https://')) u = 'wss://${u.substring(8)}';
+  if (u.startsWith('http://')) u = 'ws://${u.substring(7)}';
+  if (!u.contains('://')) u = 'wss://$u';
+  final uri = Uri.tryParse(u);
+  if (uri == null || uri.host.isEmpty) return u.replaceAll(RegExp(r'/+$'), '');
+  final port = uri.hasPort ? ':${uri.port}' : '';
+  return '${uri.scheme}://${uri.host}$port';
+}
