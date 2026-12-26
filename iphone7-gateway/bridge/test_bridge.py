@@ -389,6 +389,22 @@ bridge.ctrl.send_json = _orig_ctrl
 bridge._clear_call("test end")
 ok("clear_call idle no owner", bridge.call["state"] == "idle" and bridge.call["ownerId"] == "")
 
+# --- 6. internet relay keepalive/dead-socket detection ---
+ok("relay fresh not stale", not m.relay_stale(1000, 1044))
+ok("relay dead after 45s silence", m.relay_stale(1000, 1046))
+bridge.relay = "wss://example.invalid"
+bridge.relay_ws = None
+ok("doctor names internet-relay leg", "internet-relay" in bridge.doctor_report())
+class _FakeWS:
+    last_rx = time.time()
+bridge.relay_ws = _FakeWS()
+ok("doctor internet-relay OK when fresh",
+   "OK   [internet-relay]" in bridge.doctor_report())
+bridge.relay_ws.last_rx = time.time() - 100
+ok("doctor internet-relay BAD when half-open dead",
+   "BAD  [internet-relay]" in bridge.doctor_report())
+bridge.relay_ws = None
+
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
 sys.stdout.flush(); sys.stderr.flush()

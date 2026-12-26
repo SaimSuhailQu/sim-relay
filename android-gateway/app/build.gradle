@@ -1,6 +1,6 @@
 plugins{id 'com.android.application'; id 'org.jetbrains.kotlin.android'}
 android{namespace 'com.simrelay.gateway'; compileSdk 34
- defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 51; versionName '1.6.27'}
+ defaultConfig{applicationId 'com.simrelay.gateway'; minSdk 26; targetSdk 28; versionCode 52; versionName '1.6.28'}
  signingConfigs{release{
    // Keystore comes from CI secrets (see .github/workflows/build.yml).
    // v1+v2 signing: Android 9 (Galaxy S8) sideload must verify.

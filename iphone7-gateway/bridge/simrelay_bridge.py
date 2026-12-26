@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.25"
+GW_VERSION = "0.3.26"
 CLIENT_STALE_SEC = 45
 CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
@@ -334,6 +334,7 @@ class WS:
         self.buf = bytearray()
         self.write_lock = threading.Lock()
         self.closed = False
+        self.last_rx = time.time()
 
     # -- low level ---------------------------------------------------------
     def _read_into(self, n):
@@ -341,6 +342,7 @@ class WS:
             chunk = self.sock.recv(max(4096, n - len(self.buf)))
             if not chunk:
                 raise WSError("connection closed")
+            self.last_rx = time.time()
             self.buf.extend(chunk)
         data = bytes(self.buf[:n])
         del self.buf[:n]
@@ -373,6 +375,9 @@ class WS:
 
     def send_binary(self, data):
         self._send_frame(0x2, bytes(data))
+
+    def send_ping(self):
+        self._send_frame(0x9, b"sr")
 
     def close(self, code=1000):
         try:
@@ -408,7 +413,9 @@ class WS:
             if key:
                 payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
             if opcode == 0x8:
-                raise WSError("close frame")
+                code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
+                reason = payload[2:].decode("utf-8", "replace") if len(payload) > 2 else ""
+                raise WSError("close frame %d %s" % (code, reason))
             if opcode == 0x9:  # ping
                 try:
                     self._send_frame(0xA, payload)
@@ -685,6 +692,12 @@ STATE_FOR_STATUS = {1: "active", 2: "holding", 3: "dialing",
                     4: "ringing", 5: "holding", 6: "ended", 7: "missed"}
 
 
+def relay_stale(last_rx, now, limit=45):
+    """Internet relay socket is dead if nothing (frame or pong)
+    arrived within limit seconds despite 15s pings."""
+    return (now - last_rx) > limit
+
+
 class Bridge:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -705,6 +718,8 @@ class Bridge:
         self.relay_ws = None
         self.relay_lock = threading.Lock()
         self.relay_attempt = 0
+        self.relay_connected_at = 0
+        self.relay_last_error = ""
 
         self.call = {"state": "idle", "number": "", "name": "",
                      "ownerId": "", "uuid": ""}
@@ -1038,6 +1053,16 @@ class Bridge:
             if not ok:
                 culprits.append("%s: %s" % (name, fix))
         leg(True, "link", "bridge %s state=%s" % (GW_VERSION, state))
+        with self.relay_lock:
+            rws = self.relay_ws
+        relay_age = (time.time() - rws.last_rx) if rws is not None else -1
+        leg(bool(self.relay) and rws is not None and relay_age <= 45,
+            "internet-relay",
+            "configured=%s connected=%s lastFrameAge=%s attempt=%d lastError=%s" % (
+                bool(self.relay), rws is not None,
+                ("%.0fs" % relay_age) if relay_age >= 0 else "-",
+                self.relay_attempt, self.relay_last_error or "-"),
+            "internet relay socket dead/half-open or another gateway with the same pairing code replaced it - bridge auto-reconnects (ping every 15s, dead after 45s); check iPhone 7 internet + only one gateway per pairing code")
         leg(not in_call or bool(owner), "owner", "owner=%s state=%s" % (owner or "none", state),
             "call with no owner - downlink sent to nobody; answer/dial from XS")
         leg(not in_call or self.audio_down > 0, "capture-frames",
@@ -1772,13 +1797,43 @@ class Bridge:
         url = self.relay.rstrip("/") + "/?room=" + urllib.parse.quote(self.code) \
             + "&role=gateway"
         while True:
+            replaced = False
             try:
                 ws = ws_connect(url)
                 with self.relay_lock:
                     self.relay_ws = ws
                 self.relay_attempt = 0
+                self.relay_connected_at = time.time()
+                self.relay_last_error = ""
                 log("internet relay connected (encrypted protocol v2)")
                 self.broadcast_status()
+                # Keepalive watchdog: a half-open socket (NAT/CF drop,
+                # Wi-Fi change) used to block recv() forever with no
+                # timeout - Doctor said connected, XS internet hello
+                # blackholed. Ping every 15s; no frame/pong for 45s =
+                # dead, close it so this loop reconnects.
+                def _relay_watchdog(ws=ws):
+                    while not ws.closed:
+                        time.sleep(15)
+                        if ws.closed:
+                            return
+                        if relay_stale(ws.last_rx, time.time()):
+                            log("internet relay dead (no frame/pong 45s) - reconnecting")
+                            self.relay_last_error = "dead socket (no pong 45s)"
+                            try:
+                                ws.sock.close()
+                            except Exception:
+                                pass
+                            return
+                        try:
+                            ws.send_ping()
+                        except Exception:
+                            try:
+                                ws.sock.close()
+                            except Exception:
+                                pass
+                            return
+                threading.Thread(target=_relay_watchdog, daemon=True).start()
                 while True:
                     kind, payload = ws.recv()
                     if kind == "text":
@@ -1787,7 +1842,11 @@ class Bridge:
                         self.on_binary(ws, payload, True)
             except Exception as e:
                 msg = str(e)
-                if "CERTIFICATE_VERIFY_FAILED" in msg:
+                self.relay_last_error = msg
+                if "1012" in msg:
+                    replaced = True
+                    log("internet relay replaced by ANOTHER gateway with the same pairing code (1012) - only one gateway per code; waiting 30s before retry so the two do not fight")
+                elif "CERTIFICATE_VERIFY_FAILED" in msg:
                     log("internet relay closed: %s — install 'ca-certificates' in Sileo!" % msg)
                 else:
                     log("internet relay closed: %s" % msg)
@@ -1806,6 +1865,8 @@ class Bridge:
             ceiling = min(30000, 1000 * (2 ** min(self.relay_attempt, 10)))
             self.relay_attempt += 1
             delay = ceiling / 2 + secrets.randbelow(1000) / 1000 * (ceiling / 2)
+            if replaced:
+                delay = 30000
             log("relay reconnect in %.1fs (attempt %d)"
                 % (delay / 1000, self.relay_attempt))
             time.sleep(delay / 1000)

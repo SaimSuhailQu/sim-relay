@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.29';
+const appVersion = '1.6.30';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -155,7 +155,7 @@ class Relay {
   DateTime? _lastMsgAt;
   Timer? _ringTimer;
   DateTime? _pingSent;
-  Timer? _pingTimer, _authTimer, _retryTimer, _callWatchdog;
+  Timer? _pingTimer, _authTimer, _retryTimer, _callWatchdog, _helloTimer;
   int _connGen = 0;
   String callState = 'idle', callNumber = '', callName = '';
   bool answering = false; // answer tapped, telecom ACTIVE not yet broadcast
@@ -386,9 +386,11 @@ class Relay {
     }
     ch = channel;
     _authTimer?.cancel();
-    _authTimer = Timer(const Duration(seconds: 5), () {
+    // Internet handshake gets longer (mobile data + gateway relay
+    // reconnect window); local stays snappy for Auto fallback.
+    _authTimer = Timer(Duration(seconds: path == 'internet' ? 12 : 5), () {
       if (gen != _connGen || authed || _terminalError) return;
-      diag('$label encrypted handshake did not complete in 5s');
+      diag('$label encrypted handshake did not complete in ${path == 'internet' ? 12 : 5}s');
       if (path == 'internet' && idx + 1 >= paths.length) {
         status = 'Gateway did not answer encrypted handshake — '
             'update the $gwLabel gateway app to v$appVersion (both sides must update)';
@@ -416,14 +418,24 @@ class Relay {
     if (path == 'internet') {
       // Handshake step 1 via relay (metadata only): our salt + device.
       // Gateway replies hello2_ack with its salt; then auth2 encrypted.
+      // RESEND every 1.5s until ack: one hello2 sent while the gateway
+      // relay socket was reconnecting used to be lost forever and the
+      // internet path never came up.
       _clientSalt = SimSession.randomBytes(16);
-      try {
-        channel.sink.add(jsonEncode({
-          'type': 'hello2', 'v': 2, 'd': deviceId,
-          'deviceName': deviceName,
-          'clientSalt': base64Encode(_clientSalt!),
-        }));
-      } catch (_) {}
+      void sendHello() {
+        if (gen != _connGen || authed || _session != null) return;
+        try {
+          channel.sink.add(jsonEncode({
+            'type': 'hello2', 'v': 2, 'd': deviceId,
+            'deviceName': deviceName,
+            'clientSalt': base64Encode(_clientSalt!),
+          }));
+        } catch (_) {}
+      }
+      sendHello();
+      _helloTimer?.cancel();
+      _helloTimer = Timer.periodic(
+          const Duration(milliseconds: 1500), (_) => sendHello());
     }
   }
   Uint8List? _clientSalt;
@@ -431,7 +443,7 @@ class Relay {
   void _attemptFailed(List<String> paths, int idx, String code, String host,
       String relayUrl, int gen) {
     if (gen != _connGen || _terminalError) return;
-    _authTimer?.cancel();
+    _authTimer?.cancel(); _helloTimer?.cancel();
     connected = false; authed = false; activePath = ''; _session = null;
     try { ch?.sink.close(); } catch (_) {}
     if (idx + 1 < paths.length) {
@@ -561,6 +573,7 @@ class Relay {
 
   void _beginAuth(Map<String, dynamic> o, String mode) {
     if (authed) return; // duplicate ack must not reset a live session
+    _helloTimer?.cancel();
     final gwSalt = base64Decode('${o['gwSalt']}');
     final nonce = '${o['nonce']}';
     _clientSalt ??= SimSession.randomBytes(16);
