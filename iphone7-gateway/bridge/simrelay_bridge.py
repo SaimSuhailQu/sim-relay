@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.23"
+GW_VERSION = "0.3.24"
 CLIENT_STALE_SEC = 45
 CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
@@ -710,9 +710,7 @@ class Bridge:
                      "ownerId": "", "uuid": ""}
         self._decrypt_fail = {}   # device/key -> last failure log time
         self.audio_started = False
-        self.audio_down = 0
-        self.audio_up = 0
-        self.down_peak = 0; self.down_silent = 0; self.last_down_at = 0
+        self.reset_call_counters()
         self.audio_path_name = "none"  # single session audio actually sent on
         self.hangup_pending_until = 0
         self.hangup_generation = 0
@@ -914,6 +912,7 @@ class Bridge:
             buf = getattr(self, "_up_carry", b"") + frame
             while len(buf) >= FRAME_BYTES:
                 self.audio_up += 1
+                self.last_up_at = time.time()
                 self.audio.send_raw(buf[:FRAME_BYTES])
                 buf = buf[FRAME_BYTES:]
             self._up_carry = buf
@@ -955,6 +954,16 @@ class Bridge:
     def _send_sess(self, sess, obj):
         self._wire_send(sess, text=sess.encrypt_text(obj))
 
+    def reset_call_counters(self):
+        """Doctor numbers describe THIS call only."""
+        self.audio_down = self.audio_up = 0
+        self.down_peak = self.down_silent = 0
+        self.last_down_at = self.last_up_at = 0
+        self.down_recent = []  # (time, peak), last 10s
+        self.audio_path_name = "none"
+        self._up_carry = b""
+        self._no_owner_logged = self._non_owner_logged = False
+
     def doctor_report(self):
         """Root-cause Doctor, same shape on iPhone 7 bridge, Android
         gateway and XS: legs OK/BAD, culprits with next step."""
@@ -973,8 +982,16 @@ class Bridge:
         leg(not in_call or self.audio_down > 0, "capture-frames",
             "downForwarded=%d" % self.audio_down,
             "no downlink frames from mediaserverd hook - run Doctor in gateway app (unit peaks/gate)")
-        leg(not in_call or self.down_peak > 200, "capture-voice",
-            "downPeak=%d silentFrames=%d/%d lastFrameAge=%ss" % (self.down_peak, self.down_silent, self.audio_down,
+        now = time.time()
+        recent = max((p for t, p in list(getattr(self, "down_recent", [])) if now - t <= 10), default=0)
+        up_age = now - getattr(self, "last_up_at", 0) if getattr(self, "last_up_at", 0) else -1
+        leg(not in_call or not self.audio_down or now - self.last_down_at <= 3, "downlink-live",
+            "lastFrameAge=%.0fs" % ((now - self.last_down_at) if self.last_down_at else -1),
+            "downlink stopped mid-call - hook stopped rendering or audio socket dropped")
+        leg(not in_call or not self.audio_up or up_age <= 3, "uplink-live",
+            "lastMicAge=%.0fs" % up_age, "XS mic stopped arriving mid-call")
+        leg(not in_call or recent > 200, "capture-voice",
+            "recentPeak=%d callPeak=%d silentFrames=%d/%d lastFrameAge=%ss" % (recent, self.down_peak, self.down_silent, self.audio_down,
                 ("%.0f" % (time.time()-self.last_down_at)) if self.last_down_at else "-"),
             "frames forwarded but SILENT - hook selected wrong/silent unit or zeroed inner unit; XS silent + 7 broken; run gateway Doctor for unit peaks")
         leg(not in_call or self.audio_path_name != "none", "audio-path",
@@ -1046,9 +1063,7 @@ class Bridge:
             self.hangup_pending_until = 0
             self.dial_started_at = time.time()
             self.call_live_confirmed = False
-            self.audio_down = 0
-            self.audio_up = 0
-            self.down_peak = 0; self.down_silent = 0; self.last_down_at = 0
+            self.reset_call_counters()
             with self.lock:
                 self.call.update(state="dialing", number=number, name="",
                                  ownerId=sess.device_id, uuid="")
@@ -1382,9 +1397,7 @@ class Bridge:
             if prev in ("idle", "ended", "missed") and state in ("dialing", "ringing", "active", "holding"):
                 # Per-call Doctor counters: frames from a previous call
                 # must never make this call look like audio is flowing.
-                self.audio_down = 0
-                self.audio_up = 0
-                self.down_peak = 0; self.down_silent = 0; self.last_down_at = 0
+                self.reset_call_counters()
             owner = self.call["ownerId"]
             if state in ("ended", "missed"):
                 self.call_live_confirmed = False
@@ -1551,6 +1564,8 @@ class Bridge:
         if _pk > self.down_peak: self.down_peak = _pk
         if _pk < 50: self.down_silent += 1
         self.last_down_at = time.time()
+        self.down_recent = [x for x in getattr(self, "down_recent", []) if self.last_down_at - x[0] <= 10]
+        self.down_recent.append((self.last_down_at, _pk))
         if self.audio_down % 250 == 0:
             import struct as _st; _s=_st.unpack("<%dh"%(len(frame)//2),frame); log("audio downlink forwarded=%d uplink=%d peak=%d owner=%s path=%s" % (self.audio_down, self.audio_up, max((abs(x) for x in _s),default=0), owner, self.audio_path_name))
         sess, path = self.audio_session_for(owner)
