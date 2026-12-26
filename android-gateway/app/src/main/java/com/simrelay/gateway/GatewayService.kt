@@ -640,7 +640,8 @@ class GatewayService : Service() {
                 // Exponential backoff + jitter (1s -> 30s cap). Mid-call
                 // the SIM call itself is unaffected; audio resumes on
                 // re-auth via the call snapshot.
-                val delay = Backoff.delayMs(relayAttempt++, Math.random())
+                val delay = if (code == 1012) 30000L else Backoff.delayMs(relayAttempt++, Math.random())
+                if (code == 1012) diag("Internet relay replaced by ANOTHER gateway with the same pairing code (1012) — only one gateway per code; retry in 30s so they do not fight")
                 diag("Internet relay closed ($code) — reconnecting in ${delay / 1000}s (attempt $relayAttempt)")
                 Handler(Looper.getMainLooper()).postDelayed(
                     { if (instance != null && gen == relayGen) connectRelay() }, delay)
@@ -648,7 +649,7 @@ class GatewayService : Service() {
             override fun onError(ex: Exception) {
                 diag("Internet relay error: ${ex.message}")
             }
-        }.apply { setTcpNoDelay(true); connect() }
+        }.apply { setTcpNoDelay(true); setConnectionLostTimeout(30); connect() }
     }
     /** Broadcast plaintext JSON, encrypted per authed session. */
     fun broadcast(text: String) {
