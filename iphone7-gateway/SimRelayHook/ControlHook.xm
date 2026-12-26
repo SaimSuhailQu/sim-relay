@@ -209,6 +209,11 @@ static void sr_send_status_now(NSString *why) {
     }
     NSString *number = call ? sr_best_number(call) : (gLastNumber ?: @"");
     NSString *name = call ? sr_best_name(call) : @"";
+    // Keep poll dedup in sync: a status sent here must not be
+    // re-emitted/swallowed later, and terminal state clears uuid.
+    gLastStatus = status;
+    gLastUuid = (status == 0 || status == 6 || status == 7) ? @"" : uuid;
+    if (call) gLastNumber = number;
     sr_emit_status(status, uuid, number, name);
     (void)why;
 }
@@ -228,8 +233,9 @@ static void sr_poll(CFRunLoopTimerRef timer, void *info) {
     if (!changed) return;
     sr_hook_log("call","status %d -> %d uuid=%s",gLastStatus,status,uuid.UTF8String);
     gLastStatus = status;
-    gLastUuid = uuid;
+    gLastUuid = (status == 0 || status == 6 || status == 7) ? @"" : uuid;
     if (call) gLastNumber = sr_best_number(call);
+    if (status == 0 || status == 6 || status == 7) gLastNumber = nil;
     sr_emit_status(status, uuid, call ? sr_best_number(call) : (gLastNumber ?: @""),
                    call ? sr_best_name(call) : @"");
 }
@@ -620,6 +626,9 @@ static void sr_handle_command(NSString *line) {
         });
     } else if ([cmd isEqualToString:@"dial"]) {
         NSString *number = [o[@"number"] description] ?: @"";
+        // New call, clean slate: previous call's status/uuid dedup
+        // must never swallow this call's transitions.
+        gLastStatus = -1; gLastUuid = nil; gLastNumber = number;
         long startMs = sr_ctrl_now_ms();
         sr_hook_log("dial", "dial attempt %s (tel-primary)", number.UTF8String);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{

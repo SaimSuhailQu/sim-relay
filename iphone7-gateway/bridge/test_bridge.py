@@ -251,12 +251,12 @@ bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923001234567
 ok("status0 ignored while dial settling", bridge.call["state"] == "dialing")
 bridge.call_live_confirmed = True
 bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923001234567"}')
-ok("status0 ends live-confirmed call", bridge.call["state"] == "ended")
+ok("status0 ends live-confirmed call + clears owner", bridge.call["state"] == "idle" and bridge.call["ownerId"] == "")
 bridge.call.update(state="active", number="+923001234567", ownerId=device_id)
 bridge.call_live_confirmed = False
 bridge.hangup_pending_until = time.time() + 12
 bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923001234567"}')
-ok("status0 confirms hangup ended", bridge.call["state"] == "ended" and bridge.hangup_pending_until == 0)
+ok("status0 confirms hangup ended + clears owner", bridge.call["state"] == "idle" and bridge.call["ownerId"] == "" and bridge.hangup_pending_until == 0)
 
 # hear-tone: test_tone command -> precursor + 100 loud 640B frames
 bridge.call.update(state="idle", ownerId="", uuid="")
@@ -349,6 +349,45 @@ fresh15 = m.Session("dev-15", "iPhone 15 Pro", "internet", keys, "nonce", True)
 fresh15.authed = True; fresh15.last_seen = now
 bridge.sessions["dev-15"] = fresh15
 ok("two fresh phones count two", bridge.client_registry(now)["count"] == 2)
+
+# --- 5. stale owner/session cleanup: call 2 after call 1 ---
+sent_ctrl.clear()
+bridge.sessions = {device_id: owner_sess}; bridge.local_sessions = {}
+# ended state with stale owner must not block next dial
+bridge.call.update(state="ended", number="+1", ownerId="dev-other", uuid="old")
+bridge.call_live_confirmed = True; bridge.hangup_pending_until = time.time()+9
+bridge.handle_command(owner_sess, {"type": "dial", "number": "+923002222222"})
+ok("second dial after ended+stale owner proceeds",
+   {"cmd": "dial", "number": "+923002222222"} in sent_ctrl and
+   bridge.call["state"] == "dialing" and bridge.call["ownerId"] == device_id)
+# bridge thinks active, hook status says 0 (call actually over):
+# pre-dial status check clears stale active and dial proceeds.
+sent_ctrl.clear()
+bridge.call.update(state="active", number="+923002222222", ownerId=device_id, uuid="old2")
+bridge.call_live_confirmed = True
+_orig_ctrl = bridge.ctrl.send_json
+def _status_then_idle(o):
+    sent_ctrl.append(o)
+    if o.get("cmd") == "status":
+        bridge.on_tweak_event('{"event":"call_status","status":0,"number":"+923002222222"}')
+    return True
+bridge.ctrl.send_json = _status_then_idle
+bridge.handle_command(owner_sess, {"type": "dial", "number": "+923003333333"})
+ok("second dial after stale active cleared by hook status",
+   {"cmd": "dial", "number": "+923003333333"} in sent_ctrl and
+   bridge.call["ownerId"] == device_id)
+# truly live same-owner call: redial refused, no tel over live call
+sent_ctrl.clear()
+bridge.call.update(state="active", number="+923003333333", ownerId=device_id)
+bridge.call_live_confirmed = True
+bridge.ctrl.send_json = lambda o: sent_ctrl.append(o) or True
+bridge.handle_command(owner_sess, {"type": "dial", "number": "+923004444444"})
+ok("redial over live call refused plainly",
+   {"cmd": "dial", "number": "+923004444444"} not in sent_ctrl and
+   bridge.call["state"] == "active")
+bridge.ctrl.send_json = _orig_ctrl
+bridge._clear_call("test end")
+ok("clear_call idle no owner", bridge.call["state"] == "idle" and bridge.call["ownerId"] == "")
 
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)

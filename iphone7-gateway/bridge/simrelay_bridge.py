@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.24"
+GW_VERSION = "0.3.25"
 CLIENT_STALE_SEC = 45
 CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
@@ -716,6 +716,9 @@ class Bridge:
         self.hangup_generation = 0
         self.dial_started_at = 0
         self.call_live_confirmed = False
+        self._owner_missing_since = 0
+        self._call_ended_at = 0
+        self._call_state_since = 0
         self.device = {"battery": -1, "charging": False, "signalLevel": -1, "carrier": ""}
 
         self.ctrl = UnixLink([self.ctrl_path]+[x for x in CTRL_SOCKS if x!=self.ctrl_path], "control", port=int(cfg.get("ctrlPort", CTRL_PORT)))
@@ -964,6 +967,64 @@ class Bridge:
         self._up_carry = b""
         self._no_owner_logged = self._non_owner_logged = False
 
+    def _clear_call(self, reason, broadcast_state=None):
+        """Single terminal cleanup: no owner/session/call flag may leak
+        into the next call (first call worked, subsequent dials failed
+        when ended state/owner/live-confirmed stayed behind)."""
+        with self.lock:
+            number = self.call.get("number", "")
+            prev = self.call.get("state", "idle")
+            owner = self.call.get("ownerId", "")
+            self.call.update(state="idle", number="", name="",
+                             ownerId="", uuid="")
+        self.call_live_confirmed = False
+        self.hangup_pending_until = 0
+        self.dial_started_at = 0
+        self.audio_started = False
+        self._owner_missing_since = 0
+        self._call_ended_at = time.time()
+        if prev != "idle" or owner:
+            log("call cleanup (%s): %s owner=%s -> idle/no-owner" %
+                (reason, prev, owner or "none"))
+        if broadcast_state:
+            self.broadcast_call_state(broadcast_state, number, "", "")
+            self.broadcast_status()
+        return number
+
+    def _owner_session_present(self, owner):
+        if not owner:
+            return False
+        with self.lock:
+            pool = list(self.sessions.values()) + list(self.local_sessions.values())
+        return any(x.authed and x.device_id == owner for x in pool)
+
+    def _cleanup_stale_call(self, reason="stale-check"):
+        now = time.time()
+        with self.lock:
+            state = self.call.get("state", "idle")
+            owner = self.call.get("ownerId", "")
+        if state in ("idle", "ended", "missed"):
+            if owner or state != "idle":
+                self._clear_call(reason + " terminal/idle owner")
+                return True
+            return False
+        if state == "dialing" and not self.call_live_confirmed:
+            age = now - self.dial_started_at if self.dial_started_at else 999
+            if age > 45:
+                self._clear_call(reason + " unconfirmed %.0fs" % age,
+                                 broadcast_state="ended")
+                return True
+        if owner and not self._owner_session_present(owner):
+            if not self._owner_missing_since:
+                self._owner_missing_since = now
+            elif now - self._owner_missing_since > 45:
+                self._clear_call(reason + " owner session gone >45s",
+                                 broadcast_state="ended")
+                return True
+        else:
+            self._owner_missing_since = 0
+        return False
+
     def doctor_report(self):
         """Root-cause Doctor, same shape on iPhone 7 bridge, Android
         gateway and XS: legs OK/BAD, culprits with next step."""
@@ -1013,6 +1074,8 @@ class Bridge:
     # -- commands from clients --------------------------------------------
     def handle_command(self, sess, o):
         t = o.get("type")
+        if t in ("answer", "hangup", "reject", "dtmf"):
+            self._cleanup_stale_call("pre-" + str(t))
         if t == "ping":
             self._send_sess(sess, {"type": "pong"})
             self.broadcast_status()
@@ -1047,21 +1110,40 @@ class Bridge:
             number = (o.get("number") or "").strip()
             if not number:
                 return
+            self._cleanup_stale_call("pre-dial")
             with self.lock:
                 _st, _owner = self.call.get("state"), self.call.get("ownerId")
-            if _owner and _owner != sess.device_id and _st in ("dialing", "ringing", "active", "holding"):
-                log("Privacy: dial from non-owner %s refused (owner=%s state=%s)"
-                    % (sess.device_name, _owner, _st))
-                self._send_sess(sess, {"type": "call_state",
-                                       "state": "answered_elsewhere",
-                                       "number": self.call.get("number", ""),
-                                       "name": "", "ownerId": _owner})
-                return
+            if _st in ("dialing", "ringing", "active", "holding"):
+                if _owner and _owner != sess.device_id:
+                    log("Privacy: dial from non-owner %s refused (owner=%s state=%s)"
+                        % (sess.device_name, _owner, _st))
+                    self._send_sess(sess, {"type": "call_state",
+                                           "state": "answered_elsewhere",
+                                           "number": self.call.get("number", ""),
+                                           "name": "", "ownerId": _owner})
+                    return
+                # Same owner redial while bridge still thinks a call is
+                # live: ask hook for truth first. Status 0/ended clears
+                # stale state and this dial proceeds; a truly live call
+                # is refused plainly instead of tel: silently no-oping
+                # over the existing call (subsequent-call failure).
+                self.ctrl.send_json({"cmd": "status"})
+                time.sleep(0.4)
+                self._cleanup_stale_call("pre-dial hook-status")
+                with self.lock:
+                    _st, _owner = self.call.get("state"), self.call.get("ownerId")
+                if _st in ("dialing", "ringing", "active", "holding"):
+                    log("dial refused: call already %s owner=%s" % (_st, _owner or "none"))
+                    self._send_sess(sess, {"type": "error", "message":
+                        "A call is already %s on the iPhone 7. End it first, then dial again." % _st})
+                    self.broadcast_call_state(_st, self.call.get("number", ""), "", _owner)
+                    return
             # New dial cancels any hangup retry from the previous call:
             # a stale retry must never cut this call (device 2026-12-23).
             self.hangup_generation += 1
             self.hangup_pending_until = 0
             self.dial_started_at = time.time()
+            self._call_state_since = self.dial_started_at
             self.call_live_confirmed = False
             self.reset_call_counters()
             with self.lock:
@@ -1072,8 +1154,7 @@ class Bridge:
                 log("dial sent to tweak number=%s" % number)
                 self.broadcast_call_state("dialing", number, "", sess.device_id)
             else:
-                with self.lock:
-                    self.call.update(state="idle", ownerId="", uuid="")
+                self._clear_call("dial ctrl send failed")
                 self._send_sess(sess, {"type": "error", "message":
                     "iPhone 7 call service is not ready yet. Open SIM Relay GW on the iPhone 7 and tap Repair Helper + Sockets, then dial again."})
                 self.broadcast_call_state("ended", number, "", "")
@@ -1119,12 +1200,7 @@ class Bridge:
                     log("hangup retry (no ended confirmation yet)")
                     self.ctrl.send_json({"cmd": "hangup"})
                 if gen == self.hangup_generation and time.time() <= self.hangup_pending_until:
-                    self.hangup_pending_until = 0
-                    with self.lock:
-                        number = self.call.get("number", "")
-                        self.call.update(state="idle", ownerId="", uuid="")
-                    self.broadcast_call_state("ended", number, "", "")
-                    self.broadcast_status()
+                    self._clear_call("hangup retry timeout", broadcast_state="ended")
             threading.Thread(target=_retry, daemon=True).start()
         elif t == "dtmf":
             d = (o.get("digit") or "")[:1]
@@ -1302,9 +1378,10 @@ class Bridge:
                              "canSwap": False})
 
     def send_call_snapshot(self, sess):
+        self._cleanup_stale_call("snapshot")
         with self.lock:
             st = self.call["state"]
-        if st == "idle":
+        if st not in ("dialing", "ringing", "active", "holding"):
             return
         try:
             self._send_sess(sess, {"type": "call_state", "state": st,
@@ -1330,8 +1407,7 @@ class Bridge:
                 o.get("ok"), o.get("number", ""), o.get("detail", ""),
                 time.time() - self.dial_started_at if self.dial_started_at else -1))
             if not o.get("ok"):
-                with self.lock:
-                    self.call.update(state="idle", ownerId="", uuid="")
+                self._clear_call("dial_ack failed")
                 self.broadcast_text({"type": "error", "message":
                     "iPhone 7 gateway dial failed: %s" % o.get("detail", "unknown leg")})
                 self.broadcast_call_state("ended", o.get("number", ""), "", "")
@@ -1394,22 +1470,24 @@ class Bridge:
         uuid = o.get("uuid") or ""
         with self.lock:
             prev = self.call["state"]
-            if prev in ("idle", "ended", "missed") and state in ("dialing", "ringing", "active", "holding"):
-                # Per-call Doctor counters: frames from a previous call
-                # must never make this call look like audio is flowing.
-                self.reset_call_counters()
             owner = self.call["ownerId"]
-            if state in ("ended", "missed"):
-                self.call_live_confirmed = False
-                self.call.update(state=state, number=number, name=name,
-                                 ownerId="", uuid=uuid)
-                self.audio_started = False
-                owner = ""
-            else:
-                self.call.update(state=state, number=number, name=name,
-                                 ownerId=owner, uuid=uuid)
+        if prev in ("idle", "ended", "missed") and state in ("dialing", "ringing", "active", "holding"):
+            self.reset_call_counters()
+            self._owner_missing_since = 0
         log("call_status %s -> %s (%s) +%.2fs" % (prev, state, number,
             time.time() - self.dial_started_at if self.dial_started_at else -1))
+        if state in ("ended", "missed"):
+            # Broadcast terminal, store idle/no-owner: ended+owner must
+            # never poison the next dial.
+            self._clear_call("tweak " + state)
+            self.broadcast_call_state(state, number, name, "")
+            self.broadcast_status()
+            return
+        if state != prev:
+            self._call_state_since = time.time()
+        with self.lock:
+            self.call.update(state=state, number=number, name=name,
+                             ownerId=owner, uuid=uuid)
         self.broadcast_call_state(state, number, name, owner)
         self.broadcast_status()
 
@@ -1745,6 +1823,7 @@ class Bridge:
         was = None
         while True:
             try:
+                self._cleanup_stale_call("gate")
                 self._bypass = os.path.exists(bypass)
                 with self.lock:
                     st = self.call.get("state")
@@ -1755,9 +1834,7 @@ class Bridge:
                     # returns to BYPASS and a normal iPhone 7 call is
                     # never zeroed/injected (Call Failed 2026-12-25).
                     if st in ("dialing", "ringing") and not self.call_live_confirmed and dial_age > 45:
-                        log("gate: stale unconfirmed %s %.0fs - clearing owner/state, BYPASS for normal calls" % (st, dial_age))
-                        self.call.update(state="idle", ownerId="", uuid="")
-                        st = "idle"
+                        pass  # handled by _cleanup_stale_call below
                     active = (bool(self.call.get("ownerId")) and
                               (st in ("dialing", "ringing") or
                                (st in ("active", "holding") and self.call_live_confirmed)))

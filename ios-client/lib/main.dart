@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.28';
+const appVersion = '1.6.29';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -689,7 +689,7 @@ class Relay {
         if (['idle', 'ended', 'missed'].contains(gwState) &&
             ['ringing', 'active', 'dialing', 'holding'].contains(callState)) {
           diag('Status reconcile: gateway callState=$gwState, clearing stuck $callState screen');
-          callState = 'ended'; callStartedAt = null; callOwnerId = ''; stopAudio();
+          callState = 'ended'; callStartedAt = null; callOwnerId = ''; callOwnerName = ''; answering = false; muted = false; _micCarry.clear(); resetVoiceStats(); stopAudio();
           _stopRingAlerts();
           _callWatchdog?.cancel();
         }
@@ -798,9 +798,13 @@ class Relay {
           diag('Call is on the other paired phone (owner=$callOwnerName)');
         }
         if (callState == 'answered_elsewhere') stopAudio();
-        if (callState == 'ended' || callState == 'missed') {
-          stopAudio(); answering = false; callOwnerId = ''; waitingNumber = ''; waitingName = '';
-          muted = false; heldNumber = '';
+        if (callState == 'ended' || callState == 'missed' || callState == 'idle') {
+          // Full terminal cleanup: owner/queue/audio from call 1 must
+          // never block or replay into call 2.
+          stopAudio(); answering = false; callOwnerId = ''; callOwnerName = '';
+          waitingNumber = ''; waitingName = ''; muted = false; heldNumber = '';
+          callStartedAt = null; _micCarry.clear(); resetVoiceStats();
+          _sendQueue.removeWhere((q) => ['dial', 'answer', 'hangup', 'reject', 'dtmf'].contains(q['type']));
         }
         if (callState == 'missed') {
           missedNumber = callNumber; missedName = callName;
@@ -847,7 +851,7 @@ class Relay {
       if (callState == armedFor) {
         diag('Watchdog: $armedFor timed out after ${secs}s, clearing call screen');
         callState = armedFor == 'ringing' ? 'missed' : 'ended';
-        callStartedAt = null; stopAudio(); onChange();
+        callStartedAt = null; callOwnerId = ''; callOwnerName = ''; answering = false; stopAudio(); onChange();
       }
     });
   }
@@ -856,7 +860,7 @@ class Relay {
     _callWatchdog = Timer(const Duration(seconds: 6), () {
       if (['ringing', 'active', 'dialing', 'holding'].contains(callState)) {
         diag('Watchdog: no ended broadcast 6s after end tap, clearing call screen');
-        callState = 'ended'; callStartedAt = null; stopAudio(); onChange();
+        callState = 'ended'; callStartedAt = null; callOwnerId = ''; callOwnerName = ''; answering = false; stopAudio(); onChange();
       }
     });
   }
@@ -867,6 +871,8 @@ class Relay {
       callState = 'dialing'; callNumber = '${o['number'] ?? ''}';
       callName = ''; callOwnerId = deviceId; callOwnerName = deviceName;
       audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null; resetVoiceStats();
+      _micCarry.clear();
+      _sendQueue.removeWhere((q) => ['dial', 'answer', 'hangup', 'reject', 'dtmf'].contains(q['type']));
       _armCallWatchdog(); onChange();
       // Start engine at dial: ringback/downlink plays in dialing and
       // mic uplink is ready the instant the far side answers.
