@@ -40,7 +40,7 @@ jobs:
           "$APKSIGNER" verify --verbose --print-certs "$DIGIT"
           "$AAPT" dump badging "$OPPO" | grep -E "package:|application: label"
           "$AAPT" dump badging "$DIGIT" | grep -E "package:|application: label"
-          "$AAPT" dump badging "$OPPO" | grep -q "name='com.simrelay.gateway' versionCode='70' versionName='1.7.27'"
+          "$AAPT" dump badging "$OPPO" | grep -q "name='com.simrelay.gateway' versionCode='71' versionName='1.7.28'"
           "$AAPT" dump badging "$DIGIT" | grep -q "name='com.simrelay.gateway.digit' versionCode='4' versionName='1.7.18-digit'"
           cp "$OPPO" sim-relay-gateway-shizuku.apk
           cp "$DIGIT" sim-relay-digit-android81.apk

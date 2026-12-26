@@ -384,7 +384,8 @@ class GatewayService : Service() {
     // device id (relay forwards addressed ciphertext envelopes).
     private val sessionsByConn = ConcurrentHashMap<WebSocket, SimSession>()
     private val sessionsByDevice = ConcurrentHashMap<String, SimSession>()
-    private data class Pending(val gwSalt: ByteArray, val nonce: String, val at: Long)
+    private data class Pending(val gwSalt: ByteArray, val nonce: String, val at: Long,
+                               val clientSalt: ByteArray? = null)
     private val pendingLocal = ConcurrentHashMap<WebSocket, Pending>()
     private val pendingRelay = ConcurrentHashMap<String, Pending>()
     fun allSessions(): List<SimSession> =
@@ -1011,9 +1012,23 @@ class GatewayService : Service() {
                 val clientSalt = try { SimCrypto.unb64(o.optString("clientSalt")) }
                     catch (e: Exception) { return }
                 if (clientSalt.size != 16) return
-                val gwSalt = SimCrypto.randomBytes(16)
-                val nonce = SimCrypto.b64(SimCrypto.randomBytes(16))
-                pendingRelay[id] = Pending(gwSalt, nonce, System.currentTimeMillis())
+                // IDEMPOTENT (internet fix 2026-12-26): XS resends
+                // hello2 every 1.5s until ack; a new salt per resend
+                // orphaned the client's keys and internet never
+                // authed. Same device+clientSalt = same attempt,
+                // resend the SAME ack.
+                val existing = pendingRelay[id]
+                val gwSalt: ByteArray
+                val nonce: String
+                if (existing != null && existing.clientSalt != null &&
+                    existing.clientSalt.contentEquals(clientSalt)) {
+                    gwSalt = existing.gwSalt; nonce = existing.nonce
+                } else {
+                    gwSalt = SimCrypto.randomBytes(16)
+                    nonce = SimCrypto.b64(SimCrypto.randomBytes(16))
+                    pendingRelay[id] = Pending(gwSalt, nonce,
+                        System.currentTimeMillis(), clientSalt)
+                }
                 plainReply(conn, true, msg("hello2_ack", "v" to SimCrypto.PROTO,
                     "d" to id, "gwSalt" to SimCrypto.b64(gwSalt), "nonce" to nonce,
                     "gwVersion" to BuildConfig.VERSION_NAME))
