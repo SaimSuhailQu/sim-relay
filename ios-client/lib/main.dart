@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.27';
+const appVersion = '1.6.28';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -173,6 +173,19 @@ class Relay {
   List<dynamic> auditLog = <dynamic>[], revoked = <dynamic>[];
   bool lockEnabled = true;
   double jitterMs = 0;
+  // Voice-quality evidence (v1.6.28): Doctor previously passed broken
+  // voice (only frames>0 + peak). Track arrival gaps + jitter-buffer
+  // behaviour so choppy voice is a named culprit, not NO CULPRIT.
+  int gapFrames = 0, maxGapMs = 0, concealFrames = 0, queueDrops = 0;
+  final List<Uint8List> _playQueue = [];
+  Timer? _playTimer; bool _playStarted = false; Uint8List? _lastReleased;
+  int _concealRun = 0;
+  void resetVoiceStats() {
+    gapFrames = 0; maxGapMs = 0; concealFrames = 0; queueDrops = 0;
+    dupFramesDropped = 0; jitterMs = 0; _lastFrameAt = null;
+    _playQueue.clear(); _playStarted = false; _concealRun = 0;
+    _playTimer?.cancel(); _playTimer = null;
+  }
   String gatewayDiagnostics = ''; // EMA of downlink frame gap deviation
   DateTime? _lastFrameAt;
   List<dynamic> devices = <dynamic>[];
@@ -762,7 +775,7 @@ class Relay {
           callState = 'ringing';
         } else if (callState == 'ringing') {
           answering = false; _droppedAudioLogged = false;
-          audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
+          audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null; resetVoiceStats();
           if (suppressedRing) {
             diag('Silent hours: ring suppressed (not VIP) — banner only');
           } else {
@@ -853,7 +866,7 @@ class Relay {
       muted = false;
       callState = 'dialing'; callNumber = '${o['number'] ?? ''}';
       callName = ''; callOwnerId = deviceId; callOwnerName = deviceName;
-      audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null;
+      audioFrames = 0; audioTxFrames = 0; lastAudioFrame = null; resetVoiceStats();
       _armCallWatchdog(); onChange();
       // Start engine at dial: ringback/downlink plays in dialing and
       // mic uplink is ready the instant the far side answers.
@@ -916,6 +929,11 @@ class Relay {
         'frames arrive silent/weak — gateway tap/unit selection or XS session; check per-tap/unit peaks in Gateway Doctor');
     leg(!inCall || audioTxFrames > 0, 'uplink', 'up=$audioTxFrames gatewayRecv=$gwAudioRecv',
         'mic not sending — microphone permission / audio session leg on XS');
+    final gapRate = audioFrames > 0 ? gapFrames * 100 ~/ audioFrames : 0;
+    leg(!inCall || audioFrames < 100 || (jitterMs <= 35 && gapRate <= 8 && maxGapMs <= 400),
+        'voice-quality',
+        'jitter=${jitterMs.toStringAsFixed(0)}ms gaps>60ms=$gapFrames ($gapRate%) maxGap=${maxGapMs}ms concealed=$concealFrames queueDrops=$queueDrops dupDropped=$dupFramesDropped',
+        'voice arriving broken/choppy — network jitter or gateway capture pacing; jitter buffer + concealment active, if still broken send this Doctor during the call');
     leg(health.isNotEmpty, 'gateway-health', 'gateway=${health['gwVersion'] ?? '?'} audioMode=${health['audioMode'] ?? '?'} shizuku=${health['shizukuStatus'] ?? ''}',
         'no gateway status yet — wait for connection, tap Doctor again');
     final verdict = culprits.isEmpty
@@ -1182,6 +1200,11 @@ class Relay {
   bool _droppedAudioLogged = false;
   Uint8List? _lastPlayedFrame; DateTime? _lastPlayedAt; int dupFramesDropped = 0;
   DateTime? testToneUntil;
+  void _startRelease() { _playStarted = true; }
+  void _releaseFrame(Uint8List out, {bool conceal = false}) {
+    if (!conceal) _lastReleased = out;
+    audioChannel.invokeMethod('play', out).then((peak) { if (peak is num) { lastPlaybackPeak = peak.toInt(); if (lastPlaybackPeak > maxPlaybackPeak) maxPlaybackPeak = lastPlaybackPeak; } }).catchError((_) => null);
+  }
   void _playAudio(Uint8List frame, {bool fromQueue = false}) {
     // Count reception BEFORE the play gate: ↓0 must mean no frames
     // arrived, not frames dropped by state/owner gating.
@@ -1215,6 +1238,8 @@ class Relay {
     final prevFrame = _lastFrameAt;
     if (prevFrame != null) {
       final gap = DateTime.now().difference(prevFrame).inMilliseconds;
+      if (gap > 60) gapFrames++;
+      if (gap > maxGapMs) maxGapMs = gap;
       final dev = (gap - 20).abs().toDouble(); // 20ms frame cadence
       jitterMs = jitterMs == 0 ? dev : jitterMs * 0.9 + dev * 0.1;
     }
@@ -1244,7 +1269,32 @@ class Relay {
         bd.setInt16(i, v, Endian.little);
       }
     }
-    audioChannel.invokeMethod('play', out).then((peak) { if (peak is num) { lastPlaybackPeak = peak.toInt(); if (lastPlaybackPeak > maxPlaybackPeak) maxPlaybackPeak = lastPlaybackPeak; } if (audioFrames % 50 == 0) diag('XS playback peak=$peak down=$audioFrames up=$audioTxFrames frameBytes=${frame.length} path=$activePath rtt=${rttMs ?? '-'}ms jitter=${jitterMs.toStringAsFixed(0)}ms state=$callState'); }).catchError((_) => null);
+    if (toneActive && callState != 'active' && callState != 'dialing') { _releaseFrame(out); return; }
+    // Jitter buffer (v1.6.28): play-on-arrival turned bursty delivery
+    // into broken/choppy voice. Hold 80ms, release steady 20ms/frame,
+    // drop oldest past 300ms (live edge), conceal short gaps with an
+    // attenuated repeat instead of a silence chop. Never stop player.
+    _playQueue.add(out);
+    while (_playQueue.length > 15) { _playQueue.removeAt(0); queueDrops++; }
+    if (!_playStarted && _playQueue.length >= 4) _startRelease();
+    _playTimer ??= Timer.periodic(const Duration(milliseconds: 20), (_) {
+      if (_playQueue.isNotEmpty) {
+        if (!_playStarted && _playQueue.length < 4) return; // priming
+        _playStarted = true; _concealRun = 0;
+        _releaseFrame(_playQueue.removeAt(0));
+      } else if (callState != 'active' && callState != 'dialing' && callState != 'holding') {
+        _playTimer?.cancel(); _playTimer = null; _playStarted = false;
+      } else if (_playStarted && _lastReleased != null && _concealRun < 3 &&
+          (callState == 'active' || callState == 'dialing')) {
+        _concealRun++; concealFrames++;
+        final c = Uint8List.fromList(_lastReleased!);
+        final bd = ByteData.view(c.buffer);
+        for (var i = 0; i + 1 < c.length; i += 2) {
+          bd.setInt16(i, bd.getInt16(i, Endian.little) ~/ 2, Endian.little);
+        }
+        _releaseFrame(c, conceal: true);
+      }
+    });
   }
 }
 
