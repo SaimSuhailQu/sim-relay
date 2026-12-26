@@ -609,8 +609,14 @@ class GatewayService : Service() {
     @Volatile private var relayAttempt = 0
     @Volatile private var relayGen = 0
     fun connectRelay() {
-        val base = Prefs.relayUrl(this); if (base.isBlank()) return
-        val url = base.trimEnd('/') + "/?room=" + Prefs.pairingCode(this) + "&role=gateway"
+        var base = Prefs.relayUrl(this).trim(); if (base.isBlank()) return
+        // Normalize stored relay URL (https/bare host/stored path junk
+        // from old configs broke internet only, local fine).
+        if (base.startsWith("https://")) base = "wss://" + base.removePrefix("https://")
+        if (base.startsWith("http://")) base = "ws://" + base.removePrefix("http://")
+        if (!base.contains("://")) base = "wss://$base"
+        base = try { val u = URI(base); "${u.scheme}://${u.host}" + if (u.port > 0) ":${u.port}" else "" } catch (e: Exception) { base.trimEnd('/') }
+        val url = base + "/?room=" + Prefs.pairingCode(this) + "&role=gateway"
         val gen = ++relayGen
         try { relayClient?.close() } catch (e: Exception) { }
         relayClient = object : WebSocketClient(URI(url)) {
@@ -618,6 +624,17 @@ class GatewayService : Service() {
                 relayAuthed = true; relayAttempt = 0
                 diag("Internet relay connected (encrypted protocol v2)")
                 broadcastStatus()
+                // App-level keepalive: worker replies sr_pong; protocol
+                // ping under Cloudflare hibernation may go unanswered
+                // and connectionLostTimeout then reconnect-cycles.
+                val h = Handler(Looper.getMainLooper())
+                h.postDelayed(object : Runnable {
+                    override fun run() {
+                        if (gen != relayGen || !relayAuthed) return
+                        try { relayClient?.send("{\"type\":\"sr_ping\"}") } catch (e: Exception) { }
+                        h.postDelayed(this, 15_000)
+                    }
+                }, 15_000)
             }
             override fun onMessage(message: String) =
                 handleText(null, message, viaRelay = true)
@@ -996,6 +1013,7 @@ class GatewayService : Service() {
     private fun handleTextInner(conn: WebSocket?, text: String, viaRelay: Boolean) {
         val o = try { JSONObject(text) } catch (e: Exception) { return }
         when (o.optString("type")) {
+            "sr_pong", "sr_ping" -> return
             // Relay handshake step 1 (metadata only, no secrets): client
             // salt + device id. Gateway answers with its salt + nonce.
             "hello2" -> {
@@ -1072,7 +1090,12 @@ class GatewayService : Service() {
                 val id = o.optString("d")
                 val sess = if (viaRelay) sessionsByDevice[id]
                     else conn?.let { sessionsByConn[it] }
-                if (sess == null || sess.deviceId != id) return
+                if (sess == null || sess.deviceId != id) {
+                    if (viaRelay && id.isNotBlank()) plainReply(conn, true,
+                        msg("error", "d" to id, "message" to
+                            "Gateway session restarted - reconnecting"))
+                    return
+                }
                 var plain = sess.decryptText(o.optString("n"), o.optString("c"))
                 if (plain == null && !sess.authed) {
                     // Maybe code-only pairing: swap in fallback keys once.
