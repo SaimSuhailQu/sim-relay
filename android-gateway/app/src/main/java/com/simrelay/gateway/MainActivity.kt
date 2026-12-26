@@ -109,6 +109,7 @@ class MainActivity : Activity() {
             intArrayOf(Color.parseColor("#16161A"), Color.parseColor("#0E0E11"))).apply {
             cornerRadius = 48f; setStroke(2, Color.argb(28, 255, 255, 255)) }
         val digit = BuildConfig.DIGIT
+        var mReady=0; var mPair=0; var mCall=0; var mPaired=0; var mHelp=0; var mMore=0; var mDoctor=0
         val density = resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
         // Digit (~240x320 keypad): tiny padding, stacked full-width rows,
@@ -276,13 +277,13 @@ class MainActivity : Activity() {
             dashActivity = dt("No activity yet", 15f, "#EDEDEA")
             act.addView(dashActivity); root.addView(act)
         }
-        root.addView(tv("1 · Check everything is ready", 18f, "#3CDC78"))
+        mReady = root.childCount; root.addView(tv("1 · Check everything is ready", 18f, "#3CDC78"))
         healthView = tv("Checking…", 14f, "#F5F5F4").apply { gravity = Gravity.START
             if (!digit) { background = panelBg(); setPadding(dp(18), dp(16), dp(18), dp(16)) } }
         root.addView(healthView)
         healthFixRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         root.addView(healthFixRow)
-        root.addView(tv("2 · Pair your iPhone", 18f, "#3CDC78"))
+        mPair = root.childCount; root.addView(tv("2 · Pair your iPhone", 18f, "#3CDC78"))
         root.addView(tv("Scan this QR with the iPhone (Settings → Scan to pair). Anyone who can see this QR can pair — treat it like a password.", 13f, "#8E8E93"))
         root.addView(tv("Pairing code — type this on the iPhone only if you can't scan (weaker than QR)", 14f, "#8E8E93"))
         codeView = tv(code, 40f).apply {
@@ -300,7 +301,7 @@ class MainActivity : Activity() {
         val qrPx = if (digit) DigitUi.qrSizePx(resources.displayMetrics.widthPixels, dp(16)) else 560
         root.addView(qrView, LinearLayout.LayoutParams(qrPx, qrPx).apply { gravity = Gravity.CENTER })
         status = tv("", 14f, "#3CDC78"); root.addView(status)
-        root.addView(tv("3 · Call controls on this phone", 18f, "#3CDC78"))
+        mCall = root.childCount; root.addView(tv("3 · Call controls on this phone", 18f, "#3CDC78"))
         callView = tv("Checking…", 15f, "#F5F5F4").apply {
             if (!digit) { background = panelBg(); setPadding(dp(18), dp(16), dp(18), dp(16))
                 typeface = android.graphics.Typeface.DEFAULT_BOLD } }
@@ -387,7 +388,7 @@ class MainActivity : Activity() {
                     }
                     .setNegativeButton("Cancel", null).show()
             } })
-        root.addView(tv("4 · Paired phones — revoke a lost phone", 18f, "#3CDC78"))
+        mPaired = root.childCount; root.addView(tv("4 · Paired phones — revoke a lost phone", 18f, "#3CDC78"))
         revokeBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(revokeBox)
         root.addView(tv("Blocked numbers — auto-rejected, never ring iPhone", 16f))
@@ -439,7 +440,7 @@ class MainActivity : Activity() {
                 if (svc == null) { startGateway(); Toast.makeText(this@MainActivity, "Gateway starting — tap again in a few seconds", Toast.LENGTH_LONG).show() }
                 else { svc.sendTestTone(); Toast.makeText(this@MainActivity, "Test tone sent — iPhone should play 1kHz for 2s", Toast.LENGTH_LONG).show() }
                 refreshCall() } })
-        root.addView(tv("5 · Help & diagnostics", 18f, "#3CDC78"))
+        mHelp = root.childCount; root.addView(tv("5 · Help & diagnostics", 18f, "#3CDC78"))
         diagView = tv("No call commands yet", 12f, "#8E8E93").apply { gravity = Gravity.START }
         root.addView(Button(this).apply { background = cardBg()
             setTextColor(Color.parseColor("#EDEDEA"))
@@ -479,7 +480,7 @@ class MainActivity : Activity() {
                     Toast.makeText(this@MainActivity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
                 }
             } })
-        root.addView(tv("Call settings", 18f, "#3CDC78"))
+        mMore = root.childCount; root.addView(tv("Call settings", 18f, "#3CDC78"))
         root.addView(tv("Record calls on this phone (default: OFF)", 16f))
         root.addView(tv("When ON, active calls record on THIS phone only (mixed both sides, WAV). " +
             "Recording calls may need the other person's consent — check your local law and tell the caller. " +
@@ -556,7 +557,7 @@ class MainActivity : Activity() {
                 "acoustic" -> "Speaker pickup: NOT private — people near S8 can hear. Applies from next call"
                 "shizuku" -> "Shizuku pickup: ${ShizukuCapture.status()}. Applies from next call"
                 else -> "Normal private pickup. Applies from next call" }, Toast.LENGTH_LONG).show() } })
-        root.addView(tv("Doctor — find the culprit leg (same on Android, iPhone 7, XS)", 18f, "#3CDC78"))
+        mDoctor = root.childCount; root.addView(tv("Doctor — find the culprit leg (same on Android, iPhone 7, XS)", 18f, "#3CDC78"))
         doctorView = tv("Tap Run Doctor. During a silent call it names the dead leg: link, owner, capture, uplink, Shizuku, route.", 13f, "#8E8E93").apply { gravity = Gravity.START
             if (!digit) { background = panelBg(); setPadding(dp(18), dp(16), dp(18), dp(16))
                 typeface = android.graphics.Typeface.MONOSPACE } }
@@ -689,21 +690,43 @@ class MainActivity : Activity() {
                 setPadding(dp(8), dp(8), dp(8), dp(8))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                     setMargins(dp(14), dp(6), dp(14), dp(14)) } }
-            fun navItem(icon: String, label: String, selected: Boolean, target: () -> Int) =
+            // Separate pages: each pill item shows ONLY related sections.
+            val pageRanges = listOf(
+                listOf(0 until mPair),                                  // Home: dashboard+ready
+                listOf(mCall until mPaired, mDoctor until root.childCount), // Relay: call+doctor/audio
+                listOf(mPair until mCall, mPaired until mHelp),         // SIMs: pairing+paired/blocked
+                listOf(mHelp until mMore),                              // Logs: help/diagnostics
+                listOf(mMore until mDoctor))                            // More: settings/relay URL
+            fun showPage(page: Int) {
+                for (i in 0 until root.childCount)
+                    root.getChildAt(i).visibility =
+                        if (pageRanges[page].any { i in it }) View.VISIBLE else View.GONE
+                scrollView.scrollTo(0, 0); refreshCall()
+            }
+            val navItems = mutableListOf<TextView>()
+            fun navItem(icon: String, label: String, page: Int) =
                 TextView(this).apply { text = "$icon\n$label"; textSize = 13f
                     gravity = Gravity.CENTER; includeFontPadding = true
-                    setTextColor(Color.parseColor(if (selected) "#0A0A0C" else "#C9C9CE"))
-                    if (selected) { typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor(if (page == 0) "#0A0A0C" else "#C9C9CE"))
+                    if (page == 0) { typeface = android.graphics.Typeface.DEFAULT_BOLD
                         background = GradientDrawable().apply { cornerRadius = dp(26).toFloat()
                             setColor(Color.WHITE) } }
                     setPadding(dp(6), dp(8), dp(6), dp(8))
                     layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                    setOnClickListener { scrollView.smoothScrollTo(0, target()); refreshCall() } }
-            nav.addView(navItem("⌂", "Home", true) { 0 })
-            nav.addView(navItem("📡", "Relay", false) { if (::callView.isInitialized) callView.top else 0 })
-            nav.addView(navItem("▦", "SIMs", false) { if (::healthView.isInitialized) healthView.top else 0 })
-            nav.addView(navItem("𝄜", "Logs", false) { if (::doctorView.isInitialized) doctorView.top else 0 })
-            nav.addView(navItem("•••", "More", false) { root.bottom })
+                    setOnClickListener {
+                        navItems.forEachIndexed { i, v ->
+                            v.setTextColor(Color.parseColor(if (i == page) "#0A0A0C" else "#C9C9CE"))
+                            v.background = if (i == page) GradientDrawable().apply {
+                                cornerRadius = dp(26).toFloat(); setColor(Color.WHITE) } else null
+                        }
+                        showPage(page)
+                    } }.also { navItems.add(it) }
+            nav.addView(navItem("⌂", "Home", 0))
+            nav.addView(navItem("📡", "Relay", 1))
+            nav.addView(navItem("▦", "SIMs", 2))
+            nav.addView(navItem("𝄜", "Logs", 3))
+            nav.addView(navItem("•••", "More", 4))
+            showPage(0)
             shell.addView(nav)
         }
         setContentView(shell)
