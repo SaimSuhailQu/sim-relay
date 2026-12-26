@@ -22,7 +22,7 @@ const cardBorder = Color(0x14FFFFFF), cardBorderHi = Color(0x28FFFFFF);
 const green = Color(0xFF3CDC78), red = Color(0xFFFF5A5A), teal = Color(0xFF2DD4BF);
 // v1.6.0: version + public links (update checker reads the SideStore
 // source; web client is the browser handset, same protocol v2).
-const appVersion = '1.6.30';
+const appVersion = '1.6.31';
 const webClientUrl = 'https://saimsuhailqu.github.io/sim-relay-source/';
 const sideStoreSourceUrl =
     'https://raw.githubusercontent.com/SaimSuhailQu/sim-relay-source/main/source.json';
@@ -572,7 +572,10 @@ class Relay {
   }
 
   void _beginAuth(Map<String, dynamic> o, String mode) {
-    if (authed) return; // duplicate ack must not reset a live session
+    // Duplicate ack (hello2 resend) must not reset the session being
+    // handshaked: resetting orphaned the gateway session and the
+    // internet path never authed (2026-12-26). One session per attempt.
+    if (authed || _session != null) return;
     _helloTimer?.cancel();
     final gwSalt = base64Decode('${o['gwSalt']}');
     final nonce = '${o['nonce']}';

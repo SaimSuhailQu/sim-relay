@@ -490,7 +490,7 @@ function attemptFailed(paths, idx, s, gen) {
   }
 }
 async function beginAuth(o, path, s, clientSalt) {
-  if (S.authed) return; // duplicate ack must not reset a live session
+  if (S.authed || S.session) return; // duplicate ack must not reset the handshaking session
   try {
     const keys = await deriveKeys(S.code, S.secret, b64decode(o.gwSalt), clientSalt);
     S.session = new SimSession(deviceId, keys);

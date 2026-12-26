@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.26"
+GW_VERSION = "0.3.27"
 CLIENT_STALE_SEC = 45
 CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
@@ -789,10 +789,27 @@ class Bridge:
             return
         if len(client_salt) != 16:
             return
-        gw_salt = os.urandom(16)
-        nonce = b64e(os.urandom(16))
+        # IDEMPOTENT (internet fix 2026-12-26): XS resends hello2 every
+        # 1.5s until ack. Minting a NEW gw_salt/nonce per resend broke
+        # auth whenever a resend was in flight: client derived keys
+        # from ack#1, gateway session used salt#2, decrypt failed
+        # ("pairing secret changed"), retry looped the same race.
+        # Same device + same clientSalt = same attempt: resend the
+        # SAME ack. Different clientSalt = genuinely new attempt.
         with self.lock:
-            self.pending_relay[dev] = (gw_salt, nonce)
+            pending = self.pending_relay.get(dev)
+            sess = self.sessions.get(dev)
+            if pending is not None and pending[2] == client_salt:
+                gw_salt, nonce = pending[0], pending[1]
+            elif (sess is not None and sess.via_relay
+                  and getattr(sess, "client_salt", None) == client_salt):
+                # auth2_hello already consumed the pending entry; a
+                # late duplicate hello2 must not orphan that session.
+                gw_salt, nonce = sess.gw_salt, sess.auth_nonce
+            else:
+                gw_salt = os.urandom(16)
+                nonce = b64e(os.urandom(16))
+                self.pending_relay[dev] = (gw_salt, nonce, client_salt)
             self.pending_seen["relay:"+dev] = time.time()
         ack = {"type": "hello2_ack", "v": 2, "d": dev,
                "gwSalt": b64e(gw_salt), "nonce": nonce, "gwVersion": GW_VERSION}
@@ -812,6 +829,15 @@ class Bridge:
         if via_relay:
             pending = self.pending_relay.pop(dev, None)
             self.pending_seen.pop("relay:"+dev, None)
+            if pending is None:
+                # Duplicate auth2_hello (duplicate ack on old clients):
+                # session for this exact attempt already exists, keep
+                # it instead of erroring the handshake away.
+                with self.lock:
+                    sess = self.sessions.get(dev)
+                if (sess is not None and sess.via_relay
+                        and getattr(sess, "client_salt", None) == client_salt):
+                    return
         else:
             pending = self.pending_local.get(ws)
         if pending is None:
@@ -819,10 +845,12 @@ class Bridge:
                 {"type": "error", "d": dev,
                  "message": "Handshake expired — reconnecting."}), via_relay, ws)
             return
-        gw_salt, nonce = pending
+        gw_salt, nonce = pending[0], pending[1]
         strong = derive_keys(self.code, self.secret, gw_salt, client_salt)
         sess = Session(dev, name, "internet" if via_relay else "local",
                        strong, nonce, via_relay, ws=ws)
+        sess.client_salt = client_salt
+        sess.gw_salt = gw_salt
         sess.fallback = derive_keys(self.code, "", gw_salt, client_salt)
         with self.lock:
             if via_relay:

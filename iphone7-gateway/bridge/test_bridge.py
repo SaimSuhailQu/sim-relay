@@ -405,6 +405,60 @@ ok("doctor internet-relay BAD when half-open dead",
    "BAD  [internet-relay]" in bridge.doctor_report())
 bridge.relay_ws = None
 
+# --- 7. internet handshake idempotent vs XS hello2 resend race ---
+# XS resends hello2 every 1.5s until ack; a resend in flight used to
+# mint a new gw_salt and orphan the client's keys (internet never
+# authed, local fine). Same device+clientSalt must get the SAME ack,
+# and duplicate auth2_hello must keep the session, not error it away.
+class _CaptureWS:
+    closed = False
+    last_rx = time.time()
+    def __init__(self): self.sent = []
+    def send_text(self, text): self.sent.append(json.loads(text))
+cap = _CaptureWS()
+bridge.relay_ws = cap
+bridge.sessions = {}; bridge.pending_relay = {}
+cs = os.urandom(16)
+hello_msg = {"type": "hello2", "v": 2, "d": "dev-net",
+             "deviceName": "XS", "clientSalt": m.b64e(cs)}
+bridge.on_text(cap, json.dumps(hello_msg), True)
+bridge.on_text(cap, json.dumps(hello_msg), True)  # resend in flight
+acks = [x for x in cap.sent if x.get("type") == "hello2_ack"]
+ok("duplicate hello2 same ack salt+nonce",
+   len(acks) == 2 and acks[0]["gwSalt"] == acks[1]["gwSalt"]
+   and acks[0]["nonce"] == acks[1]["nonce"])
+net_keys = m.derive_keys(cfg["code"], cfg["secret"],
+                         m.b64d(acks[0]["gwSalt"]), cs)
+auth_hello = {"type": "auth2_hello", "v": 2, "d": "dev-net",
+              "deviceName": "XS", "clientSalt": m.b64e(cs)}
+bridge.on_text(cap, json.dumps(auth_hello), True)
+bridge.on_text(cap, json.dumps(hello_msg), True)   # late duplicate hello2
+bridge.on_text(cap, json.dumps(auth_hello), True)  # duplicate auth2_hello
+errs = [x for x in cap.sent if x.get("type") == "error"]
+ok("duplicate auth2_hello no handshake-expired error", not errs)
+sess_net = bridge.sessions.get("dev-net")
+ok("internet session kept after duplicates", sess_net is not None)
+token = m.sha256_hex(cfg["code"] + ":" + acks[0]["nonce"])
+inner = json.dumps({"type": "auth2", "token": token,
+                    "deviceId": "dev-net", "deviceName": "XS", "proto": 2},
+                   separators=(",", ":"))
+n = m.nonce_for(b"\x09\x08\x07\x06", 0)
+ct = m.aes_gcm_encrypt(net_keys["c2g"], n, m.aad("c2g", "dev-net"),
+                       inner.encode())
+bridge.on_text(cap, json.dumps({"type": "enc", "v": 2, "d": "dev-net",
+                                "n": m.b64e(n), "c": m.b64e(ct)}), True)
+ok("internet auth_ok after duplicate hello race",
+   sess_net is not None and sess_net.authed)
+# genuinely new attempt (different clientSalt) gets a fresh salt
+cap.sent.clear()
+bridge.on_text(cap, json.dumps(
+    {"type": "hello2", "v": 2, "d": "dev-net", "deviceName": "XS",
+     "clientSalt": m.b64e(os.urandom(16))}), True)
+acks2 = [x for x in cap.sent if x.get("type") == "hello2_ack"]
+ok("new attempt fresh gwSalt", len(acks2) == 1
+   and acks2[0]["gwSalt"] != acks[0]["gwSalt"])
+bridge.relay_ws = None
+
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
 sys.stdout.flush(); sys.stderr.flush()
