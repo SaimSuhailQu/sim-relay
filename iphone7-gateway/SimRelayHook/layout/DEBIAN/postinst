@@ -48,8 +48,8 @@ if [ -f /var/jb/tmp/.simrelay_installing ]; then
   echo "install-on-phone.sh detected - skipping deferred postinst restarts to prevent double-kill race"
 else
   # Do NOT bootout/kickstart helper mid-install. Defer daemon restarts until dpkg finishes.
-  nohup sh -c 'sleep 10; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null; killall -9 callservicesd mediaserverd 2>/dev/null; echo "deferred restarts done $(date)" >>/var/jb/tmp/simrelay_postinst.log' >/dev/null 2>&1 &
-  echo "deferred bridge/daemon restart scheduled (10s). Respring or Userspace Reboot afterward so SpringBoard (18767) and feeder processes load the new hook."
+  nohup sh -c 'sleep 10; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>/dev/null; launchctl kickstart -k system/com.simrelay.bridge 2>/dev/null; echo "deferred restarts done $(date)" >>/var/jb/tmp/simrelay_postinst.log' >/dev/null 2>&1 &
+  echo "deferred bridge/daemon restart scheduled (10s). Userspace Reboot afterward so SpringBoard/callservicesd/mediaserverd load the new hook (no daemon SIGKILL - cellular safety)."
 fi
 ls -la /var/jb/tmp/simrelay_* 2>/dev/null || true
 exit 0

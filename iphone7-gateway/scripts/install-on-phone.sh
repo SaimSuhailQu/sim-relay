@@ -68,7 +68,7 @@ echo "== Helper daemon: bootstrap only here; restart deferred to END of installe
 launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>/dev/null || true
 
 echo "== Reloading tweak daemons"
-killall -9 callservicesd mediaserverd 2>/dev/null || true
+killall callservicesd mediaserverd 2>/dev/null || true
 
 echo "== Pairing secret kept across installs (create only if missing)"
 "$PY" - <<'PYEOF' 2>&1 || true

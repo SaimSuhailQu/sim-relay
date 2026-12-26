@@ -51,8 +51,8 @@ static NSString *const kBridgeLog = @"/var/jb/tmp/simrelay_bridge.log";
 static NSString *const kBridgeOutLog = @"/var/jb/tmp/simrelay_bridge.out.log";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.23/com.simrelay.iphone7gateway_0.7.13_iphoneos-arm64.deb";
-static NSString *const kAppVersion = @"0.5.23";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.24/com.simrelay.iphone7gateway_0.7.14_iphoneos-arm64.deb";
+static NSString *const kAppVersion = @"0.5.24";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -1215,7 +1215,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
     } else {
         self.signalBig.text = @"—";
         self.signalBars.text = @"▁";
-        self.signalSub.text = sb ? @"Signal unavailable" : @"Respring to read signal";
+        self.signalSub.text = @"Check status bar";
     }
     self.clientsBig.text = clients ? clients.stringValue : @"—";
     self.clientsSub.text = clients
@@ -1537,7 +1537,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
 
     [self updateLogView];
     [self buildNavPill];
-    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.23)");
+    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.24)");
     [self setBusy:NO text:@"Checking status (read-only)..."];
     // Read-only refresh on launch: never spawns/restarts behind the user's
     // back and never probes 18766. Use Repair / Respring / Userspace Reboot
@@ -2187,7 +2187,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
         BOOL audUp = [audProbe[@"connected"] boolValue];
         SRState audState = audUp ? SRStateOK : SRStateBad;
         NSString *audDetail = audUp ? @"OK - mediaserverd diag on 127.0.0.1:18769"
-                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.13 deb + Userspace Reboot)";
+                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.14 deb + Userspace Reboot)";
         if (audUp && [audProbe[@"lines"] count]) {
             NSDictionary *j = SRJSONOfLine(audProbe[@"lines"][0]);
             if (j) {
@@ -2428,7 +2428,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.23");
+    SRBreadcrumb(@"main start v0.5.24");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

@@ -10,8 +10,8 @@ set -e
 
 JB=/var/jb
 REPO=https://raw.githubusercontent.com/SaimSuhailQu/sim-relay/main/iphone7-gateway
-REL=https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.23
-DEB=com.simrelay.iphone7gateway_0.7.13_iphoneos-arm64.deb
+REL=https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.24
+DEB=com.simrelay.iphone7gateway_0.7.14_iphoneos-arm64.deb
 
 if [ "$(id -u)" != "0" ]; then
     echo "ERROR: run this as root. Type 'su' first (default password: alpine)." >&2
@@ -65,7 +65,7 @@ echo "== Checking TLS CA bundle for internet relay"
 "$PY" -c "import os,ssl; p=ssl.get_default_verify_paths(); ok=bool((p.cafile and os.path.exists(p.cafile)) or (p.capath and os.path.isdir(p.capath))); print('TLS CA OK' if ok else 'WARN: install ca-certificates in Sileo for wss:// relay', p.cafile, p.capath)" 2>&1 || true
 
 echo "== Reloading tweak daemons"
-killall -9 callservicesd mediaserverd 2>/dev/null || true
+killall callservicesd mediaserverd 2>/dev/null || true
 
 echo "== Starting helper and bridge"
 launchctl bootstrap system "$JB/Library/LaunchDaemons/com.simrelay.helper.plist" 2>/dev/null || true

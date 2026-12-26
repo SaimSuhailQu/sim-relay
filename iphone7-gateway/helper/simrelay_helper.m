@@ -146,7 +146,7 @@ static NSString *sr_doctor_script(void) {
         "        culprits.append('SpringBoard tel open took %dms (async dial should be <3s; check async-tel-open log)' % tms)\n"
         "if 'error' in aud or 'pid' not in aud:\n"
         "    print('FAIL [audio 18769] mediaserverd diag NOT listening (old .deb or hook not loaded):', aud.get('error', 'no JSON in reply'))\n"
-        "    culprits.append('mediaserverd diag probe got no JSON (%s) -> tap Doctor again; if repeated, install 0.7.13 deb + Userspace Reboot' % aud.get('error', 'empty/raw reply'))\n"
+        "    culprits.append('mediaserverd diag probe got no JSON (%s) -> tap Doctor again; if repeated, install 0.7.14 deb + Userspace Reboot' % aud.get('error', 'empty/raw reply'))\n"
         "else:\n"
         "    print('OK   [audio 18769] mediaserverd pid=%s hooks=0x%x renders=%s bridgeConn=%s drops=%s feeders=%s(active=%s)' % (aud.get('pid'), aud.get('hookMask',0), aud.get('renderCalls'), aud.get('bridgeConnected'), aud.get('bridgeDisconnects'), aud.get('feederCount'), aud.get('feederActive')))\n"
         "    print('     gate: relayActive=%s bypassFile=%s flagFile=%s flagAge=%ss statErr=(b=%s,f=%s) diag=%s tone=%s' % (aud.get('relayActive'), aud.get('bypassFile'), aud.get('flagFile'), aud.get('flagAgeSec'), aud.get('statBypassErrno'), aud.get('statFlagErrno'), aud.get('diag'), aud.get('diagTone')))\n"
@@ -158,7 +158,7 @@ static NSString *sr_doctor_script(void) {
         "    elif (aud.get('downFrames') or 0) > 0 or (aud.get('upFrames') or 0) > 0:\n"
         "        print('     audio frames are from an earlier call (not flowing now) - hook/bind/bridge still checked')\n"
         "    if not flowing and aud.get('hookMask') == 0:\n"
-        "        culprits.append('AudioUnit hooks not installed yet (hookMask=%s attempts=%s) - v0.5.23 retries automatically; if stuck >1min tap Repair Helper + Sockets (end call first)' % (aud.get('hookMask'), aud.get('hookAttempts')))\n"
+        "        culprits.append('AudioUnit hooks not installed yet (hookMask=%s attempts=%s) - v0.5.24 retries automatically; if stuck >1min tap Repair Helper + Sockets (end call first)' % (aud.get('hookMask'), aud.get('hookAttempts')))\n"
         "    if not flowing and isinstance(aud.get('hookMask'), int) and aud.get('hookMask') != 0 and not (aud.get('hookMask') & 1):\n"
         "        culprits.append('AudioUnitRender hook missing (hookMask=0x%x) - capture cannot work; end call then tap Repair Helper + Sockets' % aud.get('hookMask'))\n"
         "    if not flowing and aud.get('bind18766') is False:\n"
@@ -266,13 +266,13 @@ static NSDictionary *handle(NSDictionary *req) {
             "launchctl print system/com.simrelay.bridge 2>&1 | head -n 5", &ex);
         ok = YES;
     } else if ([cmd isEqualToString:@"restart_daemons"]) {
-        out = runShell(@"killall -9 callservicesd mediaserverd 2>&1; sleep 3; "
+        out = runShell(@"killall callservicesd mediaserverd 2>&1; sleep 3; "
             "/var/jb/usr/bin/python3 -c \"import socket; [print('LEG',n,'tcp',p,'OK' if socket.socket().connect_ex(('127.0.0.1',p))==0 else 'MISSING') for n,p in [('ctrl',18765),('tel-sb',18767),('audio-diag',18769)]]\" 2>&1; "
             "tail -n 20 /var/jb/tmp/simrelay_hook.log 2>&1", &ex);
         ok = [out containsString:@"LEG ctrl tcp 18765 OK"];
     } else if ([cmd isEqualToString:@"restart_springboard"]) {
         out = runShell(@"echo 'Respringing SpringBoard so port 18767 loads...'; "
-            "nohup sh -c 'sleep 1; (command -v sbreload >/dev/null 2>&1 && sbreload) || killall -9 SpringBoard' >/dev/null 2>&1 & echo started", &ex);
+            "nohup sh -c 'sleep 1; (command -v sbreload >/dev/null 2>&1 && sbreload) || killall SpringBoard' >/dev/null 2>&1 & echo started", &ex);
         ok = YES;
     } else if ([cmd isEqualToString:@"repair_all"]) {
         // One-tap repair: bootstrap/kickstart bridge, restart callservicesd +
@@ -286,7 +286,7 @@ static NSDictionary *handle(NSDictionary *req) {
             "echo '== bootstrap helper'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.helper.plist 2>&1; echo \"[bootstrap helper exit $?]\"; "
             "echo '== bootstrap bridge'; launchctl bootstrap system /var/jb/Library/LaunchDaemons/com.simrelay.bridge.plist 2>&1; echo \"[bootstrap bridge exit $?]\"; "
             "launchctl kickstart -k system/com.simrelay.bridge 2>&1; echo \"[kickstart bridge exit $?]\"; "
-            "echo '== restart callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; "
+            "echo '== restart callservicesd/mediaserverd'; killall callservicesd mediaserverd 2>&1; "
             "for i in $(seq 1 30); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18769)) else 1)\" && break; done; "
             "echo '== doctor after repair'; %@ "
             "echo '== verdict'; "
@@ -308,12 +308,11 @@ static NSDictionary *handle(NSDictionary *req) {
             "if /var/jb/usr/bin/python3 -c \"import socket,json,sys; s=socket.socket(); s.settimeout(2); s.connect(('127.0.0.1',18769)); d=b''\n"
             "while b'\\n' not in d: d+=s.recv(65536)\n"
             "j=json.loads(d.splitlines()[0]); sys.exit(0 if (j.get('downFrames') or 0)>0 or (j.get('upFrames') or 0)>0 or (j.get('hookMask') and j.get('bind18766') and j.get('bind18768')) else 1)\" 2>/dev/null; then echo 'LEG audio hooks+binds OK'; "
-            "else echo 'WARN audio hookMask/bind not ready - v0.5.23 retries hooks+binds automatically, NOT restarting mediaserverd (could drop a live normal call); end call then tap Repair if stuck >1min'; fi; "
+            "else echo 'WARN audio hookMask/bind not ready - v0.5.24 retries hooks+binds automatically, NOT restarting mediaserverd (could drop a live normal call); end call then tap Repair if stuck >1min'; fi; "
             "if /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18767,18769)) else 1)\"; then echo 'LEG ctrl+audio-diag+tel OK - no restart needed'; "
             "else "
             "  if ! /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18769)) else 1)\"; then "
-            "    echo 'LEG ctrl/audio missing - restarting callservicesd/mediaserverd'; killall -9 callservicesd mediaserverd 2>&1; "
-            "    for i in $(seq 1 15); do sleep 1; /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if all(socket.socket().connect_ex(('127.0.0.1',p))==0 for p in (18765,18769)) else 1)\" && break; done; "
+            "    echo 'WARN ctrl/audio missing - NOT auto-killing callservicesd/mediaserverd (cellular safety, No Service 2026-12-26); tap Repair explicitly or Userspace Reboot'; "
             "  fi; "
             "  if ! /var/jb/usr/bin/python3 -c \"import socket,sys; sys.exit(0 if socket.socket().connect_ex(('127.0.0.1',18767))==0 else 1)\"; then "
             "    echo 'WARN: SpringBoard 18767 missing - tap Respring or Userspace Reboot (not auto-resprung to avoid dropping live calls)'; "

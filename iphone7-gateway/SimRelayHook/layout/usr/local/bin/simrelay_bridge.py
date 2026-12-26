@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.21"
+GW_VERSION = "0.3.22"
 CLIENT_STALE_SEC = 45
 CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
@@ -1432,7 +1432,7 @@ class Bridge:
                 if not sb_missing_logged:
                     sb_missing_logged = True
                     log("SpringBoard 18767 unreachable (%s) - respring/userspace reboot needed for tel: dialing" % e)
-            time.sleep(15)
+            time.sleep(60)
 
     def send_test_tone(self, sess=None):
         """Easy voice test: 880Hz tone, 2s, exact 640B frames paced 20ms."""

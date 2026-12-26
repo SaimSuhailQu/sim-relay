@@ -252,7 +252,7 @@ the tweak did not load (see next section).
 
 | Problem | What to do |
 |---|---|
-| No `simrelay_ctrl.sock` | Tweak not loaded. Check `dpkg -l | grep simrelay`, run `killall -9 callservicesd mediaserverd`, then `tail /var/jb/tmp/simrelay_bridge.log`. Reboot userspace (`launchctl reboot userspace`) and try again. |
+| No `simrelay_ctrl.sock` | Tweak not loaded. Check `dpkg -l | grep simrelay`, run `launchctl reboot userspace`, then `tail /var/jb/tmp/simrelay_bridge.log`. Reboot userspace (`launchctl reboot userspace`) and try again. |
 | Bridge not running | `launchctl print system/com.simrelay.bridge` for the error, and check `/var/jb/tmp/simrelay_bridge.log` and `simrelay_bridge.out.log`. Run `python3 /var/jb/usr/local/bin/simrelay_bridge.py` by hand to see the error. |
 | `ssh` says connection refused | OpenSSH not installed, or the phone is on other Wi-Fi. Install **OpenSSH** in Sileo. |
 | Phone rebooted, tweak is gone | Re-jailbreak: open Dopamine → **Jailbreak** (Path A), or run `palera1n -l` again (Path B). The bridge starts again by itself. |

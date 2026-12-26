@@ -532,8 +532,7 @@ static void start_audio_server(void) {
     pthread_t th; if(pthread_create(&th,NULL,sender_loop,NULL)==0)pthread_detach(th);
 }
 
-// Feeder processes (CommCenter/InCallService/MobilePhone/audiomxd/
-// callservicesd): if call audio lives there instead of mediaserverd
+// Feeder process (callservicesd only; never CommCenter): if call audio lives there instead of mediaserverd
 // (device proof: only defr bus0 renders in mediaserverd, peak=0), the
 // feeder forwards captured downlink PCM to mediaserverd on 18768 and
 // receives uplink PCM back. Primary merges feeder downlink into bridge.
@@ -1066,9 +1065,11 @@ void *sr_hook_install_thread(void *arg) {
 __attribute__((constructor))
 static void sr_audio_init(void) {
     gIsPrimary = sr_proc_is("mediaserverd");
-    int isFeeder = sr_proc_is("CommCenter") || sr_proc_is("InCallService") ||
-                   sr_proc_is("MobilePhone") || sr_proc_is("audiomxd") ||
-                   sr_proc_is("callservicesd");
+    // NEVER inject into CommCenter/audiomxd/InCallService/MobilePhone:
+    // CommCenter is the cellular daemon; hook threads/crashes there
+    // present as Searching/No Service (device 2026-12-26). Feeder is
+    // callservicesd only; primary capture/inject is mediaserverd.
+    int isFeeder = sr_proc_is("callservicesd");
     if (!gIsPrimary && !isFeeder) {
         sr_hook_log("ctor", "not mediaserverd/comms, audio hook idle in this process");
         return;
