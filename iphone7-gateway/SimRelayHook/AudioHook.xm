@@ -811,7 +811,11 @@ static int sr_capture_forward(AudioUnit unit,UInt32 bus,float *src,uint32_t coun
   // zero local output whenever capture is loud/recent, regardless
   // of XS mic freshness — gateway speaker must stay silent even
   // while XS user is not speaking.
-  if(io && !sr_diag()){ sr_zero_buffers(io); atomic_fetch_add(&gSpeakerZeroed,1); } // copy taken; gateway speaker never plays it
+  // Zero ONLY when this capture is audible/recent: zeroing a silent
+  // selected inner unit starved every downstream copy (7 broken +
+  // XS silent, 2026-12-26) while Doctor still saw frames flowing.
+  if(io && !sr_diag() && (peak>0.0008f || nowMs-atomic_load(&gLastAudibleMs)<2000 ||
+     nowMs-atomic_load(&gFeederLoudMs)<2000)){ sr_zero_buffers(io); atomic_fetch_add(&gSpeakerZeroed,1); }
   return feederLoud?0:1;
 }
 
@@ -865,9 +869,9 @@ static OSStatus hook_AudioUnitRender(AudioUnit unit, AudioUnitRenderActionFlags 
           // Final output unit: zero post-render once capture elsewhere
           // is proven loud -> voice only on XS, silent on iPhone 7.
           // (Never zero inner units: that caused peak=0 before.)
-          if(bus==0 && !sr_diag() && (isFinal ||
-             (isSpeakerPath && (sr_now_ms()-atomic_load(&gLastAudibleMs)<5000 ||
-                                sr_now_ms()-atomic_load(&gFeederLoudMs)<5000)))){
+          if(bus==0 && !sr_diag() && (isFinal || isSpeakerPath) &&
+             (sr_now_ms()-atomic_load(&gLastAudibleMs)<5000 ||
+              sr_now_ms()-atomic_load(&gFeederLoudMs)<5000)){
             sr_zero_buffers(ioData); atomic_fetch_add(&gSpeakerZeroed,1); }
           return st;
         }
@@ -947,9 +951,10 @@ static OSStatus hook_AudioUnitProcess(AudioUnit unit, AudioUnitRenderActionFlags
               unit,ufcc,(int)fmt.mSampleRate,ust->renders,ust->peakMilli); }
             if(sr_select_source(unit,90,(int)fmt.mSampleRate,peak,ust->subtype))
                 sr_capture_forward(unit,90,src,count,(int)fmt.mSampleRate,peak,ioData);
-            else if(!sr_diag() && ((ust->subtype=='defr'||ust->subtype=='genr'||ust->subtype=='ahal') ||
-                    ((ust->subtype=='vpio'||ust->subtype=='rioc'||ust->subtype=='auou') &&
-                     sr_now_ms()-atomic_load(&gLastAudibleMs)<5000))){
+            else if(!sr_diag() && (ust->subtype=='defr'||ust->subtype=='genr'||ust->subtype=='ahal'||
+                    ust->subtype=='vpio'||ust->subtype=='rioc'||ust->subtype=='auou') &&
+                     (sr_now_ms()-atomic_load(&gLastAudibleMs)<5000 ||
+                      sr_now_ms()-atomic_load(&gFeederLoudMs)<5000)){
                 sr_zero_buffers(ioData); atomic_fetch_add(&gSpeakerZeroed,1); } // speaker-out process copy: silent
         }
     }
@@ -972,9 +977,10 @@ static OSStatus sr_cb_wrapper(void *refCon, AudioUnitRenderActionFlags *flags, c
                 sr_zero_buffers(ioData); // mic callback during relay: XS uplink or silence, never local mic
             else if(sr_select_source(e->unit,cbus,(int)fmt.mSampleRate,peak,ust->subtype))
                 sr_capture_forward(e->unit,cbus,src,count,(int)fmt.mSampleRate,peak,ioData);
-            else if(ust->subtype=='defr'||ust->subtype=='genr'||ust->subtype=='ahal'||
-                    ((ust->subtype=='vpio'||ust->subtype=='rioc'||ust->subtype=='auou') &&
-                     sr_now_ms()-atomic_load(&gLastAudibleMs)<5000)){
+            else if((ust->subtype=='defr'||ust->subtype=='genr'||ust->subtype=='ahal'||
+                    ust->subtype=='vpio'||ust->subtype=='rioc'||ust->subtype=='auou') &&
+                     (sr_now_ms()-atomic_load(&gLastAudibleMs)<5000 ||
+                      sr_now_ms()-atomic_load(&gFeederLoudMs)<5000)){
                 sr_zero_buffers(ioData); atomic_fetch_add(&gSpeakerZeroed,1); } // speaker callback copy: silent
         }
     }

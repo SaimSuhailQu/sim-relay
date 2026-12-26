@@ -179,7 +179,7 @@ class Relay {
   int gapFrames = 0, maxGapMs = 0, concealFrames = 0, queueDrops = 0;
   final List<Uint8List> _playQueue = [];
   Timer? _playTimer; bool _playStarted = false; Uint8List? _lastReleased;
-  int _concealRun = 0;
+  int _concealRun = 0; DateTime? _primeSince;
   void resetVoiceStats() {
     gapFrames = 0; maxGapMs = 0; concealFrames = 0; queueDrops = 0;
     dupFramesDropped = 0; jitterMs = 0; _lastFrameAt = null;
@@ -1279,7 +1279,12 @@ class Relay {
     if (!_playStarted && _playQueue.length >= 4) _startRelease();
     _playTimer ??= Timer.periodic(const Duration(milliseconds: 20), (_) {
       if (_playQueue.isNotEmpty) {
-        if (!_playStarted && _playQueue.length < 4) return; // priming
+        if (!_playStarted && _playQueue.length < 4) {
+          // Sparse frames must still play: prime max 120ms, never mute.
+          _primeSince ??= DateTime.now();
+          if (DateTime.now().difference(_primeSince!).inMilliseconds < 120) return;
+        }
+        _primeSince = null;
         _playStarted = true; _concealRun = 0;
         _releaseFrame(_playQueue.removeAt(0));
       } else if (callState != 'active' && callState != 'dialing' && callState != 'holding') {
@@ -1306,6 +1311,7 @@ class Home extends StatefulWidget {
 class _HomeState extends State<Home> with WidgetsBindingObserver {
   final relay = Relay();
   int tab = 2; // Keypad (Recents, Contacts, Keypad, Messages, Settings)
+  int settingsPage = 0; // Home/Relay/SIMs/Logs/More pages
   String dial = '', search = '', smsSearch = '', recentsSearch = '';
   bool showSpam = false;
   // v1.5.0 local state (persisted): speed dial digit->'name|number',
@@ -2799,6 +2805,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 decoration: InputDecoration(labelText: label)));
         return StatefulBuilder(builder: (ctx, setSheet) =>
             ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 24), children: [
+              // Separate pages: only related sections per page.
+              Wrap(spacing: 8, children: [
+                for (final (i, label) in [(0,'Home'),(1,'Relay'),(2,'SIMs'),(3,'Logs'),(4,'More')])
+                  ChoiceChip(label: Text(label), selected: settingsPage == i,
+                      onSelected: (_) => setState(() => settingsPage = i)),
+              ]),
+              if (settingsPage == 0) ...[
               _section('Gateways (lines)'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 if (gateways.isEmpty)
@@ -2954,6 +2967,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 1) ...[
               _section('Pairing'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(children: [
@@ -3133,6 +3148,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         style: TextStyle(fontWeight: FontWeight.w800)))),
                 ]))),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 4) ...[
               _section('Background'),
               GlassCard(margin: EdgeInsets.zero, child: SwitchListTile(
                 activeColor: green,
@@ -3144,6 +3161,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 onChanged: (v) => setSheet(() => keepalive = v),
               )),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 4) ...[
               _section('Alerts (this iPhone)'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 ListTile(
@@ -3186,6 +3205,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 1) ...[
               _section('Connected devices'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 if (relay.devices.isEmpty)
@@ -3224,6 +3245,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 }),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 1) ...[
               _section('Gateway health (${relay.gwLabel})'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 ListTile(dense: true,
@@ -3252,6 +3275,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       style: const TextStyle(color: dim))),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 2) ...[
               _section('Blocked numbers'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 if (relay.blocked.isEmpty)
@@ -3269,6 +3294,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     )),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 1) ...[
               _section('Gateway pickup — how ${relay.gwLabel} hears the caller'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(
@@ -3293,6 +3320,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                             style: TextStyle(color: dim))),
                   ]))),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 2) ...[
               _section('Smart rules (enforced on gateway)'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 SwitchListTile(
@@ -3407,6 +3436,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           style: TextStyle(fontWeight: FontWeight.w800))))),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 2) ...[
               _section('Call recording (gateway)'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 SwitchListTile(
@@ -3437,6 +3468,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         style: const TextStyle(color: dim))),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 2) ...[
               _section('SIM slots (dual-SIM gateway)'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 if (relay.simSlots.isEmpty)
@@ -3473,6 +3506,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         style: TextStyle(color: dim))),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 4) ...[
               _section('Messages + keypad (this iPhone)'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 SwitchListTile(
@@ -3514,6 +3549,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                         })),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 0) ...[
               _section('Health checklist'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 _healthRow('Encrypted connection (AES-GCM)',
@@ -3550,6 +3587,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     relay.health['relayConnected'] == true, ''),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 1) ...[
               _section('Call audio'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 SwitchListTile(
@@ -3617,6 +3656,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 4) ...[
               _section('Security'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 SwitchListTile(
@@ -3689,6 +3730,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 4) ...[
               _section('About'),
               GlassCard(margin: EdgeInsets.zero, child: Column(children: [
                 const ListTile(
@@ -3736,6 +3779,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ),
               ])),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 3) ...[
               _section('Audit log'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -3746,6 +3791,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     style: const TextStyle(color: dim, fontSize: 12)),
               )),
               const SizedBox(height: 20),
+              ],
+              if (settingsPage == 3) ...[
               _section('Diagnostics log'),
               GlassCard(margin: EdgeInsets.zero, child: Padding(
                 padding: const EdgeInsets.all(16), child: Column(
@@ -3797,6 +3844,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           }),
                     ]),
                   ]))),
+              ],
             ]));
       });
 }

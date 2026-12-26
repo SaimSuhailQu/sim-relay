@@ -51,8 +51,8 @@ static NSString *const kBridgeLog = @"/var/jb/tmp/simrelay_bridge.log";
 static NSString *const kBridgeOutLog = @"/var/jb/tmp/simrelay_bridge.out.log";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.24/com.simrelay.iphone7gateway_0.7.14_iphoneos-arm64.deb";
-static NSString *const kAppVersion = @"0.5.24";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.25/com.simrelay.iphone7gateway_0.7.15_iphoneos-arm64.deb";
+static NSString *const kAppVersion = @"0.5.25";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -779,6 +779,7 @@ typedef NS_ENUM(NSInteger, SRState) { SRStateOK, SRStateWarn, SRStateBad, SRStat
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIView *homeAnchor, *relayAnchor, *simsAnchor, *logsAnchor, *moreAnchor;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *navButtons;
+@property (nonatomic, strong) NSArray<NSArray<UIView *> *> *pageViews;
 @property (nonatomic, strong) UILabel *heroChip, *heroMeta, *heroTitle;
 @property (nonatomic, strong) UILabel *heroCall, *heroClients, *heroPath;
 @property (nonatomic, strong) UILabel *batteryBig, *batterySub, *signalBig, *signalSub, *signalBars;
@@ -1314,11 +1315,18 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
     CGFloat y = MIN(MAX(0, r.origin.y - 12), maxY);
     [self.scrollView setContentOffset:CGPointMake(0, y) animated:YES];
 }
-- (void)navHomeTapped { [self scrollToAnchor:self.homeAnchor nav:0]; }
-- (void)navRelayTapped { [self scrollToAnchor:self.relayAnchor nav:1]; }
-- (void)navSIMsTapped { [self scrollToAnchor:self.simsAnchor nav:2]; }
-- (void)navLogsTapped { [self scrollToAnchor:self.logsAnchor nav:3]; }
-- (void)navMoreTapped { [self scrollToAnchor:self.moreAnchor nav:4]; }
+// Separate pages: each pill item shows ONLY its related cards.
+- (void)showPage:(NSInteger)idx {
+    [self selectNav:idx];
+    for (NSUInteger i = 0; i < self.pageViews.count; i++)
+        for (UIView *v in self.pageViews[i]) v.hidden = ((NSInteger)i != idx);
+    [self.scrollView setContentOffset:CGPointMake(0, -self.scrollView.contentInset.top) animated:NO];
+}
+- (void)navHomeTapped { [self showPage:0]; }
+- (void)navRelayTapped { [self showPage:1]; }
+- (void)navSIMsTapped { [self showPage:2]; }
+- (void)navLogsTapped { [self showPage:3]; }
+- (void)navMoreTapped { [self showPage:4]; }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -1358,6 +1366,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
     // Dashboard (identical to Android gateway dashboard), functional
     // cards below unchanged.
     [self buildDashboard];
+    NSUInteger homeCount = self.stack.arrangedSubviews.count;
 
     // Doctor verdict card (plain-English culprit summary)
     UIStackView *verdictCard = [self cardWithTitle:@"CULPRIT / DIAGNOSTICS"];
@@ -1536,8 +1545,18 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
     [logs addArrangedSubview:self.logView];
 
     [self updateLogView];
+    {   // Page map: Home=dashboard, Relay=verdict+setup+audio,
+        // SIMs=pairing, Logs=logs, More=status. Busy pill always visible.
+        NSArray<UIView *> *all = self.stack.arrangedSubviews;
+        NSMutableArray *home = [NSMutableArray array];
+        for (NSUInteger i = 0; i < homeCount && i < all.count; i++) [home addObject:all[i]];
+        self.pageViews = @[home,
+            @[verdictCard.superview, actions.superview, audioCard.superview],
+            @[pair.superview], @[logs.superview], @[status.superview]];
+    }
     [self buildNavPill];
-    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.24)");
+    [self showPage:0];
+    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.25)");
     [self setBusy:NO text:@"Checking status (read-only)..."];
     // Read-only refresh on launch: never spawns/restarts behind the user's
     // back and never probes 18766. Use Repair / Respring / Userspace Reboot
@@ -2187,7 +2206,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
         BOOL audUp = [audProbe[@"connected"] boolValue];
         SRState audState = audUp ? SRStateOK : SRStateBad;
         NSString *audDetail = audUp ? @"OK - mediaserverd diag on 127.0.0.1:18769"
-                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.14 deb + Userspace Reboot)";
+                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.15 deb + Userspace Reboot)";
         if (audUp && [audProbe[@"lines"] count]) {
             NSDictionary *j = SRJSONOfLine(audProbe[@"lines"][0]);
             if (j) {
@@ -2428,7 +2447,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.24");
+    SRBreadcrumb(@"main start v0.5.25");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

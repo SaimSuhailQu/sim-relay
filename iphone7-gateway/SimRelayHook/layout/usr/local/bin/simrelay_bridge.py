@@ -31,7 +31,7 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.22"
+GW_VERSION = "0.3.23"
 CLIENT_STALE_SEC = 45
 CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
@@ -712,6 +712,7 @@ class Bridge:
         self.audio_started = False
         self.audio_down = 0
         self.audio_up = 0
+        self.down_peak = 0; self.down_silent = 0; self.last_down_at = 0
         self.audio_path_name = "none"  # single session audio actually sent on
         self.hangup_pending_until = 0
         self.hangup_generation = 0
@@ -972,7 +973,16 @@ class Bridge:
         leg(not in_call or self.audio_down > 0, "capture-frames",
             "downForwarded=%d" % self.audio_down,
             "no downlink frames from mediaserverd hook - run Doctor in gateway app (unit peaks/gate)")
-        leg(True, "audio-path", "downlink sent on ONE session only: %s (local preferred over internet relay; duplicate local+relay audio = broken/delayed voice)" % self.audio_path_name)
+        leg(not in_call or self.down_peak > 200, "capture-voice",
+            "downPeak=%d silentFrames=%d/%d lastFrameAge=%ss" % (self.down_peak, self.down_silent, self.audio_down,
+                ("%.0f" % (time.time()-self.last_down_at)) if self.last_down_at else "-"),
+            "frames forwarded but SILENT - hook selected wrong/silent unit or zeroed inner unit; XS silent + 7 broken; run gateway Doctor for unit peaks")
+        leg(not in_call or self.audio_path_name != "none", "audio-path",
+            "downlink session: %s (one only, local preferred)" % self.audio_path_name,
+            "owner has NO authed session - downlink dropped, XS silent")
+        leg(not in_call or not getattr(self, "_bypass", False), "audio-gate",
+            "bypass=%s" % getattr(self, "_bypass", False),
+            "relay audio bypass ON - tap Relay Audio ON in gateway app")
         leg(not in_call or self.audio_up > 0, "uplink",
             "upReceived=%d" % self.audio_up,
             "XS mic frames not reaching bridge - XS session/owner leg")
@@ -1038,6 +1048,7 @@ class Bridge:
             self.call_live_confirmed = False
             self.audio_down = 0
             self.audio_up = 0
+            self.down_peak = 0; self.down_silent = 0; self.last_down_at = 0
             with self.lock:
                 self.call.update(state="dialing", number=number, name="",
                                  ownerId=sess.device_id, uuid="")
@@ -1373,6 +1384,7 @@ class Bridge:
                 # must never make this call look like audio is flowing.
                 self.audio_down = 0
                 self.audio_up = 0
+                self.down_peak = 0; self.down_silent = 0; self.last_down_at = 0
             owner = self.call["ownerId"]
             if state in ("ended", "missed"):
                 self.call_live_confirmed = False
@@ -1534,9 +1546,29 @@ class Bridge:
             log("first downlink frame +%.2fs bytes=%d" % (
                 time.time() - self.dial_started_at if self.dial_started_at else -1, len(frame)))
         self.audio_down += 1
+        import struct as _st2
+        _pk = max((abs(x) for x in _st2.unpack("<%dh" % (len(frame)//2), frame)), default=0)
+        if _pk > self.down_peak: self.down_peak = _pk
+        if _pk < 50: self.down_silent += 1
+        self.last_down_at = time.time()
         if self.audio_down % 250 == 0:
             import struct as _st; _s=_st.unpack("<%dh"%(len(frame)//2),frame); log("audio downlink forwarded=%d uplink=%d peak=%d owner=%s path=%s" % (self.audio_down, self.audio_up, max((abs(x) for x in _s),default=0), owner, self.audio_path_name))
         sess, path = self.audio_session_for(owner)
+        if sess is None:
+            # Owner identity changed (reinstall/new deviceId) but exactly
+            # one authed phone is connected: adopt it as owner instead of
+            # dropping every downlink frame (XS silent, 7 clear).
+            with self.lock:
+                cands = [x for x in list(self.local_sessions.values()) + list(self.sessions.values()) if x.authed]
+                uniq = {x.device_id: x for x in cands}
+            if len(uniq) == 1:
+                only = next(iter(uniq.values()))
+                log("downlink owner %s has no session; adopting sole authed client %s" % (owner, only.device_id))
+                with self.lock:
+                    self.call["ownerId"] = only.device_id
+                owner = only.device_id
+                sess, path = self.audio_session_for(owner)
+                self.broadcast_call_state(self.call.get("state"), self.call.get("number",""), self.call.get("name",""), owner)
         self.audio_path_name = path
         if sess is None:
             if self.audio_down % 250 == 1:
