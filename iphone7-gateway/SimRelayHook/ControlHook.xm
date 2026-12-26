@@ -78,9 +78,23 @@ static NSString *sr_tel_url_string(NSString *number) {
 }
 
 static int sr_client_count(void) {
-    int count = 0;
+    // Prune dead probe/bridge sockets before counting: a closed app
+    // probe otherwise lingered as a phantom internal client.
+    int fds[SR_MAX_CLIENTS]; int n = 0;
     pthread_mutex_lock(&gClientLock);
     sr_clients_init_once();
+    for (int i = 0; i < SR_MAX_CLIENTS; i++) if (gClientFds[i] >= 0) fds[n++] = gClientFds[i];
+    pthread_mutex_unlock(&gClientLock);
+    for (int i = 0; i < n; i++) {
+        struct pollfd pfd = { .fd = fds[i], .events = POLLIN };
+        int r = poll(&pfd, 1, 0);
+        if (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            sr_client_remove(fds[i]);
+            shutdown(fds[i], SHUT_RDWR); // reader thread closes it
+        }
+    }
+    int count = 0;
+    pthread_mutex_lock(&gClientLock);
     for (int i = 0; i < SR_MAX_CLIENTS; i++) if (gClientFds[i] >= 0) count++;
     pthread_mutex_unlock(&gClientLock);
     return count;

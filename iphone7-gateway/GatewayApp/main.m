@@ -51,8 +51,8 @@ static NSString *const kBridgeLog = @"/var/jb/tmp/simrelay_bridge.log";
 static NSString *const kBridgeOutLog = @"/var/jb/tmp/simrelay_bridge.out.log";
 static NSString *const kTweakPackage = @"com.simrelay.iphone7gateway";
 static NSString *const kHelperSock = @"/var/jb/tmp/simrelay_helper.sock";
-static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.22/com.simrelay.iphone7gateway_0.7.12_iphoneos-arm64.deb";
-static NSString *const kAppVersion = @"0.5.22";
+static NSString *const kDebURL = @"https://github.com/SaimSuhailQu/sim-relay/releases/download/iphone7-gateway-v0.5.23/com.simrelay.iphone7gateway_0.7.13_iphoneos-arm64.deb";
+static NSString *const kAppVersion = @"0.5.23";
 
 // ---------------------------------------------------------------------------
 // Breadcrumb / crash log (readable next launch, shown in Logs)
@@ -1176,7 +1176,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
 }
 
 // d keys (all optional): ctrlUp sbUp audUp helperUp bridgeUp bridgeConn
-// relayActive bypass callStatus ctrlClients feederCount downPeak upPeak
+// relayActive bypass callStatus phoneClients phoneClientNames feederCount downPeak upPeak
 // signalLevel carrier host
 - (void)applyDashboard:(NSDictionary *)d {
     [self applyBattery];
@@ -1198,7 +1198,8 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
     });
     NSNumber *cs = [d[@"callStatus"] isKindOfClass:[NSNumber class]] ? d[@"callStatus"] : nil;
     self.heroCall.text = cs ? (names[cs] ?: @"Unknown") : @"—";
-    NSNumber *clients = [d[@"ctrlClients"] isKindOfClass:[NSNumber class]] ? d[@"ctrlClients"] : nil;
+    NSNumber *clients = [d[@"phoneClients"] isKindOfClass:[NSNumber class]] ? d[@"phoneClients"] : nil;
+    NSString *clientNames = [d[@"phoneClientNames"] isKindOfClass:[NSString class]] ? d[@"phoneClientNames"] : nil;
     self.heroClients.text = clients ? clients.stringValue : @"—";
     self.heroPath.text = bypass ? @"Bypass" : (relay ? @"Relay" : @"Idle");
     // Signal (SpringBoard telephony; honest placeholder when unavailable).
@@ -1217,8 +1218,13 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
         self.signalSub.text = sb ? @"Signal unavailable" : @"Respring to read signal";
     }
     self.clientsBig.text = clients ? clients.stringValue : @"—";
-    self.clientsSub.text = @"Control link clients";
-    self.clientsDots.text = clients && clients.intValue > 0 ? @"● ● ●" : @"○ ○ ○";
+    self.clientsSub.text = clients
+        ? (clientNames.length ? clientNames : (clients.intValue == 1 ? @"Phone connected now" : @"Phones connected now"))
+        : @"Waiting for bridge client list";
+    self.clientsDots.text = !clients ? @"○ ○ ○"
+        : clients.intValue >= 3 ? @"● ● ●"
+        : clients.intValue == 2 ? @"● ● ○"
+        : clients.intValue == 1 ? @"● ○ ○" : @"○ ○ ○";
     self.audioBig.text = bypass ? @"Bypass" : (aud && conn ? @"Ready" : @"Check");
     self.audioSub.text = [NSString stringWithFormat:@"Down pk %@ · Up pk %@",
                           d[@"downPeak"] ?: @"—", d[@"upPeak"] ?: @"—"];
@@ -1531,7 +1537,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
 
     [self updateLogView];
     [self buildNavPill];
-    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.22)");
+    SRBreadcrumb(@"viewDidLoad done — read-only refresh only (v0.5.23)");
     [self setBusy:NO text:@"Checking status (read-only)..."];
     // Read-only refresh on launch: never spawns/restarts behind the user's
     // back and never probes 18766. Use Repair / Respring / Userspace Reboot
@@ -2122,12 +2128,34 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
                     ctrlDetail = [NSString stringWithFormat:@"OK pid=%@ clients=%@ status=%@ lastDial=%@/%@ms sb18767=%@",
                         j[@"pid"], j[@"ctrlClients"], j[@"callStatus"], j[@"lastDialPath"], j[@"lastDialMs"], j[@"sb18767Ok"]];
                     if (j[@"callStatus"]) dash[@"callStatus"] = j[@"callStatus"];
-                    if (j[@"ctrlClients"]) dash[@"ctrlClients"] = j[@"ctrlClients"];
                     break;
                 }
             }
         }
         dash[@"ctrlUp"] = @(ctrlUp);
+        // Phones only: bridge publishes deduped authed device sessions
+        // (stale >45s pruned). Internal ctrl sockets (bridge + this
+        // probe) previously showed as "2 clients" with no phone pair.
+        @try {
+            NSData *cd = [NSData dataWithContentsOfFile:@"/var/jb/tmp/simrelay_clients.json"];
+            id cj = cd ? [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil] : nil;
+            if ([cj isKindOfClass:[NSDictionary class]] &&
+                [cj[@"count"] isKindOfClass:[NSNumber class]]) {
+                double upd = [cj[@"updatedAt"] doubleValue];
+                double age = upd > 0 ? [[NSDate date] timeIntervalSince1970] - upd : 9999;
+                if (age < 120) {
+                    dash[@"phoneClients"] = cj[@"count"];
+                    NSMutableArray *names = [NSMutableArray array];
+                    for (id c in cj[@"clients"]) {
+                        if ([c isKindOfClass:[NSDictionary class]] &&
+                            [c[@"name"] isKindOfClass:[NSString class]])
+                            [names addObject:c[@"name"]];
+                    }
+                    if (names.count) dash[@"phoneClientNames"] =
+                        [names componentsJoinedByString:@", "];
+                }
+            }
+        } @catch (NSException *e) { }
         [entries addObject:[self entry:@"ctrl" title:@"Control link (callservicesd 18765)"
                                  value:ctrlDetail state:ctrlUp ? SRStateOK : SRStateBad]];
 
@@ -2159,7 +2187,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
         BOOL audUp = [audProbe[@"connected"] boolValue];
         SRState audState = audUp ? SRStateOK : SRStateBad;
         NSString *audDetail = audUp ? @"OK - mediaserverd diag on 127.0.0.1:18769"
-                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.12 deb + Userspace Reboot)";
+                                    : @"MISSING - 127.0.0.1:18769 not listening (install 0.7.13 deb + Userspace Reboot)";
         if (audUp && [audProbe[@"lines"] count]) {
             NSDictionary *j = SRJSONOfLine(audProbe[@"lines"][0]);
             if (j) {
@@ -2400,7 +2428,7 @@ static UIColor *kDashBorder(void){ return SRColor(0x262A35); }
 int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN); // dead helper socket must never kill app
     NSSetUncaughtExceptionHandler(&SRUncaught);
-    SRBreadcrumb(@"main start v0.5.22");
+    SRBreadcrumb(@"main start v0.5.23");
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
     }

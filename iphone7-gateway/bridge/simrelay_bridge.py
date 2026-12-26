@@ -31,7 +31,9 @@ import threading
 import time
 import urllib.parse
 
-GW_VERSION = "0.3.20"
+GW_VERSION = "0.3.21"
+CLIENT_STALE_SEC = 45
+CLIENT_STATUS_PATH = "/var/jb/tmp/simrelay_clients.json"
 DEFAULT_RELAY = "wss://sim-relay.saimsuhailqu.workers.dev"
 CONFIG_PATH = "/var/jb/etc/simrelay/gateway.json"
 LOG_PATH = "/var/jb/tmp/simrelay_bridge.log"
@@ -525,6 +527,8 @@ class Session:
         self.last_recv = -1
         self.send_lock = threading.Lock()
         self.recv_lock = threading.Lock()
+        self.last_seen = time.time()
+        self.created_at = self.last_seen
 
     def encrypt_text(self, obj):
         text = json.dumps(obj, separators=(",", ":"))
@@ -557,6 +561,7 @@ class Session:
                 pt = aes_gcm_decrypt(self.keys["c2g"], nonce,
                                      aad("c2g", self.device_id), b64d(ct_b64))
                 self.last_recv = ctr
+                self.last_seen = time.time()
                 return pt.decode("utf-8")
         except Exception:
             return None
@@ -572,6 +577,7 @@ class Session:
                 pt = aes_gcm_decrypt(self.keys["c2g"], nonce,
                                      aad("c2g", self.device_id), ct)
                 self.last_recv = ctr
+                self.last_seen = time.time()
                 return pt
         except Exception:
             return None
@@ -693,6 +699,8 @@ class Bridge:
         self.local_sessions = {}    # id(ws) -> Session (local connections)
         self.pending_relay = {}     # device_id -> (gw_salt, nonce)
         self.pending_local = {}     # ws -> (gw_salt, nonce)
+        self.pending_seen = {}      # id -> ts (handshake cleanup)
+        self._clients_status_sig = None
         self.lock = threading.RLock()
         self.relay_ws = None
         self.relay_lock = threading.Lock()
@@ -768,6 +776,7 @@ class Bridge:
         nonce = b64e(os.urandom(16))
         with self.lock:
             self.pending_relay[dev] = (gw_salt, nonce)
+            self.pending_seen["relay:"+dev] = time.time()
         ack = {"type": "hello2_ack", "v": 2, "d": dev,
                "gwSalt": b64e(gw_salt), "nonce": nonce, "gwVersion": GW_VERSION}
         self.send_plain(json.dumps(ack, separators=(",", ":")), True)
@@ -785,6 +794,7 @@ class Bridge:
             return
         if via_relay:
             pending = self.pending_relay.pop(dev, None)
+            self.pending_seen.pop("relay:"+dev, None)
         else:
             pending = self.pending_local.get(ws)
         if pending is None:
@@ -926,6 +936,7 @@ class Bridge:
                     "Pairing failed — wrong code. Scan the QR on the gateway."})
                 return
             sess.authed = True
+            sess.last_seen = time.time()
             sess.device_name = (o.get("deviceName") or sess.device_name)
             log("Paired %s (%s, %s)" % (sess.device_name, sess.transport,
                 "QR-secret" if sess.strong else "CODE-ONLY"))
@@ -1144,7 +1155,87 @@ class Bridge:
             self.broadcast_status()
 
     # -- broadcast to clients ---------------------------------------------
+    def _prune_stale_sessions(self, now=None):
+        """Drop phone sessions with no authenticated traffic for
+        CLIENT_STALE_SEC (clients ping every 5s). The dashboard used
+        to show internal ctrl sockets (bridge + app probe = 2) as
+        "clients"; this registry is phones only, deduped by device."""
+        now = now or time.time()
+        removed = []
+        with self.lock:
+            owner = self.call.get("ownerId", "")
+            live_call = self.call.get("state") in ("dialing", "ringing", "active", "holding")
+            for dev, sess in list(self.sessions.items()):
+                age = now - getattr(sess, "last_seen", now)
+                if age > CLIENT_STALE_SEC and not (live_call and dev == owner):
+                    self.sessions.pop(dev, None); removed.append(sess)
+            for key, sess in list(self.local_sessions.items()):
+                age = now - getattr(sess, "last_seen", now)
+                closed = sess.ws is not None and getattr(sess.ws, "closed", False)
+                if closed or (age > CLIENT_STALE_SEC and not (live_call and sess.device_id == owner)):
+                    self.local_sessions.pop(key, None); removed.append(sess)
+            for key, ts in list(self.pending_seen.items()):
+                if now - ts > CLIENT_STALE_SEC:
+                    self.pending_seen.pop(key, None)
+                    if key.startswith("relay:"):
+                        self.pending_relay.pop(key[6:], None)
+            # pending_local entries are removed by serve_local finally;
+            # a wedged handshake socket is closed by stale age below.
+            for ws in list(self.pending_local.keys()):
+                ts = self.pending_seen.get("local:"+str(_ws_key(ws)))
+                if ts is None:
+                    self.pending_seen["local:"+str(_ws_key(ws))] = now
+        for sess in removed:
+            log("stale client session removed: %s (%s, no traffic %.0fs)"
+                % (sess.device_name, sess.transport,
+                   now - getattr(sess, "last_seen", now)))
+            if not sess.via_relay and sess.ws is not None:
+                try: sess.ws.close()
+                except Exception: pass
+        return removed
+
+    def client_registry(self, now=None):
+        now = now or time.time()
+        self._prune_stale_sessions(now)
+        by_dev = {}
+        with self.lock:
+            pool = list(self.sessions.values()) + list(self.local_sessions.values())
+        for sess in pool:
+            if not sess.authed:
+                continue
+            cur = by_dev.get(sess.device_id)
+            entry = {"deviceId": sess.device_id, "name": sess.device_name,
+                     "transports": [sess.transport],
+                     "lastSeenAgoSec": max(0, int(now - sess.last_seen))}
+            if cur is None:
+                by_dev[sess.device_id] = entry
+            else:
+                if sess.transport not in cur["transports"]:
+                    cur["transports"].append(sess.transport)
+                cur["lastSeenAgoSec"] = min(cur["lastSeenAgoSec"], entry["lastSeenAgoSec"])
+        clients = sorted(by_dev.values(), key=lambda x: x["name"].lower())
+        return {"count": len(clients), "clients": clients, "updatedAt": int(now),
+                "staleAfterSec": CLIENT_STALE_SEC}
+
+    def publish_client_status(self, now=None, force=False):
+        reg = self.client_registry(now)
+        sig = json.dumps([(c["deviceId"], c["name"], tuple(c["transports"]))
+                          for c in reg["clients"]], sort_keys=True)
+        if not force and sig == self._clients_status_sig:
+            return reg
+        self._clients_status_sig = sig
+        try:
+            tmp = CLIENT_STATUS_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(reg, f, separators=(",", ":"))
+            os.chmod(tmp, 0o666)
+            os.replace(tmp, CLIENT_STATUS_PATH)
+        except Exception:
+            pass
+        return reg
+
     def all_authed(self):
+        self._prune_stale_sessions()
         with self.lock:
             relay = [s for s in self.sessions.values() if s.via_relay and s.authed]
             local = [s for s in self.local_sessions.values() if s.authed]
@@ -1176,6 +1267,7 @@ class Bridge:
                              "carrier": d.get("carrier", ""),
                              "audioSent": self.audio_down,
                              "audioRecv": self.audio_up})
+        self.publish_client_status()
 
     def broadcast_call_state(self, state, number, name, owner):
         self.broadcast_text({"type": "call_state", "state": state,
@@ -1488,6 +1580,7 @@ class Bridge:
             nonce = b64e(os.urandom(16))
             with self.lock:
                 self.pending_local[ws] = (gw_salt, nonce)
+                self.pending_seen["local:"+str(_ws_key(ws))] = time.time()
             ws.send_text(json.dumps({"type": "hello2", "v": 2,
                                      "gwSalt": b64e(gw_salt), "nonce": nonce,
                                      "gwVersion": GW_VERSION},
@@ -1504,6 +1597,7 @@ class Bridge:
         finally:
             with self.lock:
                 self.pending_local.pop(ws, None)
+                self.pending_seen.pop("local:"+str(_ws_key(ws)), None)
                 self.local_sessions.pop(_ws_key(ws), None)
             if ws is not None:
                 ws.close()
@@ -1640,6 +1734,8 @@ class Bridge:
                     was = active
             except Exception as e:
                 log("gate loop error: %s" % e)
+            try: self.publish_client_status()
+            except Exception: pass
             time.sleep(1.0)
 
     def start(self):

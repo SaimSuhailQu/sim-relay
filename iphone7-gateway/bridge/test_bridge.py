@@ -326,6 +326,31 @@ bridge.sessions[device_id] = owner_sess
 sess_sel, path_sel = bridge.audio_session_for(device_id)
 ok("downlink routed to owner session only", sess_sel is owner_sess)
 
+# --- 4. dashboard client registry: phones only, deduped, stale pruned ---
+bridge.call.update(state="idle", ownerId="", uuid="")
+now = time.time()
+xs_relay = m.Session("dev-xs", "iPhone XS", "internet", keys, "nonce", True)
+xs_relay.authed = True; xs_relay.last_seen = now
+xs_local = m.Session("dev-xs", "iPhone XS", "local", keys, "nonce", False)
+xs_local.authed = True; xs_local.last_seen = now
+stale = m.Session("dev-15", "iPhone 15 Pro", "internet", keys, "nonce", True)
+stale.authed = True; stale.last_seen = now - m.CLIENT_STALE_SEC - 5
+unauthed = m.Session("dev-x", "Ghost", "internet", keys, "nonce", True)
+unauthed.last_seen = now
+bridge.sessions = {"dev-xs": xs_relay, "dev-15": stale, "dev-x": unauthed}
+bridge.local_sessions = {12345: xs_local}
+reg = bridge.client_registry(now)
+ok("same phone local+relay counts once", reg["count"] == 1 and
+   reg["clients"][0]["name"] == "iPhone XS" and
+   sorted(reg["clients"][0]["transports"]) == ["internet", "local"])
+ok("stale phone session pruned", "dev-15" not in bridge.sessions)
+ok("unauthed session not counted", all(c["deviceId"] != "dev-x" for c in reg["clients"]))
+fresh15 = m.Session("dev-15", "iPhone 15 Pro", "internet", keys, "nonce", True)
+fresh15.authed = True; fresh15.last_seen = now
+bridge.sessions["dev-15"] = fresh15
+ok("two fresh phones count two", bridge.client_registry(now)["count"] == 2)
+
 ws.close()
 print("ALL PASS" if fails == 0 else "%d FAILURES" % fails)
-sys.exit(0 if fails == 0 else 1)
+sys.stdout.flush(); sys.stderr.flush()
+os._exit(0 if fails == 0 else 1)  # daemon threads race stderr at shutdown
